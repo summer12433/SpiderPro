@@ -2,6 +2,16 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.2] - 2026-11-30
+
+Alert push history pagination enhancement.
+
+### Added
+- **Alert Push History Pagination (`src/crawler_management/spiderpro/`)**:
+  - Added standard `.tp-std-pager` pagination bar (`#tp-alt-history-pager-bar`) to **Alerts & Notifications → Recent Alert Push History** with selectable page sizes (`10 / 20 / 50` rows per page, default `10`), range/page counters, and first/prev/next/last navigation controls (full light & dark theme support)
+  - Automatically resets to page 1 after sending test alerts or clearing history, keeping clean empty-state layout
+  - Added automated UI DOM behavior test #53 in `tests/management_ui_behavior.cjs` covering 25-row pagination, page-size switching (`10` → `20`), and clear-reset behavior
+
 ## [v1.0.1] - 2026-11-30
 
 Hardened system-update pipeline, cloud Docker Compose E2E CI, and online VitePress documentation site.
