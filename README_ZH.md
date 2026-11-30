@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg" alt="Go 1.26+">
   <img src="https://img.shields.io/badge/PostgreSQL-17-336791.svg" alt="PostgreSQL 17">
   <img src="https://img.shields.io/badge/Redis-7%20Streams-DC382D.svg" alt="Redis 7 Streams">
-  <img src="https://img.shields.io/badge/Release-v1.0.0-brightgreen.svg" alt="Release v1.0.0">
+  <a href="https://github.com/summer12433/SpiderPro/releases/latest"><img src="https://img.shields.io/github/v/release/summer12433/SpiderPro?color=brightgreen&label=Release" alt="Latest Release"></a>
 </p>
 
 <p align="center">
