@@ -89,9 +89,7 @@ func (d ProjectDownloader) FetchAndPublish(ctx context.Context, root, projectID,
 	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		return errors.New("WORKER_PROJECT_DOWNLOAD_REDIRECT_REJECTED")
 	}
-	if d.Timeout > 0 {
-		copyClient.Timeout = d.Timeout
-	}
+	copyClient.Timeout = bounded
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
 	if err != nil {
 		return zero, errors.New("WORKER_PROJECT_DOWNLOAD_REQUEST_INVALID")

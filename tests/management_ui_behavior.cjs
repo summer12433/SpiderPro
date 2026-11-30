@@ -1966,3 +1966,62 @@ test("all 5 detail tables (pip packages, log files, netdisk, task history, workf
   assert.equal(s.nodes.get("tp-wfh-cards-list").children.length, 4);
   assert.equal(s.nodes.get("tp-wfh-tbody").children.length, 4);
 });
+
+test("final 3 admin/settings tables (users, envvars, python versions) paginate 10/20/50 cleanly", async () => {
+  const s = setup(() => ({}));
+  const btnsOf = (id) => s.nodes.get(id).children[1].children.filter((el) => String(el.tagName || "").toLowerCase() === "button");
+  const selOf = (id) => s.nodes.get(id).children[1].children.find((el) => String(el.tagName || "").toLowerCase() === "select");
+
+  // 1. Users table (23 users -> 10 on page 1, switch to 20 -> 20 on page 1, 3 on page 2, filter resets to page 1)
+  const users23 = Array.from({ length: 23 }, (_, i) => ({
+    username: `user_${String(i + 1).padStart(2, "0")}`,
+    name: `User ${String(i + 1).padStart(2, "0")}`,
+    role: i === 0 ? "admin" : (i % 3 === 0 ? "readonly" : "user"),
+    allowed_paths: ["/"],
+    allowed_projects: ["*"],
+    allowed_environments: ["*"],
+  }));
+  s.run(`cache.tpUsers = ${JSON.stringify(users23)}; tpPagerStates.users.page = 1; tpPagerStates.users.size = 10; renderTpUsersTable();`);
+  const usersTbody = s.nodes.get("tp-users-table").tBodies[0];
+  assert.equal(usersTbody.children.length, 10);
+  assert.match(s.nodes.get("tp-users-footer-summary").textContent, /显示 1 到 10 条，共 23 条/);
+  assert.match(s.nodes.get("tp-users-page-indicator").textContent, /第 1 页，共 3 页/);
+
+  const uSel = selOf("tp-users-pager-bar");
+  uSel.value = "20";
+  for (const fn of uSel.events.change || []) await fn();
+  assert.equal(usersTbody.children.length, 20);
+  await btnsOf("tp-users-pager-bar")[2].click();
+  assert.equal(usersTbody.children.length, 3);
+  assert.match(s.nodes.get("tp-users-page-indicator").textContent, /第 2 页，共 2 页/);
+
+  // Filtering resets to page 1
+  const roleSel = s.nodes.get("tp-users-role-filter");
+  roleSel.value = "admin";
+  for (const fn of roleSel.events.change || []) await fn();
+  assert.equal(usersTbody.children.length, 1);
+  assert.match(s.nodes.get("tp-users-page-indicator").textContent, /第 1 页，共 1 页/);
+
+  // 2. Global environment variables table (14 vars -> 10 on page 1, 4 on page 2)
+  const vars14 = Array.from({ length: 14 }, (_, i) => ({
+    name: `SP_VAR_${i + 1}`, value: `val_${i + 1}`, is_secret: i % 2 === 0,
+    description: `desc ${i + 1}`, updated_at: "2026-11-30T00:00:00Z",
+  }));
+  s.run(`cache.tpEnvVars = ${JSON.stringify(vars14)}; tpPagerStates.envVars.page = 1; tpPagerStates.envVars.size = 10; renderTpEnvVarsTable();`);
+  const envTbody = s.nodes.get("tp-envvars-table").tBodies[0];
+  assert.equal(envTbody.children.length, 10);
+  await btnsOf("tp-envvars-pager-bar")[2].click();
+  assert.equal(envTbody.children.length, 4);
+
+  // 3. Python versions matrix (12 interpreters -> 10 on page 1, 2 on page 2)
+  const py12 = Array.from({ length: 12 }, (_, i) => ({
+    version: `3.${10 + (i % 4)}.${i}`, worker_id: `linux-${207 + (i % 3)}`,
+    executable_path: `/opt/py${i}/bin/python`, status: "READY", enabled: true,
+    is_default: i === 0, profile_id: `py-prof-${i}`,
+  }));
+  s.run(`tpManagedPyVersionsCache = ${JSON.stringify(py12)}; tpPagerStates.pyVersions.page = 1; tpPagerStates.pyVersions.size = 10; renderTpPythonVersions();`);
+  const pyTbody = s.nodes.get("tp-python-versions-table").tBodies[0];
+  assert.equal(pyTbody.children.length, 10);
+  await btnsOf("tp-pyvers-pager-bar")[2].click();
+  assert.equal(pyTbody.children.length, 2);
+});

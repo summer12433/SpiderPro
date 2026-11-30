@@ -75,6 +75,9 @@ class QuickstartBundleTests(unittest.TestCase):
         env = master["environment"]
         self.assertIn("1", str(env["SPIDERPRO_REQUIRE_AUTH"]))
         self.assertIn("admin123", str(env["SPIDERPRO_DEFAULT_ADMIN_PASSWORD"]))
+        self.assertIn("Asia/Shanghai", str(env["TZ"]))
+        self.assertIn("summer12433/SpiderPro", str(env["SPIDERPRO_GITHUB_REPO"]))
+        self.assertIn("SPIDERPRO_GITHUB_TOKEN", env)
         self.assertEqual(set(master["networks"]), {"spiderpro_internal", "spiderpro_public"})
 
     def test_dockerfile_nonroot_and_static_go_binaries(self):

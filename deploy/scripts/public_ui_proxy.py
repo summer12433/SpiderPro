@@ -17,10 +17,13 @@ import re
 import socket
 import ssl
 import sys
+import threading
 
 UPSTREAM_IP = os.environ.get('SPIDERPRO_UPSTREAM_IP', '127.0.0.1')
 UPSTREAM_PORT = int(os.environ.get('SPIDERPRO_UPSTREAM_PORT', '18445'))
 UPSTREAM_NAME = os.environ.get('SPIDERPRO_UPSTREAM_SNI', 'manage.crawler.internal')
+CLIENT_SOCKET_TIMEOUT_SEC = float(os.environ.get('SPIDERPRO_UI_CLIENT_TIMEOUT_SEC', '60.0'))
+MAX_CONCURRENT_REQUESTS = max(16, int(os.environ.get('SPIDERPRO_UI_MAX_CONCURRENCY', '128')))
 
 
 def _detect_primary_ipv4() -> str:
@@ -209,35 +212,59 @@ def _build_https_redirect_response(raw_head: bytes, fallback_host: str) -> bytes
 
 
 class TLSAutoUpgradeHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer with native TLS 1.2+ and same-port HTTP->HTTPS 308 upgrade."""
+    """ThreadingHTTPServer with native TLS 1.2+, bounded concurrency, and HTTP->HTTPS 308 upgrade."""
 
     def __init__(self, server_address, handler_cls, *, tls_context=None, fallback_host='127.0.0.1'):
         self.tls_context = tls_context
         self.fallback_host = fallback_host
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
         super().__init__(server_address, handler_cls)
 
     def process_request_thread(self, request, client_address):
-        if self.tls_context is not None:
+        if not self._conn_sem.acquire(blocking=False):
             try:
-                request.settimeout(5.0)
-                first = request.recv(1, socket.MSG_PEEK)
-                if not first:
-                    self.shutdown_request(request)
-                    return
-                if first != b'\x16':
-                    # Plain HTTP hit an HTTPS port: issue a clean 308 upgrade redirect without accepting credentials
-                    raw_head = request.recv(4096)
-                    resp = _build_https_redirect_response(raw_head, self.fallback_host)
-                    request.sendall(resp)
-                    self.shutdown_request(request)
-                    return
-                tls_sock = self.tls_context.wrap_socket(request, server_side=True)
-                tls_sock.settimeout(None)
-                request = tls_sock
+                request.settimeout(2.0)
+                request.sendall(
+                    b'HTTP/1.1 503 Service Unavailable\r\n'
+                    b'Content-Type: application/json\r\n'
+                    b'Content-Length: 36\r\n'
+                    b'Connection: close\r\n\r\n'
+                    b'{"code":"PROXY_CONCURRENCY_LIMITED"}'
+                )
             except Exception:
+                pass
+            finally:
                 self.shutdown_request(request)
-                return
-        super().process_request_thread(request, client_address)
+            return
+        try:
+            if self.tls_context is not None:
+                try:
+                    request.settimeout(5.0)
+                    first = request.recv(1, socket.MSG_PEEK)
+                    if not first:
+                        self.shutdown_request(request)
+                        return
+                    if first != b'\x16':
+                        # Plain HTTP hit an HTTPS port: issue a clean 308 upgrade redirect without accepting credentials
+                        raw_head = request.recv(4096)
+                        resp = _build_https_redirect_response(raw_head, self.fallback_host)
+                        request.sendall(resp)
+                        self.shutdown_request(request)
+                        return
+                    tls_sock = self.tls_context.wrap_socket(request, server_side=True)
+                    tls_sock.settimeout(CLIENT_SOCKET_TIMEOUT_SEC)
+                    request = tls_sock
+                except Exception:
+                    self.shutdown_request(request)
+                    return
+            else:
+                try:
+                    request.settimeout(CLIENT_SOCKET_TIMEOUT_SEC)
+                except Exception:
+                    pass
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
 
 class Handler(BaseHTTPRequestHandler):

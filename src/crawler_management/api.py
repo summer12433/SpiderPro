@@ -1569,7 +1569,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         )
 
     @app.post("/api/v1/environments/mirrors/speed-test")
-    def speed_test_mirrors(body: MirrorSpeedTestRequest, p: Credential = Depends(principal)):
+    def speed_test_mirrors(body: MirrorSpeedTestRequest, p: Credential = Depends(operator)):
         return service.test_mirror_speeds(body.ecosystem)
 
     @app.get("/api/v1/projects/cards")
@@ -1727,7 +1727,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         )
 
     @app.post("/api/v1/ai/messages/clear")
-    def clear_ai_messages(session_id: str = "default", p: Credential = Depends(principal)):
+    def clear_ai_messages(session_id: str = "default", p: Credential = Depends(operator)):
         return service.clear_ai_chat_messages(session_id)
 
     @app.post("/api/v1/ai/models")

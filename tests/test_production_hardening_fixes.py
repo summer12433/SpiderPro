@@ -1944,6 +1944,95 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                 missing.append(route)
         self.assertEqual(missing, [], f"POST routes missing from public_ui_proxy.POST_PATHS: {missing}")
 
+    def test_public_ui_proxy_enforces_client_timeout_and_concurrency_cap(self):
+        """public_ui_proxy keeps socket timeouts active (no Slowloris None) and caps concurrency with 503."""
+        import importlib.util
+        import threading
+
+        code_root = Path(__file__).resolve().parents[1]
+        proxy_path = code_root / "deploy/scripts/public_ui_proxy.py"
+        proxy_txt = proxy_path.read_text(encoding="utf-8")
+        self.assertNotIn("settimeout(None)", proxy_txt)
+
+        spec = importlib.util.spec_from_file_location("sp_public_ui_proxy_test", proxy_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertGreater(mod.CLIENT_SOCKET_TIMEOUT_SEC, 0)
+        self.assertGreaterEqual(mod.MAX_CONCURRENT_REQUESTS, 32)
+
+        # Simulate semaphore saturation -> process_request_thread sends 503 and closes socket cleanly
+        sent = bytearray()
+        closed = []
+
+        class _FakeSock:
+            def settimeout(self, t):
+                pass
+            def sendall(self, data):
+                sent.extend(data)
+            def close(self):
+                closed.append(True)
+
+        srv = object.__new__(mod.TLSAutoUpgradeHTTPServer)
+        srv._conn_sem = threading.BoundedSemaphore(1)
+        self.assertTrue(srv._conn_sem.acquire(blocking=False))
+        srv.shutdown_request = lambda req: req.close()
+        srv.process_request_thread(_FakeSock(), ("127.0.0.1", 55555))
+        self.assertIn(b"503 Service Unavailable", bytes(sent))
+        self.assertIn(b"PROXY_CONCURRENCY_LIMITED", bytes(sent))
+        self.assertEqual(closed, [True])
+
+    def test_operator_rbac_enforced_on_mirror_speed_test_and_ai_clear(self):
+        """Mutating/active-probe routes mirror speed-test and AI message clear require operator role (403 for readonly)."""
+        import re as _re
+        code_root = Path(__file__).resolve().parents[1]
+        api_txt = (code_root / "src/crawler_management/api.py").read_text(encoding="utf-8")
+        for route in ("/api/v1/environments/mirrors/speed-test", "/api/v1/ai/messages/clear"):
+            m = _re.search(
+                _re.escape(f'@app.post("{route}")') + r"\s+def\s+[a-zA-Z0-9_]+\((.*?)\)\s*:",
+                api_txt,
+                _re.S,
+            )
+            self.assertIsNotNone(m, f"Route {route} not found in api.py")
+            sig = m.group(1)
+            self.assertIn("Depends(operator)", sig, f"Route {route} must require Depends(operator)")
+            self.assertNotIn("Depends(principal)", sig, f"Route {route} must not accept readonly principal")
+
+    def test_service_memory_caches_are_thread_safe_bounded_and_alert_history_200(self):
+        """ManagementService caches evict at configured bounds under concurrency and alert_history keeps 200 events."""
+        from collections import OrderedDict
+        import concurrent.futures
+        import threading
+
+        self.assertEqual(ManagementService.ALERT_HISTORY_MAX_EVENTS, 200)
+        code_root = Path(__file__).resolve().parents[1]
+        svc_txt = (code_root / "src/crawler_management/service.py").read_text(encoding="utf-8")
+        self.assertNotIn('{"events": [*new_events, *events][:50]}', svc_txt)
+        self.assertNotIn('{"events": [ev, *events][:50]}', svc_txt)
+
+        svc = object.__new__(ManagementService)
+        svc._cache_lock = threading.Lock()
+        svc._run_tpl_cache = OrderedDict()
+        svc._live_pkg_cache = OrderedDict()
+
+        def _worker(tid: int):
+            for j in range(100):
+                k = f"run-{tid}-{j}"
+                svc._cache_set("_run_tpl_cache", k, f"tpl-{tid}", 64)
+                _ = svc._cache_get("_run_tpl_cache", k)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(_worker, range(8)))
+        self.assertLessEqual(len(svc._run_tpl_cache), 64)
+
+        # Plain-dict fallback (e.g. object.__new__ mocks without _cache_lock) must also bound safely
+        svc2 = object.__new__(ManagementService)
+        svc2._live_pkg_cache = {}
+        for i in range(40):
+            svc2._cache_set("_live_pkg_cache", f"pip:p{i}", (float(i), []), 10)
+        self.assertEqual(len(svc2._live_pkg_cache), 10)
+        svc2._cache_pop("_live_pkg_cache", "pip:p39")
+        self.assertEqual(len(svc2._live_pkg_cache), 9)
+
 
 if __name__ == "__main__":
     unittest.main()

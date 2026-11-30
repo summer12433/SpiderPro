@@ -2,6 +2,28 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.5] - 2026-11-30
+
+Proxy Slowloris/concurrency hardening, operator RBAC tightening, thread-safe bounded service caches, 200-event alert history retention, Compose env passthrough, Go download timeout guard, and 100% Web UI table pagination coverage.
+
+### Fixed
+- **Public UI Proxy Slowloris & Concurrency Protection (`deploy/scripts/public_ui_proxy.py`)**:
+  - Kept active `CLIENT_SOCKET_TIMEOUT_SEC` (`60.0s`) on client sockets after TLS handshake (removed `tls_sock.settimeout(None)`) and bounded concurrent connections via `threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS=128)` returning `503 PROXY_CONCURRENCY_LIMITED` when saturated
+- **Operator RBAC Hardening (`src/crawler_management/api.py`)**:
+  - Tightened `POST /api/v1/environments/mirrors/speed-test` and `POST /api/v1/ai/messages/clear` from `Depends(principal)` to `Depends(operator)` so `readonly` users receive `403`
+- **Thread-Safe Bounded In-Memory Caches (`src/crawler_management/service.py`)**:
+  - Added `self._cache_lock` and `OrderedDict` LRU eviction caps across `_run_tpl_cache` (`2048`), `_live_pkg_cache` (`128`), `_local_master_wid_cache` (`256`), and `_entity_map_cache` (`32`), eliminating concurrent dict mutation hazards and unbounded growth in `_resolve_runs_ownership`
+- **Alert History Retention Cap (`src/crawler_management/service.py`)**:
+  - Raised `alert_history` persistence cap across all 6 write paths from hardcoded `50` to `ALERT_HISTORY_MAX_EVENTS = 200` to match the new `10/20/50` pagination UI
+- **Worker Project Archive Download Client Timeout (`worker/agent/project_download.go`)**:
+  - Applied `copyClient.Timeout = bounded` unconditionally so the default `120s` download deadline is always enforced on `http.Client` as well as request context
+- **Quickstart Docker Compose Environment Passthrough (`deploy/quickstart/docker-compose.yml`)**:
+  - Passed through `TZ` (`Asia/Shanghai` default), `SPIDERPRO_GITHUB_REPO`, and `SPIDERPRO_GITHUB_TOKEN` into the `master` container
+
+### Added
+- **Final 3 Admin/Settings Tables Paginated (`src/crawler_management/spiderpro/`)**:
+  - Added `.tp-std-pager` (`10 / 20 / 50`) pagination to **Users & Roles** (`#tp-users-pager-bar`, resetting to page 1 on filter/sort), **Global Environment Variables** (`#tp-envvars-pager-bar`), and **Installed Python Versions** (`#tp-pyvers-pager-bar`), covered by automated UI behavior test #55
+
 ## [v1.0.4] - 2026-11-30
 
 Atomic self-updating `upgrade-master.sh` fix (prevents Bash in-place overwrite parse error during cross-version upgrades).

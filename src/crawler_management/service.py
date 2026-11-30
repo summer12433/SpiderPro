@@ -1332,6 +1332,12 @@ class TaskTemplate:
 
 
 class ManagementService:
+    ALERT_HISTORY_MAX_EVENTS = 200
+    _LIVE_PKG_CACHE_MAX = 128
+    _RUN_TPL_CACHE_MAX = 2048
+    _LOCAL_MASTER_WID_CACHE_MAX = 256
+    _ENTITY_MAP_CACHE_MAX = 32
+
     def __init__(self, connection_factory: Callable, templates: tuple[TaskTemplate, ...], *,
                  projects=None, installed_versions=None):
         self.connect = connection_factory
@@ -1347,17 +1353,60 @@ class ManagementService:
         # receipt. Static mappings are not evidence of a new deployment.
         from .deployments import DeploymentLedger
         self.deployments = DeploymentLedger(self)
-        self._live_pkg_cache: dict[str, tuple[float, list[dict]]] = {}
-        self._run_tpl_cache: dict[str, str] = {}
-        self._local_master_wid_cache: dict[str, tuple[float, bool]] = {}
+        self._cache_lock = threading.Lock()
+        self._live_pkg_cache: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
+        self._run_tpl_cache: OrderedDict[str, str] = OrderedDict()
+        self._local_master_wid_cache: OrderedDict[str, tuple[float, bool]] = OrderedDict()
         self._last_live_stream_sweep_ts: float = 0.0
         self._telemetry_cache: OrderedDict[tuple[str, tuple[str, ...]], tuple[tuple[int, int], dict]] = OrderedDict()
         self._telemetry_cache_lock = threading.Lock()
         self._telemetry_cache_max = 256
         self._portable_heartbeats: dict[str, dict] = {}
         self._portable_hb_db_last: dict[str, float] = {}
-        self._entity_map_cache: dict[str, tuple[float, dict[str, dict]]] = {}
+        self._entity_map_cache: OrderedDict[str, tuple[float, dict[str, dict]]] = OrderedDict()
         self._entity_map_cache_enabled = True
+
+    def _get_cache_lock(self):
+        lock = getattr(self, "_cache_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            try:
+                self._cache_lock = lock
+            except Exception:
+                pass
+        return lock
+
+    def _cache_get(self, attr: str, key: str):
+        cache = getattr(self, attr, None)
+        if not isinstance(cache, dict):
+            return None
+        with self._get_cache_lock():
+            val = cache.get(key)
+            if val is not None and isinstance(cache, OrderedDict):
+                cache.move_to_end(key)
+            return val
+
+    def _cache_set(self, attr: str, key: str, value, max_size: int) -> None:
+        cache = getattr(self, attr, None)
+        if not isinstance(cache, dict):
+            return
+        with self._get_cache_lock():
+            cache[key] = value
+            if isinstance(cache, OrderedDict):
+                cache.move_to_end(key)
+                while len(cache) > max_size:
+                    cache.popitem(last=False)
+            elif len(cache) > max_size:
+                overflow = len(cache) - max_size
+                for old_k in list(cache.keys())[:overflow]:
+                    cache.pop(old_k, None)
+
+    def _cache_pop(self, attr: str, key: str) -> None:
+        cache = getattr(self, attr, None)
+        if not isinstance(cache, dict):
+            return
+        with self._get_cache_lock():
+            cache.pop(key, None)
 
     @contextmanager
     def transaction(self):
@@ -1438,9 +1487,8 @@ class ManagementService:
         if clean_wid.lower() in {"local", "localhost", "master"}:
             return True
         use_cache = not (host_label or install_dir or scanned_hostname)
-        lm_cache = getattr(self, "_local_master_wid_cache", None)
-        if use_cache and isinstance(lm_cache, dict):
-            cached = lm_cache.get(clean_wid)
+        if use_cache:
+            cached = self._cache_get("_local_master_wid_cache", clean_wid)
             if cached and (time.monotonic() - cached[0]) < 60.0:
                 return bool(cached[1])
         local_ips = _detect_local_ipv4_set()
@@ -1449,8 +1497,8 @@ class ManagementService:
         except Exception:
             local_hn = ""
         if local_hn and (clean_wid.lower() == local_hn or str(scanned_hostname or "").strip().lower() == local_hn):
-            if use_cache and isinstance(lm_cache, dict):
-                lm_cache[clean_wid] = (time.monotonic(), True)
+            if use_cache:
+                self._cache_set("_local_master_wid_cache", clean_wid, (time.monotonic(), True), self._LOCAL_MASTER_WID_CACHE_MAX)
             return True
         hl = str(host_label or "")
         if "master" in hl.lower():
@@ -1476,8 +1524,8 @@ class ManagementService:
                                 break
             except Exception:
                 pass
-        if use_cache and isinstance(lm_cache, dict):
-            lm_cache[clean_wid] = (time.monotonic(), res)
+        if use_cache:
+            self._cache_set("_local_master_wid_cache", clean_wid, (time.monotonic(), res), self._LOCAL_MASTER_WID_CACHE_MAX)
         return res
 
     def _default_worker_id(self) -> str:
@@ -1654,10 +1702,7 @@ class ManagementService:
                 attempt_id,dispatch_id,worker_id,fencing_generation) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (actor, key_hash, request_hash, run, attempt, dispatch, worker_id, generation))
             self.audit(cur, actor, "run.created", run, dispatch)
-        self._run_tpl_cache[run] = t.template_id
-        if len(self._run_tpl_cache) > 512:
-            for old_k in list(self._run_tpl_cache.keys())[:128]:
-                self._run_tpl_cache.pop(old_k, None)
+        self._cache_set("_run_tpl_cache", run, t.template_id, self._RUN_TPL_CACHE_MAX)
         try:
             rt_pl = json.dumps({"template_id": t.template_id}, sort_keys=True)
             rt_kh = digest(f"runtpl:{run}".encode("utf-8"))
@@ -10023,7 +10068,7 @@ if __name__ == "__main__":
         import subprocess
         now_ts = time.monotonic()
         cache_key = "pip:" + profile_id
-        cached = self._live_pkg_cache.get(cache_key)
+        cached = self._cache_get("_live_pkg_cache", cache_key)
         if cached and (now_ts - cached[0]) < 180.0:
             return list(cached[1])
         found: list[dict] = []
@@ -10098,14 +10143,14 @@ if __name__ == "__main__":
                         break
             except Exception:
                 found = []
-        self._live_pkg_cache[cache_key] = (now_ts, found)
+        self._cache_set("_live_pkg_cache", cache_key, (now_ts, found), self._LIVE_PKG_CACHE_MAX)
         return list(found)
 
     def _probe_live_npm_packages(self, profile_id: str, rt: dict) -> list[dict]:
         import subprocess
         now_ts = time.monotonic()
         cache_key = "npm:" + profile_id
-        cached = self._live_pkg_cache.get(cache_key)
+        cached = self._cache_get("_live_pkg_cache", cache_key)
         if cached and (now_ts - cached[0]) < 180.0:
             return list(cached[1])
         found: list[dict] = []
@@ -10136,7 +10181,7 @@ if __name__ == "__main__":
                             })
                 except Exception:
                     found = []
-        self._live_pkg_cache[cache_key] = (now_ts, found)
+        self._cache_set("_live_pkg_cache", cache_key, (now_ts, found), self._LIVE_PKG_CACHE_MAX)
         return list(found)
 
     def list_runtime_packages(self, profile_id: str) -> dict:
@@ -10334,7 +10379,7 @@ if __name__ == "__main__":
                         actor_id, idempotency_key_sha256, request_sha256
                     ) VALUES (%s,%s,%s,%s,'INSTALL',%s,%s,%s,%s)""",
                     (uuid4(), profile_id, pn, pv, sync_run_id, actor, sub_key, req_hash))
-        self._live_pkg_cache.pop("pip:" + profile_id, None)
+        self._cache_pop("_live_pkg_cache", "pip:" + profile_id)
         res = self.list_runtime_packages(profile_id)
         res["sync_run_id"] = str(sync_run_id) if sync_run_id else None
         res["execution_mode"] = exec_res["execution_mode"]
@@ -10375,7 +10420,7 @@ if __name__ == "__main__":
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,'removed','UNINSTALL',NULL,%s,%s,%s)""",
                 (uuid4(), profile_id, clean_pkg, actor, key_hash, req_hash))
-        self._live_pkg_cache.pop("pip:" + profile_id, None)
+        self._cache_pop("_live_pkg_cache", "pip:" + profile_id)
         return {
             "profile_id": profile_id, "package_name": clean_pkg, "deleted": True,
             "execution_mode": exec_res["execution_mode"], "exit_code": exec_res["exit_code"],
@@ -10643,7 +10688,7 @@ if __name__ == "__main__":
                         actor_id, idempotency_key_sha256, request_sha256
                     ) VALUES (%s,%s,%s,%s,'INSTALL',%s,%s,%s,%s)""",
                     (uuid4(), profile_id, pn, pv, sync_run_id, actor, sub_key, req_hash))
-        self._live_pkg_cache.pop("npm:" + profile_id, None)
+        self._cache_pop("_live_pkg_cache", "npm:" + profile_id)
         res = self.list_runtime_npm_packages(profile_id)
         res["sync_run_id"] = str(sync_run_id) if sync_run_id else None
         res["execution_mode"] = exec_res["execution_mode"]
@@ -10684,7 +10729,7 @@ if __name__ == "__main__":
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,'removed','UNINSTALL',NULL,%s,%s,%s)""",
                 (uuid4(), profile_id, clean_pkg, actor, key_hash, req_hash))
-        self._live_pkg_cache.pop("npm:" + profile_id, None)
+        self._cache_pop("_live_pkg_cache", "npm:" + profile_id)
         return {
             "profile_id": profile_id, "package_name": clean_pkg, "deleted": True,
             "execution_mode": exec_res["execution_mode"], "exit_code": exec_res["exit_code"],
@@ -13019,11 +13064,10 @@ if __name__ == "__main__":
     # ------------------------------------------------------------------
     def _latest_entity_map(self, entity_type: str) -> dict[str, dict]:
         cache_enabled = bool(getattr(self, "_entity_map_cache_enabled", False))
-        ent_cache = getattr(self, "_entity_map_cache", None) if cache_enabled else None
         now_m = time.monotonic()
         out: dict[str, dict] | None = None
-        if ent_cache is not None:
-            cached = ent_cache.get(entity_type)
+        if cache_enabled:
+            cached = self._cache_get("_entity_map_cache", entity_type)
             if cached is not None and (now_m - cached[0]) < 10.0:
                 out = dict(cached[1])
         if out is None:
@@ -13046,8 +13090,8 @@ if __name__ == "__main__":
                         "payload": dict(r["payload_json"] or {}),
                         "updated_at": r.get("recorded_at"),
                     }
-            if ent_cache is not None:
-                ent_cache[entity_type] = (now_m, dict(out))
+            if cache_enabled:
+                self._cache_set("_entity_map_cache", entity_type, (now_m, dict(out)), self._ENTITY_MAP_CACHE_MAX)
         if entity_type == "node":
             hb_mem = getattr(self, "_portable_heartbeats", None) or {}
             for wid, rec in list(hb_mem.items()):
@@ -13121,9 +13165,7 @@ if __name__ == "__main__":
                 ) VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s)""",
                 (uuid4(), entity_type, clean_id, action, json.dumps(clean_payload), actor, key_hash, req_hash))
 
-        ent_cache = getattr(self, "_entity_map_cache", None)
-        if isinstance(ent_cache, dict):
-            ent_cache.pop(entity_type, None)
+        self._cache_pop("_entity_map_cache", entity_type)
 
         if entity_type == "task" and action == "DELETE":
             scheds_to_pause: list[str] = [clean_id]
@@ -13212,8 +13254,9 @@ if __name__ == "__main__":
         if not run_ids:
             return run_to_sched, run_to_tpl
         for rid in run_ids:
-            if rid in self._run_tpl_cache:
-                run_to_tpl[rid] = self._run_tpl_cache[rid]
+            cached_tpl = self._cache_get("_run_tpl_cache", rid)
+            if cached_tpl:
+                run_to_tpl[rid] = cached_tpl
         try:
             with self.transaction() as cur:
                 cur.execute("""SELECT run_id, schedule_id FROM crawler.schedule_triggers
@@ -13233,7 +13276,7 @@ if __name__ == "__main__":
                         if eid.startswith("runtpl:") and tpl_v:
                             rid_k = eid[len("runtpl:"):]
                             run_to_tpl[rid_k] = tpl_v
-                            self._run_tpl_cache[rid_k] = tpl_v
+                            self._cache_set("_run_tpl_cache", rid_k, tpl_v, self._RUN_TPL_CACHE_MAX)
         except Exception:
             pass
         return run_to_sched, run_to_tpl
@@ -14884,7 +14927,7 @@ if __name__ == "__main__":
         if new_events:
             self.record_entity_lifecycle(
                 actor, "notification_config", "alert_history", "UPSERT",
-                {"events": [*new_events, *events][:50]},
+                {"events": [*new_events, *events][:self.ALERT_HISTORY_MAX_EVENTS]},
                 key=f"{key[:88]}-rhist"[:128],
             )
         if state_changed:
@@ -15025,7 +15068,7 @@ if __name__ == "__main__":
             )
             self.record_entity_lifecycle(
                 actor, "notification_config", "alert_history", "UPSERT",
-                {"events": [*new_events, *events][:50]},
+                {"events": [*new_events, *events][:self.ALERT_HISTORY_MAX_EVENTS]},
                 key=f"{key[:88]}-bfhist"[:128],
             )
         return dispatched
@@ -15195,7 +15238,7 @@ if __name__ == "__main__":
         if new_events:
             self.record_entity_lifecycle(
                 actor, "notification_config", "alert_history", "UPSERT",
-                {"events": [*new_events, *events][:50]},
+                {"events": [*new_events, *events][:self.ALERT_HISTORY_MAX_EVENTS]},
                 key=f"{key[:90]}-ahist"[:128],
             )
         if new_events or cur_offline != prev_offline or len(seen_runs) != len(cursor_pl.get("notified_run_ids") or []):
@@ -15300,7 +15343,7 @@ if __name__ == "__main__":
         if new_events:
             self.record_entity_lifecycle(
                 actor, "notification_config", "alert_history", "UPSERT",
-                {"events": [*new_events, *events][:50]},
+                {"events": [*new_events, *events][:self.ALERT_HISTORY_MAX_EVENTS]},
                 key=f"{key[:88]}-dhist"[:128],
             )
         if state_changed:
@@ -15407,7 +15450,7 @@ if __name__ == "__main__":
         if new_events:
             self.record_entity_lifecycle(
                 actor, "notification_config", "alert_history", "UPSERT",
-                {"events": [*new_events, *events][:50]},
+                {"events": [*new_events, *events][:self.ALERT_HISTORY_MAX_EVENTS]},
                 key=f"{key[:88]}-chist"[:128],
             )
         if state_changed:
@@ -15483,7 +15526,7 @@ if __name__ == "__main__":
             "status": ext["status"],
             "summary": summary_txt,
         }
-        self.record_entity_lifecycle(actor, "notification_config", "alert_history", "UPSERT", {"events": [ev, *events][:50]}, key=key)
+        self.record_entity_lifecycle(actor, "notification_config", "alert_history", "UPSERT", {"events": [ev, *events][:self.ALERT_HISTORY_MAX_EVENTS]}, key=key)
         return self.get_taskpyro_alerts_overview()
 
     def get_taskpyro_license_info(self) -> dict:

@@ -7736,6 +7736,7 @@ function renderTpUsersTable() {
   });
 
   const canManageUsers = operator() && (tpRole === "admin" || !tpRole);
+  const pagerSt = tpPagerStates.users || (tpPagerStates.users = { page: 1, size: 10 });
   if (!filtered.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
@@ -7746,8 +7747,11 @@ function renderTpUsersTable() {
       : "当前暂无用户记录，请点击右上角「👤+ 添加用户」创建账号。";
     tr.appendChild(td);
     tbody.appendChild(tr);
+    if (typeof renderTpStandardPager === "function") renderTpStandardPager("tp-users-pager-bar", 0, pagerSt, renderTpUsersTable);
   } else {
-    for (const u of filtered) {
+    const pagedUsers = typeof sliceByTpPager === "function" ? sliceByTpPager(filtered, pagerSt) : filtered;
+    if (typeof renderTpStandardPager === "function") renderTpStandardPager("tp-users-pager-bar", filtered.length, pagerSt, renderTpUsersTable);
+    for (const u of pagedUsers) {
       const tr = document.createElement("tr");
       const tdChk = document.createElement("td");
       const chk = document.createElement("input");
@@ -7808,9 +7812,17 @@ function renderTpUsersTable() {
       tbody.appendChild(tr);
     }
   }
+  const totalUsers = filtered.length;
+  const totalUserPages = Math.max(1, Math.ceil(totalUsers / pagerSt.size));
+  const fromUserIdx = totalUsers === 0 ? 0 : ((pagerSt.page - 1) * pagerSt.size + 1);
+  const toUserIdx = Math.min(totalUsers, pagerSt.page * pagerSt.size);
   if ($("tp-users-footer-summary")) {
-    const n = filtered.length;
-    $("tp-users-footer-summary").textContent = n ? ("显示 1 到 " + n + " 条，共 " + n + " 条") : "显示 0 到 0 条，共 0 条";
+    $("tp-users-footer-summary").textContent = totalUsers
+      ? ("显示 " + fromUserIdx + " 到 " + toUserIdx + " 条，共 " + totalUsers + " 条")
+      : "显示 0 到 0 条，共 0 条";
+  }
+  if ($("tp-users-page-indicator")) {
+    $("tp-users-page-indicator").textContent = "第 " + pagerSt.page + " 页，共 " + totalUserPages + " 页";
   }
 }
 
@@ -8004,15 +8016,16 @@ if ($("tp-open-add-user-btn")) {
   $("tp-open-add-user-btn").addEventListener("click", () => openTpUserModal(null));
 }
 if ($("tp-users-filter-input")) {
-  $("tp-users-filter-input").addEventListener("input", renderTpUsersTable);
+  $("tp-users-filter-input").addEventListener("input", () => { tpPagerStates.users.page = 1; renderTpUsersTable(); });
 }
 if ($("tp-users-role-filter")) {
-  $("tp-users-role-filter").addEventListener("change", renderTpUsersTable);
+  $("tp-users-role-filter").addEventListener("change", () => { tpPagerStates.users.page = 1; renderTpUsersTable(); });
 }
 if ($("tp-users-reset-btn")) {
   $("tp-users-reset-btn").addEventListener("click", () => {
     if ($("tp-users-filter-input")) $("tp-users-filter-input").value = "";
     if ($("tp-users-role-filter")) $("tp-users-role-filter").value = "";
+    tpPagerStates.users.page = 1;
     renderTpUsersTable();
     showToast("已重置用户筛选条件");
   });
@@ -8021,6 +8034,7 @@ if ($("tp-sort-name")) {
   $("tp-sort-name").addEventListener("click", () => {
     tpUsersSortAsc = tpUsersSortKey === "name" ? !tpUsersSortAsc : true;
     tpUsersSortKey = "name";
+    tpPagerStates.users.page = 1;
     renderTpUsersTable();
   });
 }
@@ -8028,6 +8042,7 @@ if ($("tp-sort-role")) {
   $("tp-sort-role").addEventListener("click", () => {
     tpUsersSortAsc = tpUsersSortKey === "role" ? !tpUsersSortAsc : true;
     tpUsersSortKey = "role";
+    tpPagerStates.users.page = 1;
     renderTpUsersTable();
   });
 }
@@ -8698,6 +8713,7 @@ function renderTpPythonVersions() {
   const coveredNodes = new Set(rows.map((r) => r.worker_id).filter(Boolean)).size;
   const totalNodes = (cache.workers || []).length || coveredNodes;
   if ($("sp-pyver-kpi-nodes")) $("sp-pyver-kpi-nodes").textContent = coveredNodes + " / " + totalNodes + " 节点";
+  const pagerSt = tpPagerStates.pyVersions || (tpPagerStates.pyVersions = { page: 1, size: 10 });
   if (!rows.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
@@ -8706,9 +8722,12 @@ function renderTpPythonVersions() {
     td.textContent = "等待同步节点 Python 解释器版本…";
     tr.appendChild(td);
     tbody.appendChild(tr);
+    if (typeof renderTpStandardPager === "function") renderTpStandardPager("tp-pyvers-pager-bar", 0, pagerSt, renderTpPythonVersions);
     return;
   }
-  for (const pv of rows) {
+  const pagedRows = typeof sliceByTpPager === "function" ? sliceByTpPager(rows, pagerSt) : rows;
+  if (typeof renderTpStandardPager === "function") renderTpStandardPager("tp-pyvers-pager-bar", rows.length, pagerSt, renderTpPythonVersions);
+  for (const pv of pagedRows) {
     const tr = document.createElement("tr");
     const pathCode = document.createElement("code");
     pathCode.textContent = pv.executable_path || "/usr/bin/python3";
@@ -8865,16 +8884,15 @@ if ($("tp-wf-add-step-btn")) {
   });
 }
 
-async function loadTpEnvVars() {
-  if (!IS_REAL_BROWSER) return;
-  const body = await request("/api/v1/settings/env-vars").catch(() => ({ env_vars: [] }));
-  cache.tpEnvVars = body.env_vars || [];
-  if ($("tp-envvars-count")) $("tp-envvars-count").textContent = cache.tpEnvVars.length + " 个变量";
+function renderTpEnvVarsTable() {
+  const rows = Array.isArray(cache.tpEnvVars) ? cache.tpEnvVars : [];
+  if ($("tp-envvars-count")) $("tp-envvars-count").textContent = rows.length + " 个变量";
   const tbl = $("tp-envvars-table");
   if (!tbl || !tbl.tBodies || !tbl.tBodies[0]) return;
   const tbody = tbl.tBodies[0];
   tbody.textContent = "";
-  if (!cache.tpEnvVars.length) {
+  const pagerSt = tpPagerStates.envVars || (tpPagerStates.envVars = { page: 1, size: 10 });
+  if (!rows.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 6;
@@ -8882,9 +8900,12 @@ async function loadTpEnvVars() {
     td.textContent = "暂无全局环境变量，在上方输入大写变量名与值点击「创建 / 更新变量」即可添加。";
     tr.appendChild(td);
     tbody.appendChild(tr);
+    if (typeof renderTpStandardPager === "function") renderTpStandardPager("tp-envvars-pager-bar", 0, pagerSt, renderTpEnvVarsTable);
     return;
   }
-  for (const ev of cache.tpEnvVars) {
+  const pagedRows = typeof sliceByTpPager === "function" ? sliceByTpPager(rows, pagerSt) : rows;
+  if (typeof renderTpStandardPager === "function") renderTpStandardPager("tp-envvars-pager-bar", rows.length, pagerSt, renderTpEnvVarsTable);
+  for (const ev of pagedRows) {
     const tr = document.createElement("tr");
     const codeEl = document.createElement("code");
     codeEl.className = "tp-code-chip";
@@ -8911,6 +8932,13 @@ async function loadTpEnvVars() {
     }
     tbody.appendChild(tr);
   }
+}
+
+async function loadTpEnvVars() {
+  if (!IS_REAL_BROWSER) return;
+  const body = await request("/api/v1/settings/env-vars").catch(() => ({ env_vars: [] }));
+  cache.tpEnvVars = body.env_vars || [];
+  renderTpEnvVarsTable();
 }
 if ($("tp-envvar-create-btn")) {
   $("tp-envvar-create-btn").addEventListener("click", async () => {
@@ -13183,6 +13211,9 @@ const tpPagerStates = {
   netdisk: { page: 1, size: 10 },
   taskHistory: { page: 1, size: 10 },
   workflowHistory: { page: 1, size: 10 },
+  users: { page: 1, size: 10 },
+  envVars: { page: 1, size: 10 },
+  pyVersions: { page: 1, size: 10 },
 };
 let tpAlertHistoryCache = [];
 let tpTaskHistoryModalState = { taskItem: null, rows: [] };
