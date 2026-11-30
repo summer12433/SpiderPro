@@ -2,6 +2,22 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.6] - 2026-11-30
+
+Automated Go `worker-agent` Release binary publishing and one-command atomic Worker upgrade pipeline.
+
+### Added
+- **Standalone Linux Worker Atomic Upgrader (`deploy/scripts/upgrade-worker.sh`)**:
+  - Downloads official prebuilt `worker-agent-linux-<arch>` binaries from GitHub Releases with strict `.sha256` verification (falling back to local `go build` when a Go toolchain is present, or `--binary <file>` for offline upgrades)
+  - Validates new binary against `/home/crawler-platform-worker/etc/worker-agent.json --check-config` and inspects `/proc/<MainPID>/task/<MainPID>/children` to refuse interrupting active crawler runs (exit code `42`, overrideable via `--force`)
+  - Atomically swaps `bin/worker-agent`, rotates the hardened preflight SHA-256 pin in `deploy/preflight/crawler-platform-worker-worker.sh`, verifies `LINUX_SERVICE_PREFLIGHT_OK`, restarts `crawler-platform-worker-worker.service`, and auto-rolls back on any failure
+- **Co-Located Worker Sync in `deploy/scripts/upgrade-master.sh`**:
+  - Installs/updates `deploy/scripts/upgrade-worker.sh` atomically and automatically syncs co-located `/home/crawler-platform-worker/bin/worker-agent` after Master health verification (skippable via `--skip-worker`, never blocking or rolling back Master on active crawler tasks)
+- **Automated Release Binary CI (`.github/workflows/release-binaries.yml`)**:
+  - Automatically cross-compiles static (`CGO_ENABLED=0`) `worker-agent-linux-amd64`, `worker-agent-linux-arm64`, and `worker-agent-windows-amd64.exe` binaries with `.sha256` and `SHA256SUMS.txt` and attaches them to every published GitHub Release
+- **CI & Unit Regression Coverage**:
+  - Added `upgrade-worker.sh` sandbox `--check-config`, atomic swap, and preflight SHA-256 pin rotation checks to `quickstart-docker-smoke` CI and `tests/test_system_update.py`
+
 ## [v1.0.5] - 2026-11-30
 
 Proxy Slowloris/concurrency hardening, operator RBAC tightening, thread-safe bounded service caches, 200-event alert history retention, Compose env passthrough, Go download timeout guard, and 100% Web UI table pagination coverage.

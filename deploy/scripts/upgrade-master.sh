@@ -12,8 +12,8 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 用法:
-  upgrade-master.sh [--repo <owner/repo|https://github.com/owner/repo>] [--version <vX.Y.Z|latest>] [--dry-run] [--app-root <dir>] [--skip-restart]
-  upgrade-master.sh --archive <release.tar.gz> [--dry-run] [--app-root <dir>] [--skip-restart]
+  upgrade-master.sh [--repo <owner/repo|https://github.com/owner/repo>] [--version <vX.Y.Z|latest>] [--dry-run] [--app-root <dir>] [--worker-root <dir>] [--skip-worker] [--skip-restart]
+  upgrade-master.sh --archive <release.tar.gz> [--dry-run] [--app-root <dir>] [--worker-root <dir>] [--skip-worker] [--skip-restart]
 EOF
   exit 1
 }
@@ -30,11 +30,13 @@ atomic_install_file() {
 
 main() {
   local APP_ROOT="${SPIDERPRO_MASTER_ROOT:-/home/crawler-platform-master}"
+  local WORKER_ROOT="${SPIDERPRO_WORKER_ROOT:-/home/crawler-platform-worker}"
   local REPO="${SPIDERPRO_GITHUB_REPO:-summer12433/SpiderPro}"
   local VERSION_TAG="latest"
   local LOCAL_ARCHIVE=""
   local DRY_RUN=0
   local SKIP_RESTART=0
+  local SKIP_WORKER=0
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -42,8 +44,10 @@ main() {
       --version) VERSION_TAG="${2:-latest}"; shift 2 ;;
       --archive) LOCAL_ARCHIVE="${2:-}"; shift 2 ;;
       --app-root) APP_ROOT="${2:-}"; shift 2 ;;
+      --worker-root) WORKER_ROOT="${2:-}"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift 1 ;;
       --skip-restart) SKIP_RESTART=1; shift 1 ;;
+      --skip-worker) SKIP_WORKER=1; shift 1 ;;
       -h|--help) usage ;;
       *) usage ;;
     esac
@@ -267,6 +271,9 @@ PY
     # 必须通过临时文件原子 mv -f 切换 inode，绝不原地覆写正在执行的脚本
     atomic_install_file "$SRC_ROOT/deploy/scripts/upgrade-master.sh" "${APP_ROOT}/deploy/scripts/upgrade-master.sh" 0755
   fi
+  if [[ -f "$SRC_ROOT/deploy/scripts/upgrade-worker.sh" && -d "${APP_ROOT}/deploy/scripts" ]]; then
+    atomic_install_file "$SRC_ROOT/deploy/scripts/upgrade-worker.sh" "${APP_ROOT}/deploy/scripts/upgrade-worker.sh" 0755
+  fi
   find "${APP_ROOT}/app" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
   if [[ -n "$APP_OWNER" ]]; then
     chown -R "$APP_OWNER" "${APP_ROOT}/app"
@@ -427,9 +434,34 @@ PY
   fi
 
   trap - ERR
-  rm -rf "$WORK_DIR"
   local NEW_VER
   NEW_VER="$(tr -d '\r\n' < "${APP_ROOT}/app/VERSION" 2>/dev/null || echo "$TARGET_VER")"
+
+  # 若本机共存 Linux Worker 节点，尝试同步升级 worker-agent 二进制（绝不阻断或回滚已完成的主控升级）
+  if [[ "$SKIP_WORKER" -eq 0 && -f "${WORKER_ROOT}/bin/worker-agent" ]]; then
+    local WORKER_UPG_BIN="$SRC_ROOT/deploy/scripts/upgrade-worker.sh"
+    if [[ ! -f "$WORKER_UPG_BIN" && -f "${APP_ROOT}/deploy/scripts/upgrade-worker.sh" ]]; then
+      WORKER_UPG_BIN="${APP_ROOT}/deploy/scripts/upgrade-worker.sh"
+    fi
+    if [[ -f "$WORKER_UPG_BIN" ]]; then
+      echo "[5b/5] 检测到本机共存 Worker 节点 (${WORKER_ROOT})，同步升级 worker-agent..."
+      local W_ARGS=(--repo "$REPO" --version "$RESOLVED_TAG" --worker-root "$WORKER_ROOT" --source-dir "$SRC_ROOT")
+      if [[ "$SKIP_RESTART" -eq 1 ]]; then
+        W_ARGS+=(--skip-restart)
+      fi
+      local W_RC=0
+      /bin/bash "$WORKER_UPG_BIN" "${W_ARGS[@]}" || W_RC=$?
+      if [[ "$W_RC" -eq 42 ]]; then
+        echo "[WARN] 本机 worker-agent 正在执行采集任务，已延后升级；任务空闲后可执行: sudo bash ${APP_ROOT}/deploy/scripts/upgrade-worker.sh --repo ${REPO} --version ${RESOLVED_TAG}" >&2
+      elif [[ "$W_RC" -eq 43 ]]; then
+        echo "[WARN] Release ${RESOLVED_TAG} 暂无预编译 worker-agent 资产且本机无 Go 工具链，已跳过本机 worker-agent 升级。" >&2
+      elif [[ "$W_RC" -ne 0 ]]; then
+        echo "[WARN] 本机 worker-agent 同步升级未完成 (rc=${W_RC})，已自动保留原 Worker 二进制；主控升级不受影响。" >&2
+      fi
+    fi
+  fi
+
+  rm -rf "$WORK_DIR"
   echo "[OK] 无损覆盖更新完成！当前版本: ${NEW_VER}（备份保留在 ${BACKUP_DIR}）"
 }
 

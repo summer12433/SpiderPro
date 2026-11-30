@@ -171,6 +171,19 @@ class SystemUpdateTests(unittest.TestCase):
         self.assertIn('mv -f "$tmp" "$dst"', text)
         self.assertIn('main "$@"', text)
         self.assertNotIn('cp -a "$SRC_ROOT/deploy/scripts/upgrade-master.sh"', text)
+        self.assertIn("upgrade-worker.sh", text)
+        self.assertIn("--skip-worker", text)
+
+        worker_script = CODE_ROOT / "deploy" / "scripts" / "upgrade-worker.sh"
+        w_raw = worker_script.read_bytes()
+        self.assertNotIn(b"\r\n", w_raw, "upgrade-worker.sh must use pure LF line endings")
+        w_txt = w_raw.decode("utf-8")
+        self.assertIn("atomic_install_file", w_txt)
+        self.assertIn('main "$@"', w_txt)
+        self.assertIn("--check-config", w_txt)
+        self.assertIn("LINUX_SERVICE_PREFLIGHT_OK", w_txt)
+        self.assertIn("worker-agent-linux-", w_txt)
+        self.assertIn("children", w_txt)
 
         dockerfile = (CODE_ROOT / "deploy" / "quickstart" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("VERSION /app/", dockerfile)

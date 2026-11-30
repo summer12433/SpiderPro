@@ -229,6 +229,33 @@ jobs:
           test -f "${SANDBOX}"/deploy/upgrade-backup-*/etc/python-runtime-manifest.json
           rm -rf "${SANDBOX}"
           echo "CHECK_OK: upgrade-master.sh dry-run, manifest/pin rotation & non-destructive sandbox upgrade (v0.9.0 -> ${UPGRADED_VER}) passed"
+
+          # 10. Verify upgrade-worker.sh syntax, --check-config, preflight SHA-256 pin rotation & atomic swap in sandbox
+          bash -n ../scripts/upgrade-worker.sh
+          W_SB="/tmp/spiderpro-worker-upgrade-sandbox"
+          rm -rf "${W_SB}"
+          mkdir -p "${W_SB}/bin" "${W_SB}/etc" "${W_SB}/deploy/preflight"
+          printf '#!/bin/sh\necho OLD_OK\n' > "${W_SB}/bin/worker-agent"
+          printf '#!/bin/sh\nif [ "$1" = "--config" ] && [ "$3" = "--check-config" ]; then echo WORKER_CONFIG_OK; exit 0; fi\necho NEW_OK\n' > "${W_SB}/worker-agent.candidate"
+          chmod 0755 "${W_SB}/bin/worker-agent" "${W_SB}/worker-agent.candidate"
+          printf '{"worker_id":"sandbox-w1"}\n' > "${W_SB}/etc/worker-agent.json"
+          OLD_W_SHA="$(sha256sum "${W_SB}/bin/worker-agent" | awk '{print $1}')"
+          NEW_W_SHA="$(sha256sum "${W_SB}/worker-agent.candidate" | awk '{print $1}')"
+          cat > "${W_SB}/deploy/preflight/crawler-platform-worker-worker.sh" <<EOF
+          #!/bin/sh
+          set -eu
+          binary="${W_SB}/bin/worker-agent"
+          got="\$(sha256sum "\$binary" | awk '{print \$1}')"
+          test "\$got" = "${OLD_W_SHA}"
+          echo "LINUX_SERVICE_PREFLIGHT_OK"
+          EOF
+          chmod 0755 "${W_SB}/deploy/preflight/crawler-platform-worker-worker.sh"
+          bash ../scripts/upgrade-worker.sh --binary "${W_SB}/worker-agent.candidate" --sha256 "${NEW_W_SHA}" --worker-root "${W_SB}" --skip-restart
+          test "$(sha256sum "${W_SB}/bin/worker-agent" | awk '{print $1}')" = "${NEW_W_SHA}"
+          grep -q "${NEW_W_SHA}" "${W_SB}/deploy/preflight/crawler-platform-worker-worker.sh"
+          test -f "${W_SB}"/deploy/worker-upgrade-backup-*/worker-agent
+          rm -rf "${W_SB}"
+          echo "CHECK_OK: upgrade-worker.sh sandbox --check-config, atomic swap & preflight SHA-256 pin rotation passed"
           echo "QUICKSTART_DOCKER_SMOKE_PASSED"
       - name: Dump container logs on failure
         if: failure()
