@@ -1837,3 +1837,71 @@ test("SpiderPro rebrand, task edit concurrency/backfill restoration, 24h timeout
   assert.equal(taskPost.body.timeout_sec, 43200);
   assert.equal(taskPost.body.max_concurrency, 3);
 });
+
+test("alert push history table paginates cleanly with 10/20/50 page sizes and resets on clear", async () => {
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.includes("/alerts-action") && JSON.parse(options.body).action === "CLEAR") {
+      return { monitoring_enabled: true, online_workers: 2, total_workers: 2, channels: [], events: [] };
+    }
+    return {};
+  });
+  const events25 = Array.from({ length: 25 }, (_, i) => ({
+    occurred_at: `2026-11-30T10:${String(i).padStart(2, "0")}:00Z`,
+    event_kind: "规则告警",
+    target: `spider-job-${i + 1}`,
+    channels: "企业微信群机器人",
+    status: i % 2 === 0 ? "DELIVERED" : "FAILED",
+    summary: `告警流水 #${i + 1}`,
+  }));
+  s.run(`renderTpCleanAlertsCenter({
+    monitoring_enabled: true, online_workers: 2, total_workers: 2,
+    channels: [], events: ${JSON.stringify(events25)},
+  })`);
+
+  const tbody = s.nodes.get("tp-alt-history-tbody");
+  const pager = s.nodes.get("tp-alt-history-pager-bar");
+  const pagerText = () => JSON.stringify(pager);
+  const findButtons = () => pager.children[1].children.filter((el) => String(el.tagName || "").toLowerCase() === "button");
+  const findSelect = () => pager.children[1].children.find((el) => String(el.tagName || "").toLowerCase() === "select");
+
+  // Default 10 per page -> Page 1 has 10 rows (1..10)
+  assert.equal(tbody.children.length, 10);
+  assert.equal(tbody.children[0].children[2].textContent, "spider-job-1");
+  assert.equal(tbody.children[9].children[2].textContent, "spider-job-10");
+  assert.match(pagerText(), /显示 1 到 10 条，共 25 条/);
+  assert.match(pagerText(), /第 1 页，共 3 页/);
+
+  // Click next page › -> Page 2 has 10 rows (11..20)
+  await findButtons()[2].click();
+  assert.equal(tbody.children.length, 10);
+  assert.equal(tbody.children[0].children[2].textContent, "spider-job-11");
+  assert.match(pagerText(), /第 2 页，共 3 页/);
+
+  // Click last page » -> Page 3 has 5 rows (21..25)
+  await findButtons()[3].click();
+  assert.equal(tbody.children.length, 5);
+  assert.equal(tbody.children[0].children[2].textContent, "spider-job-21");
+  assert.equal(tbody.children[4].children[2].textContent, "spider-job-25");
+  assert.match(pagerText(), /显示 21 到 25 条，共 25 条/);
+
+  // Switch page size to 20 -> resets to Page 1 with 20 rows, then Page 2 has 5 rows
+  const sel = findSelect();
+  sel.value = "20";
+  for (const fn of sel.events.change || []) await fn();
+  assert.equal(tbody.children.length, 20);
+  assert.equal(tbody.children[0].children[2].textContent, "spider-job-1");
+  assert.equal(tbody.children[19].children[2].textContent, "spider-job-20");
+  assert.match(pagerText(), /显示 1 到 20 条，共 25 条/);
+  assert.match(pagerText(), /第 1 页，共 2 页/);
+
+  await findButtons()[2].click();
+  assert.equal(tbody.children.length, 5);
+  assert.equal(tbody.children[0].children[2].textContent, "spider-job-21");
+  assert.match(pagerText(), /第 2 页，共 2 页/);
+
+  // Clear history resets to page 1 with empty state and 0 count
+  await s.nodes.get("tp-alt-clear-hist-btn").click();
+  assert.equal(tbody.children.length, 1);
+  assert.match(tbody.children[0].children[0].textContent, /暂无异常告警推送记录/);
+  assert.match(pagerText(), /显示 0 到 0 条，共 0 条/);
+});

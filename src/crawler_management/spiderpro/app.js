@@ -13119,7 +13119,9 @@ const tpPagerStates = {
   tasks: { page: 1, size: 10 },
   projects: { page: 1, size: 10 },
   envs: { page: 1, size: 10 },
+  alertHistory: { page: 1, size: 10 },
 };
+let tpAlertHistoryCache = [];
 
 function sliceByTpPager(items, st) {
   const totalPages = Math.max(1, Math.ceil(items.length / st.size));
@@ -15536,37 +15538,50 @@ function renderTpCleanAlertsCenter(ov) {
     }
   }
 
+  tpAlertHistoryCache = Array.isArray(ov.events) ? ov.events : [];
+  renderTpAlertHistoryTable();
+}
+
+function renderTpAlertHistoryTable() {
   const tbody = $("tp-alt-history-tbody");
-  if (tbody) {
-    tbody.textContent = "";
-    const evs = ov.events || [];
-    if (!evs.length) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 6;
-      td.className = "empty-state";
-      td.textContent = "暂无异常告警推送记录，系统运行正常。";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-    } else {
-      for (const e of evs) {
-        const tr = document.createElement("tr");
-        const stB = document.createElement("span");
-        const stCode = String(e.status || "DELIVERED").toUpperCase();
-        const stCls = stCode === "DELIVERED" ? "tp-pill-green"
-          : (stCode === "FAILED" ? "tp-pill-red"
-            : (stCode === "AUTO_BACKFILL" ? "tp-pill-blue" : "tp-pill-amber"));
-        stB.className = "tp-pill " + stCls;
-        stB.textContent = stCode;
-        for (const c of [formatMasterTime(e.occurred_at || ""), e.event_kind, e.target, e.channels, stB, e.summary]) {
-          const td = document.createElement("td");
-          if (c && typeof c === "object" && c.tagName) td.appendChild(c);
-          else td.textContent = String(c || "-");
-          tr.appendChild(td);
-        }
-        tbody.appendChild(tr);
-      }
+  if (!tbody) return;
+  tbody.textContent = "";
+  const evs = Array.isArray(tpAlertHistoryCache) ? tpAlertHistoryCache : [];
+  const pagerSt = tpPagerStates.alertHistory || (tpPagerStates.alertHistory = { page: 1, size: 10 });
+  if (!evs.length) {
+    pagerSt.page = 1;
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.className = "empty-state";
+    td.textContent = "暂无异常告警推送记录，系统运行正常。";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    if (typeof renderTpStandardPager === "function") {
+      renderTpStandardPager("tp-alt-history-pager-bar", 0, pagerSt, renderTpAlertHistoryTable);
     }
+    return;
+  }
+  const pagedEvs = typeof sliceByTpPager === "function" ? sliceByTpPager(evs, pagerSt) : evs;
+  for (const e of pagedEvs) {
+    const tr = document.createElement("tr");
+    const stB = document.createElement("span");
+    const stCode = String(e.status || "DELIVERED").toUpperCase();
+    const stCls = stCode === "DELIVERED" ? "tp-pill-green"
+      : (stCode === "FAILED" ? "tp-pill-red"
+        : (stCode === "AUTO_BACKFILL" ? "tp-pill-blue" : "tp-pill-amber"));
+    stB.className = "tp-pill " + stCls;
+    stB.textContent = stCode;
+    for (const c of [formatMasterTime(e.occurred_at || ""), e.event_kind, e.target, e.channels, stB, e.summary]) {
+      const td = document.createElement("td");
+      if (c && typeof c === "object" && c.tagName) td.appendChild(c);
+      else td.textContent = String(c || "-");
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  if (typeof renderTpStandardPager === "function") {
+    renderTpStandardPager("tp-alt-history-pager-bar", evs.length, pagerSt, renderTpAlertHistoryTable);
   }
 }
 
@@ -15618,6 +15633,7 @@ if ($("tp-alert-test-fire-btn")) {
     btn.disabled = true;
     try {
       const ov = await post("/api/v1/spiderpro/alerts-action", { action: "TEST" });
+      tpPagerStates.alertHistory.page = 1;
       renderTpCleanAlertsCenter(ov);
       showToast("✅ 测试告警已成功生成并投递");
     } catch (err) {
@@ -15636,6 +15652,7 @@ if ($("tp-alt-clear-hist-btn")) {
     btn.disabled = true;
     try {
       const ov = await post("/api/v1/spiderpro/alerts-action", { action: "CLEAR" });
+      tpPagerStates.alertHistory.page = 1;
       renderTpCleanAlertsCenter(ov);
       showToast("已清空告警记录");
     } catch (err) {
