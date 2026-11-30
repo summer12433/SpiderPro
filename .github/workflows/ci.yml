@@ -70,3 +70,84 @@ jobs:
               sys.exit(1)
           print("SECRET_SCAN_CLEAN")
           PY
+
+  quickstart-docker-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run one-command Docker Compose Master quickstart
+        working-directory: deploy/quickstart
+        run: bash install-master.sh
+      - name: Verify zero DB/Redis host ports, HTTPS 308, mandatory login & API E2E
+        working-directory: deploy/quickstart
+        run: |
+          set -euo pipefail
+          docker compose ps
+
+          # 1. Confirm PostgreSQL 17 and Redis 7 expose ZERO host ports
+          if docker compose port postgres 5432 >/dev/null 2>&1; then
+            echo "ERROR: PostgreSQL 5432 must not be published on host" >&2
+            exit 1
+          fi
+          if docker compose port redis 6379 >/dev/null 2>&1; then
+            echo "ERROR: Redis 6379 must not be published on host" >&2
+            exit 1
+          fi
+          echo "CHECK_OK: PG17 & Redis7 strictly isolated on internal network"
+
+          # 2. Verify HTTPS /healthz returns 200
+          HEALTH_BODY="$(curl -skf https://127.0.0.1:18446/healthz)"
+          echo "HEALTHZ: ${HEALTH_BODY}"
+          echo "${HEALTH_BODY}" | grep -q '"status"'
+
+          # 3. Verify plain HTTP automatically issues 308 Permanent Redirect to HTTPS
+          HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18446/spiderpro)"
+          test "${HTTP_CODE}" = "308"
+          echo "CHECK_OK: plain HTTP -> HTTPS 308 Permanent Redirect"
+
+          # 4. Verify mandatory login blocks unauthenticated API access with 401
+          UNAUTH_CODE="$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:18446/api/v1/projects)"
+          test "${UNAUTH_CODE}" = "401"
+          echo "CHECK_OK: unauthenticated /api/v1/projects rejected with 401"
+
+          # 5. Verify universal default admin/admin123 interactive login + HttpOnly Secure cookie
+          COOKIE_JAR="/tmp/spiderpro_smoke_cookies.txt"
+          LOGIN_HDRS="/tmp/spiderpro_smoke_hdrs.txt"
+          LOGIN_CODE="$(curl -sk -D "${LOGIN_HDRS}" -c "${COOKIE_JAR}" -o /tmp/spiderpro_login.json -w '%{http_code}' \
+            -X POST https://127.0.0.1:18446/api/v1/users/login \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"admin123"}')"
+          test "${LOGIN_CODE}" = "200"
+          grep -qi 'Set-Cookie:.*tp_session=' "${LOGIN_HDRS}"
+          grep -qi 'HttpOnly' "${LOGIN_HDRS}"
+          grep -qi 'Secure' "${LOGIN_HDRS}"
+          echo "CHECK_OK: admin/admin123 login returned 200 with HttpOnly Secure cookie"
+
+          # 6. Verify authenticated /api/v1/me, /api/v1/projects, /api/v1/workers
+          ME_BODY="$(curl -skf -b "${COOKIE_JAR}" https://127.0.0.1:18446/api/v1/me)"
+          echo "${ME_BODY}" | grep -q '"admin"'
+          curl -skf -b "${COOKIE_JAR}" https://127.0.0.1:18446/api/v1/projects >/dev/null
+          curl -skf -b "${COOKIE_JAR}" https://127.0.0.1:18446/api/v1/workers >/dev/null
+          echo "CHECK_OK: authenticated /api/v1/{me,projects,workers} returned 200"
+
+          # 7. Verify logout invalidates session cookie immediately
+          LOGOUT_CODE="$(curl -sk -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' -X POST https://127.0.0.1:18446/api/v1/users/logout)"
+          test "${LOGOUT_CODE}" = "200"
+          AFTER_LOGOUT_CODE="$(curl -sk -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' https://127.0.0.1:18446/api/v1/me)"
+          test "${AFTER_LOGOUT_CODE}" = "401"
+          echo "CHECK_OK: logout invalidated cookie (post-logout /api/v1/me -> 401)"
+
+          # 8. Verify edge-router mTLS listener accepts TCP connection on 18443
+          python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 18443), timeout=5); s.close(); print("CHECK_OK: edge-router TCP 18443 reachable")'
+          echo "QUICKSTART_DOCKER_SMOKE_PASSED"
+      - name: Dump container logs on failure
+        if: failure()
+        working-directory: deploy/quickstart
+        run: |
+          docker compose ps || true
+          docker compose logs --tail=150 master postgres redis || true
+      - name: Clean up quickstart containers and volumes
+        if: always()
+        working-directory: deploy/quickstart
+        run: docker compose down -v || true

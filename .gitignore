@@ -15,8 +15,10 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 
-# JavaScript
+# JavaScript / Docs build
 node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
 
 # Build, evidence and runtime data
 .cache/

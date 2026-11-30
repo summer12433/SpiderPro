@@ -5,6 +5,8 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/summer12433/SpiderPro/actions/workflows/ci.yml"><img src="https://github.com/summer12433/SpiderPro/actions/workflows/ci.yml/badge.svg" alt="SpiderPro CI"></a>
+  <a href="https://summer12433.github.io/SpiderPro/"><img src="https://img.shields.io/badge/在线文档-VitePress-10b981.svg" alt="在线文档站"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB.svg" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8.svg" alt="Go 1.26+">
@@ -14,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> | 简体中文 | <a href="docs/guide/README.md">17 章完整功能与运维手册</a>
+  <a href="README.md">English</a> | 简体中文 | <a href="https://summer12433.github.io/SpiderPro/">在线文档站（VitePress）</a> | <a href="docs/guide/README.md">17 章完整手册（Markdown）</a>
 </p>
 
 ---
