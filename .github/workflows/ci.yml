@@ -86,20 +86,34 @@ jobs:
           docker compose ps
 
           # 1. Confirm PostgreSQL 17 and Redis 7 expose ZERO host ports
-          if docker compose port postgres 5432 >/dev/null 2>&1; then
-            echo "ERROR: PostgreSQL 5432 must not be published on host" >&2
+          PG_CID="$(docker compose ps -q postgres)"
+          REDIS_CID="$(docker compose ps -q redis)"
+          test -n "${PG_CID}" && test -n "${REDIS_CID}"
+          PG_BINDINGS="$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{if $conf}}{{$p}}->{{$conf}}{{end}}{{end}}' "${PG_CID}")"
+          REDIS_BINDINGS="$(docker inspect -f '{{range $p, $conf := .NetworkSettings.Ports}}{{if $conf}}{{$p}}->{{$conf}}{{end}}{{end}}' "${REDIS_CID}")"
+          if [ -n "${PG_BINDINGS}" ]; then
+            echo "ERROR: PostgreSQL must not publish any host port (got: ${PG_BINDINGS})" >&2
             exit 1
           fi
-          if docker compose port redis 6379 >/dev/null 2>&1; then
-            echo "ERROR: Redis 6379 must not be published on host" >&2
+          if [ -n "${REDIS_BINDINGS}" ]; then
+            echo "ERROR: Redis must not publish any host port (got: ${REDIS_BINDINGS})" >&2
             exit 1
           fi
-          echo "CHECK_OK: PG17 & Redis7 strictly isolated on internal network"
+          echo "CHECK_OK: PG17 & Redis7 strictly isolated on internal network (0 host ports)"
 
-          # 2. Verify HTTPS /healthz returns 200
+          # 2. Verify HTTPS /healthz and /spiderpro Web UI return 200
           HEALTH_BODY="$(curl -skf https://127.0.0.1:18446/healthz)"
           echo "HEALTHZ: ${HEALTH_BODY}"
-          echo "${HEALTH_BODY}" | grep -q '"status"'
+          case "${HEALTH_BODY}" in
+            *'"status"'*) ;;
+            *) echo "ERROR: unexpected /healthz body: ${HEALTH_BODY}" >&2; exit 1 ;;
+          esac
+          UI_HTML="$(curl -skf https://127.0.0.1:18446/spiderpro)"
+          case "${UI_HTML}" in
+            *SpiderPro*) ;;
+            *) echo "ERROR: /spiderpro HTML did not contain SpiderPro" >&2; exit 1 ;;
+          esac
+          echo "CHECK_OK: HTTPS /healthz and /spiderpro Web UI returned 200"
 
           # 3. Verify plain HTTP automatically issues 308 Permanent Redirect to HTTPS
           HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18446/spiderpro)"
@@ -131,12 +145,15 @@ jobs:
           curl -skf -b "${COOKIE_JAR}" https://127.0.0.1:18446/api/v1/workers >/dev/null
           echo "CHECK_OK: authenticated /api/v1/{me,projects,workers} returned 200"
 
-          # 7. Verify logout invalidates session cookie immediately
-          LOGOUT_CODE="$(curl -sk -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' -X POST https://127.0.0.1:18446/api/v1/users/logout)"
+          # 7. Verify logout invalidates session token server-side immediately
+          LOGOUT_CODE="$(curl -sk -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' \
+            -X POST https://127.0.0.1:18446/api/v1/users/logout \
+            -H 'Content-Type: application/json' \
+            -d '{}')"
           test "${LOGOUT_CODE}" = "200"
           AFTER_LOGOUT_CODE="$(curl -sk -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' https://127.0.0.1:18446/api/v1/me)"
           test "${AFTER_LOGOUT_CODE}" = "401"
-          echo "CHECK_OK: logout invalidated cookie (post-logout /api/v1/me -> 401)"
+          echo "CHECK_OK: logout invalidated session server-side (post-logout /api/v1/me -> 401)"
 
           # 8. Verify edge-router mTLS listener accepts TCP connection on 18443
           python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 18443), timeout=5); s.close(); print("CHECK_OK: edge-router TCP 18443 reachable")'
