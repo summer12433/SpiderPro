@@ -4278,6 +4278,7 @@ class ManagementService:
                st.enabled AS state_enabled,
                ev.alert_id AS last_alert_id, ev.status AS last_alert_status,
                ev.observed_value AS last_observed_value, ev.evaluated_at AS last_evaluated_at,
+               ev.sample_run_id AS last_sample_run_id,
                coalesce(cnt.firing_count, 0) AS firing_count,
                coalesce(cnt.eval_count, 0) AS eval_count
         FROM crawler.alert_rules r
@@ -4288,7 +4289,7 @@ class ManagementService:
             ORDER BY s.occurred_at DESC, s.event_id DESC LIMIT 1
         ) st ON true
         LEFT JOIN LATERAL (
-            SELECT alert_id, status, observed_value, evaluated_at
+            SELECT alert_id, status, observed_value, evaluated_at, sample_run_id
             FROM crawler.alert_events e
             WHERE e.rule_id = r.rule_id
             ORDER BY e.evaluated_at DESC, e.alert_id DESC LIMIT 1
@@ -4319,6 +4320,7 @@ class ManagementService:
             "last_alert_status": row["last_alert_status"],
             "last_observed_value": row["last_observed_value"],
             "last_evaluated_at": row["last_evaluated_at"],
+            "last_sample_run_id": row.get("last_sample_run_id"),
             "firing_count": int(row.get("firing_count") or 0),
             "eval_count": int(row.get("eval_count") or 0),
             "created_by": row["created_by"],
@@ -4603,16 +4605,32 @@ class ManagementService:
             unit_sfx = "%" if cond == "RUN_HIGH_TECH_FAIL_RATE" else ""
             summary = f"{rule['name']} ({cond}): 观测值 {observed}{unit_sfx} / 阈值 {rule['threshold']}{unit_sfx} (窗口 {win}m) -> {status}"
             skip_persist = False
-            if (not persist_unchanged_ok and status == "OK" and observed == 0
-                    and str(rule.get("last_alert_status") or "").upper() == "OK"
-                    and int(rule.get("last_observed_value") or 0) == 0
-                    and rule.get("last_evaluated_at") is not None):
+            if (not persist_unchanged_ok
+                    and rule.get("last_evaluated_at") is not None
+                    and str(rule.get("last_alert_status") or "").upper() == status
+                    and rule.get("last_observed_value") is not None
+                    and int(rule.get("last_observed_value")) == observed):
                 try:
                     last_ev = rule["last_evaluated_at"]
                     if isinstance(last_ev, str):
                         last_ev = datetime.fromisoformat(last_ev.replace("Z", "+00:00"))
-                    if (datetime.now(timezone.utc) - last_ev).total_seconds() < 21600:
+                    age_sec = (datetime.now(timezone.utc) - last_ev).total_seconds()
+                    if status == "OK" and age_sec < 21600:
                         skip_persist = True
+                    elif status == "FIRING":
+                        last_srun = str(rule.get("last_sample_run_id") or "")
+                        cur_srun = str(sample_run or "")
+                        if last_srun == cur_srun:
+                            cooldown_min = 30
+                            try:
+                                policy_fn = getattr(self, "_get_alert_policy_config", None)
+                                if callable(policy_fn):
+                                    cooldown_min = int((policy_fn() or {}).get("rule_cooldown_minutes") or 30)
+                            except Exception:
+                                cooldown_min = 30
+                            cooldown_sec = max(300, min(86400, cooldown_min * 60))
+                            if age_sec < cooldown_sec:
+                                skip_persist = True
                 except Exception:
                     skip_persist = False
             if skip_persist:
@@ -8418,7 +8436,11 @@ class ManagementService:
                     sub_key = f"up-al:{key[:32]}:{rl['rule_id']}"[:128]
                     try:
                         ev = self.evaluate_alert_rule(actor, rl["rule_id"], sub_key, persist_unchanged_ok=False)
-                        alerts_eval.append({"rule_id": rl["rule_id"], "status": ev.get("status")})
+                        alerts_eval.append({
+                            "rule_id": rl["rule_id"],
+                            "status": ev.get("status"),
+                            "persisted": bool(ev.get("persisted", True)),
+                        })
                         evaluated_rule_events.append(ev)
                     except Exception:
                         pass
@@ -8490,7 +8512,8 @@ class ManagementService:
             "journals_maintained": journals_maintained,
         }
         alerts_triggered = any(
-            str(a.get("status") or "").upper() not in ("OK", "NORMAL", "RESOLVED")
+            a.get("persisted", True)
+            and str(a.get("status") or "").upper() not in ("OK", "NORMAL", "RESOLVED")
             for a in alerts_eval
         )
         had_activity = bool(
@@ -8500,7 +8523,7 @@ class ManagementService:
             or grants_renewed or journals_maintained
         )
         if trigger_mode == "DAEMON_AUTO" and not had_activity:
-            recent = self._recent_daemon_patrol_within(600)
+            recent = self._recent_daemon_patrol_within(3600)
             if recent is not None:
                 return {
                     "patrol_id": str(recent["patrol_id"]),

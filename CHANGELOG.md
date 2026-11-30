@@ -2,6 +2,25 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.3] - 2026-11-30
+
+Production stability, anti-bloat hardening, monitoring accuracy, proxy parity, and full detail-table pagination.
+
+### Fixed
+- **Alert Rule `FIRING` Deduplication & Idle Patrol Throttling (`src/crawler_management/service.py`)**:
+  - `evaluate_alert_rule(..., persist_unchanged_ok=False)` now tracks `last_sample_run_id` and deduplicates unchanged `FIRING` states (same status, observed value, and sample run) within the configured `rule_cooldown_minutes` window (default 30m), stopping 30-second duplicate `alert_events` / `alert_audit` writes during sliding failure windows while still persisting immediately on any state/value/run change or cooldown expiry
+  - `execute_unattended_patrol` (`DAEMON_AUTO`) only counts newly persisted firing alerts as activity and raises idle patrol heartbeat persistence interval from 10 minutes (`600s`) to 1 hour (`3600s`), curbing `unattended_patrol_runs` table growth
+- **Nightly Readiness Audit Failure Detection (`deploy/scripts/nightly_run_audit.py`)**:
+  - Active scheduled (`CRON`/`INTERVAL`) tasks whose latest run is `FAILED` with health rate `< 95%` (or missing) now emit `LAST_RUN_FAILED` (`CRITICAL` when `< 80%` or missing, `WARNING` when `80%..95%`), eliminating silent `[READY]` false negatives in morning digests and `--only-on-issue` alerts
+- **Public UI Proxy Whitelist Parity (`deploy/scripts/public_ui_proxy.py`)**:
+  - Added the 4 missing notification channel POST routes (`/api/v1/notifications/channels`, `.../state`, `.../test`, `/api/v1/notifications/retry-queue/process`) to `POST_PATHS` and added an automated API↔proxy parity regression guard
+- **Upgrader Network Timeout Guards (`deploy/scripts/upgrade-master.sh`)**:
+  - Added `--connect-timeout 10 --max-time 20` on GitHub release metadata probes and `--connect-timeout 15 --max-time 180` on tarball downloads so transient network stalls fail cleanly instead of hanging
+
+### Added
+- **Unified `10 / 20 / 50` Pagination Across 5 More Detail Tables (`src/crawler_management/spiderpro/`)**:
+  - Added `.tp-std-pager` pagination to virtual-env installed packages (`#tp-pip-pager-bar`), persistent files explorer (`#tp-netdisk-pager-bar`), task log archive list (`#tp-log-files-pager-bar`), task run history modal (`#tp-th-pager-bar`), and workflow run history modal (`#tp-wfh-pager-bar`), removing legacy 10/15-row hard caps and covering all 5 tables in automated UI behavior test #54
+
 ## [v1.0.2] - 2026-11-30
 
 Alert push history pagination enhancement.

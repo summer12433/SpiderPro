@@ -165,6 +165,8 @@ class SystemUpdateTests(unittest.TestCase):
         self.assertIn("preflight_pins_updated", text)
         self.assertIn("crawler-platform-infra-postgres-1", text)
         self.assertIn('item.get("file")', text)
+        self.assertIn("--connect-timeout 10 --max-time 20", text)
+        self.assertIn("--connect-timeout 15 --max-time 180", text)
 
         dockerfile = (CODE_ROOT / "deploy" / "quickstart" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("VERSION /app/", dockerfile)

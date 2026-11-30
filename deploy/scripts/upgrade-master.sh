@@ -86,7 +86,7 @@ else
   TAR_URL=""
   if [[ "$VERSION_TAG" == "latest" ]]; then
     # 1. 优先通过 github.com/releases/latest 重定向获取最新 Tag（不消耗 api.github.com 限额）
-    EFFECTIVE_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
+    EFFECTIVE_URL="$(curl -fsSL --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
     TAG_FROM_REDIRECT="$(printf '%s' "$EFFECTIVE_URL" | sed -n 's#.*/releases/tag/\([^/?#]*\).*#\1#p')"
     if [[ -n "$TAG_FROM_REDIRECT" ]]; then
       RESOLVED_TAG="$TAG_FROM_REDIRECT"
@@ -99,7 +99,7 @@ else
       if [[ -n "$GH_TOKEN" ]]; then
         AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
       fi
-      API_JSON="$(curl -fsSL -H 'Accept: application/vnd.github+json' "${AUTH_ARGS[@]}" "https://api.github.com/repos/${REPO}/releases/latest" || true)"
+      API_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'Accept: application/vnd.github+json' "${AUTH_ARGS[@]}" "https://api.github.com/repos/${REPO}/releases/latest" || true)"
       TAR_URL="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("tarball_url",""))' <<<"$API_JSON" 2>/dev/null || true)"
       TAG_FROM_API="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("tag_name",""))' <<<"$API_JSON" 2>/dev/null || true)"
       if [[ -n "$TAG_FROM_API" ]]; then
@@ -107,7 +107,7 @@ else
       fi
     fi
     if [[ -z "$TAR_URL" ]]; then
-      TAGS_JSON="$(curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${REPO}/tags?per_page=1" || true)"
+      TAGS_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${REPO}/tags?per_page=1" || true)"
       TAR_URL="$("$PYTHON_BIN" -c 'import json,sys; a=json.loads(sys.stdin.read() or "[]"); print(a[0].get("tarball_url","") if isinstance(a,list) and a else "")' <<<"$TAGS_JSON" 2>/dev/null || true)"
       TAG_FROM_TAGS="$("$PYTHON_BIN" -c 'import json,sys; a=json.loads(sys.stdin.read() or "[]"); print(a[0].get("name","") if isinstance(a,list) and a else "")' <<<"$TAGS_JSON" 2>/dev/null || true)"
       if [[ -n "$TAG_FROM_TAGS" ]]; then
@@ -122,7 +122,7 @@ else
     TAR_URL="https://github.com/${REPO}/archive/refs/tags/${VERSION_TAG}.tar.gz"
   fi
   echo "[1/5] 正在从 GitHub 下载版本包 (${REPO} @ ${RESOLVED_TAG}): ${TAR_URL}"
-  curl -fL --retry 3 --connect-timeout 15 -o "$WORK_DIR/release.tar.gz" "$TAR_URL"
+  curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o "$WORK_DIR/release.tar.gz" "$TAR_URL"
 fi
 
 mkdir -p "$WORK_DIR/src"

@@ -68,6 +68,33 @@ class NightlyRunAuditTests(unittest.TestCase):
         self.assertIn("WORKER_OFFLINE", codes)
         self.assertIn("CERT_EXPIRING_SOON", codes)
 
+        # Active scheduled task FAILED with low health triggers LAST_RUN_FAILED (CRITICAL if <80%, WARNING if 80..95%)
+        workers["workers"][1]["online"] = True
+        settings["certificates"][0]["days_remaining"] = 300
+        tasks["tasks"][0]["last_run"] = {
+            "run_id": "r-fail-low", "state": "FAILED",
+            "telemetry": {"request_health_rate_pct": 77.2, "technical_failures": 250, "items_succeeded": 8764},
+        }
+        rep3 = audit.evaluate_cluster_readiness(
+            workers_payload=workers, tasks_payload=tasks, settings_payload=settings, alerts_payload=alerts,
+        )
+        self.assertEqual(rep3["status"], "CRITICAL")
+        self.assertTrue(any(i["code"] == "LAST_RUN_FAILED" and i["severity"] == "CRITICAL" for i in rep3["issues"]))
+
+        tasks["tasks"][0]["last_run"]["telemetry"]["request_health_rate_pct"] = 86.5
+        rep4 = audit.evaluate_cluster_readiness(
+            workers_payload=workers, tasks_payload=tasks, settings_payload=settings, alerts_payload=alerts,
+        )
+        self.assertEqual(rep4["status"], "WARN")
+        self.assertTrue(any(i["code"] == "LAST_RUN_FAILED" and i["severity"] == "WARNING" for i in rep4["issues"]))
+
+        # High-health (>=95%) failure stays suppressed (READY)
+        tasks["tasks"][0]["last_run"]["telemetry"]["request_health_rate_pct"] = 98.5
+        rep5 = audit.evaluate_cluster_readiness(
+            workers_payload=workers, tasks_payload=tasks, settings_payload=settings, alerts_payload=alerts,
+        )
+        self.assertEqual(rep5["status"], "READY")
+
     def test_ephemeral_session_login_and_guaranteed_logout_on_error(self):
         import os
         from unittest import mock

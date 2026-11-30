@@ -9370,7 +9370,9 @@ function renderTpPipTable() {
   tbody.textContent = "";
   const q = String($("tp-pip-filter-input") ? $("tp-pip-filter-input").value : "").trim().toLowerCase();
   const rows = tpPipPackagesCache.filter((p) => !q || p.name.toLowerCase().includes(q) || String(p.version || "").toLowerCase().includes(q));
+  const pagerSt = tpPagerStates.pipPackages || (tpPagerStates.pipPackages = { page: 1, size: 10 });
   if (!rows.length) {
+    pagerSt.page = 1;
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 6;
@@ -9378,9 +9380,13 @@ function renderTpPipTable() {
     td.textContent = "未找到匹配的依赖包";
     tr.appendChild(td);
     tbody.appendChild(tr);
+    if (typeof renderTpStandardPager === "function") {
+      renderTpStandardPager("tp-pip-pager-bar", 0, pagerSt, renderTpPipTable);
+    }
     return;
   }
-  for (const pkg of rows) {
+  const pagedRows = typeof sliceByTpPager === "function" ? sliceByTpPager(rows, pagerSt) : rows;
+  for (const pkg of pagedRows) {
     const tr = document.createElement("tr");
     const nameCode = document.createElement("code");
     nameCode.className = "tp-code-chip";
@@ -9412,6 +9418,9 @@ function renderTpPipTable() {
     }
     tbody.appendChild(tr);
   }
+  if (typeof renderTpStandardPager === "function") {
+    renderTpStandardPager("tp-pip-pager-bar", rows.length, pagerSt, renderTpPipTable);
+  }
 }
 
 if ($("tp-pip-close")) {
@@ -9423,11 +9432,15 @@ if ($("tp-pip-modal")) {
   });
 }
 if ($("tp-pip-filter-input")) {
-  $("tp-pip-filter-input").addEventListener("input", renderTpPipTable);
+  $("tp-pip-filter-input").addEventListener("input", () => {
+    tpPagerStates.pipPackages.page = 1;
+    renderTpPipTable();
+  });
 }
 if ($("tp-pkg-tab-pip")) {
   $("tp-pkg-tab-pip").addEventListener("click", () => {
     tpPkgEcosystem = "pip";
+    tpPagerStates.pipPackages.page = 1;
     syncTpPkgModalTabs();
     reloadTpPipPackages();
   });
@@ -9435,6 +9448,7 @@ if ($("tp-pkg-tab-pip")) {
 if ($("tp-pkg-tab-npm")) {
   $("tp-pkg-tab-npm").addEventListener("click", () => {
     tpPkgEcosystem = "npm";
+    tpPagerStates.pipPackages.page = 1;
     syncTpPkgModalTabs();
     reloadTpPipPackages();
   });
@@ -11765,7 +11779,9 @@ function renderTpTaskLogFilesTable() {
     const autoOn = Boolean($("tp-log-autoclean-chk") && $("tp-log-autoclean-chk").checked);
     $("sp-maint-log-summary").textContent = "当前可清理历史任务日志 " + rows.length + " 组 · 保留 " + daysVal + " 天 · 自动清理" + (autoOn ? "已开启" : "已关闭") + "（单任务实时日志请在「任务」页查看）";
   }
+  const pagerSt = tpPagerStates.logFiles || (tpPagerStates.logFiles = { page: 1, size: 10 });
   if (!rows.length) {
+    pagerSt.page = 1;
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 6;
@@ -11775,12 +11791,16 @@ function renderTpTaskLogFilesTable() {
     tbody.appendChild(tr);
     spLiveLogLines = [];
     renderSpLiveLogPre();
+    if (typeof renderTpStandardPager === "function") {
+      renderTpStandardPager("tp-log-files-pager-bar", 0, pagerSt, renderTpTaskLogFilesTable);
+    }
     return;
   }
   if (!spLiveLogRunId && rows[0] && rows[0].latest_run_id) {
     loadSpLiveLogStudio(rows[0].latest_run_id, rows[0].task_name).catch(() => null);
   }
-  for (const lf of rows) {
+  const pagedRows = typeof sliceByTpPager === "function" ? sliceByTpPager(rows, pagerSt) : rows;
+  for (const lf of pagedRows) {
     const tr = document.createElement("tr");
     if (lf.latest_run_id && lf.latest_run_id === spLiveLogRunId) tr.classList.add("sp-log-row-active");
     tr.addEventListener("click", () => {
@@ -11815,9 +11835,15 @@ function renderTpTaskLogFilesTable() {
     }
     tbody.appendChild(tr);
   }
+  if (typeof renderTpStandardPager === "function") {
+    renderTpStandardPager("tp-log-files-pager-bar", rows.length, pagerSt, renderTpTaskLogFilesTable);
+  }
 }
 
-if ($("tp-log-file-filter")) $("tp-log-file-filter").addEventListener("input", renderTpTaskLogFilesTable);
+if ($("tp-log-file-filter")) $("tp-log-file-filter").addEventListener("input", () => {
+  tpPagerStates.logFiles.page = 1;
+  renderTpTaskLogFilesTable();
+});
 if ($("tp-log-days-select")) $("tp-log-days-select").addEventListener("change", () => loadTpTaskLogFiles());
 if ($("tp-log-save-policy-btn")) {
   $("tp-log-save-policy-btn").addEventListener("click", async () => {
@@ -11854,7 +11880,7 @@ function renderTpNetdiskExplorer() {
   const tbody = $("tp-netdisk-tbody");
   if (!bc || !tbody) return;
   bc.textContent = "";
-  const rootBtn = button("🏠 /data/persistent", () => { tpNetdiskPrefix = ""; renderTpNetdiskExplorer(); }, false, "text-button");
+  const rootBtn = button("🏠 /data/persistent", () => { tpNetdiskPrefix = ""; tpPagerStates.netdisk.page = 1; renderTpNetdiskExplorer(); }, false, "text-button");
   bc.appendChild(rootBtn);
   const parts = tpNetdiskPrefix ? tpNetdiskPrefix.split("/").filter(Boolean) : [];
   let acc = "";
@@ -11864,7 +11890,7 @@ function renderTpNetdiskExplorer() {
     const sep = document.createElement("span");
     sep.textContent = "/";
     bc.appendChild(sep);
-    bc.appendChild(button(seg, () => { tpNetdiskPrefix = curAcc; renderTpNetdiskExplorer(); }, false, "text-button"));
+    bc.appendChild(button(seg, () => { tpNetdiskPrefix = curAcc; tpPagerStates.netdisk.page = 1; renderTpNetdiskExplorer(); }, false, "text-button"));
   }
 
   tbody.textContent = "";
@@ -11888,7 +11914,7 @@ function renderTpNetdiskExplorer() {
       b.type = "button";
       b.className = "sp-finder-node" + (tpNetdiskPrefix === prefixVal ? " active" : "");
       b.textContent = label;
-      b.addEventListener("click", () => { tpNetdiskPrefix = prefixVal; renderTpNetdiskExplorer(); });
+      b.addEventListener("click", () => { tpNetdiskPrefix = prefixVal; tpPagerStates.netdisk.page = 1; renderTpNetdiskExplorer(); });
       return b;
     };
     treeBox.appendChild(mkTreeBtn("🏠 全部目录 (/data/persistent)", ""));
@@ -11916,7 +11942,13 @@ function renderTpNetdiskExplorer() {
       directFiles.push({ ...f, leafName: rest });
     }
   }
-  if (!folders.size && !directFiles.length) {
+  const pagerSt = tpPagerStates.netdisk || (tpPagerStates.netdisk = { page: 1, size: 10 });
+  const allEntries = [
+    ...[...folders.entries()].map(([dirName, count]) => ({ kind: "dir", dirName, count })),
+    ...directFiles.map((f) => ({ kind: "file", f })),
+  ];
+  if (!allEntries.length) {
+    pagerSt.page = 1;
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 5;
@@ -11924,49 +11956,59 @@ function renderTpNetdiskExplorer() {
     td.textContent = "当前目录为空，可点击右上角「新建文件夹」、「上传文件」或「上传文件夹」。";
     tr.appendChild(td);
     tbody.appendChild(tr);
+    if (typeof renderTpStandardPager === "function") {
+      renderTpStandardPager("tp-netdisk-pager-bar", 0, pagerSt, renderTpNetdiskExplorer);
+    }
     return;
   }
-  for (const [dirName, count] of folders.entries()) {
-    const tr = document.createElement("tr");
-    const fullDir = prefixWithSlash + dirName;
-    const openDirBtn = button("📁 " + dirName, () => { tpNetdiskPrefix = fullDir; renderTpNetdiskExplorer(); }, false, "text-button");
-    const acts = document.createElement("div");
-    acts.className = "row-actions";
-    acts.appendChild(button("打开目录", () => { tpNetdiskPrefix = fullDir; renderTpNetdiskExplorer(); }, false, "secondary-button"));
-    acts.appendChild(button("复制路径", async () => {
-      const vp = "/data/persistent/" + fullDir;
-      if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(vp).catch(() => null);
-      showToast("已复制目录路径：" + vp);
-    }, false, "text-button"));
-    for (const c of [openDirBtn, "文件夹 (" + count + " 项)", "-", "-", acts]) {
-      const td = document.createElement("td");
-      if (c && typeof c === "object" && c.tagName) td.appendChild(c);
-      else td.textContent = String(c);
-      tr.appendChild(td);
+  const pagedEntries = typeof sliceByTpPager === "function" ? sliceByTpPager(allEntries, pagerSt) : allEntries;
+  for (const item of pagedEntries) {
+    if (item.kind === "dir") {
+      const { dirName, count } = item;
+      const tr = document.createElement("tr");
+      const fullDir = prefixWithSlash + dirName;
+      const openDirBtn = button("📁 " + dirName, () => { tpNetdiskPrefix = fullDir; tpPagerStates.netdisk.page = 1; renderTpNetdiskExplorer(); }, false, "text-button");
+      const acts = document.createElement("div");
+      acts.className = "row-actions";
+      acts.appendChild(button("打开目录", () => { tpNetdiskPrefix = fullDir; tpPagerStates.netdisk.page = 1; renderTpNetdiskExplorer(); }, false, "secondary-button"));
+      acts.appendChild(button("复制路径", async () => {
+        const vp = "/data/persistent/" + fullDir;
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(vp).catch(() => null);
+        showToast("已复制目录路径：" + vp);
+      }, false, "text-button"));
+      for (const c of [openDirBtn, "文件夹 (" + count + " 项)", "-", "-", acts]) {
+        const td = document.createElement("td");
+        if (c && typeof c === "object" && c.tagName) td.appendChild(c);
+        else td.textContent = String(c);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    } else {
+      const f = item.f;
+      const tr = document.createElement("tr");
+      const fBtn = button("📄 " + f.leafName, () => showManagedFilePreview(f), false, "text-button");
+      const acts = document.createElement("div");
+      acts.className = "row-actions";
+      acts.appendChild(button("复制路径", async () => {
+        const vp = "/data/persistent/" + f.relative_path;
+        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(vp).catch(() => null);
+        showToast("已复制文件路径：" + vp);
+      }, false, "secondary-button"));
+      acts.appendChild(button("删除", async () => {
+        await toggleManagedFileState(f.file_id, true);
+        showToast("已删除文件 " + f.leafName);
+      }, true, "danger-button"));
+      for (const c of [fBtn, formatBytesHuman(f.size_bytes), f.project_id || "全局共享", formatMasterTime(f.created_at || ""), acts]) {
+        const td = document.createElement("td");
+        if (c && typeof c === "object" && c.tagName) td.appendChild(c);
+        else td.textContent = String(c);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
     }
-    tbody.appendChild(tr);
   }
-  for (const f of directFiles) {
-    const tr = document.createElement("tr");
-    const fBtn = button("📄 " + f.leafName, () => showManagedFilePreview(f), false, "text-button");
-    const acts = document.createElement("div");
-    acts.className = "row-actions";
-    acts.appendChild(button("复制路径", async () => {
-      const vp = "/data/persistent/" + f.relative_path;
-      if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(vp).catch(() => null);
-      showToast("已复制文件路径：" + vp);
-    }, false, "secondary-button"));
-    acts.appendChild(button("删除", async () => {
-      await toggleManagedFileState(f.file_id, true);
-      showToast("已删除文件 " + f.leafName);
-    }, true, "danger-button"));
-    for (const c of [fBtn, formatBytesHuman(f.size_bytes), f.project_id || "全局共享", formatMasterTime(f.created_at || ""), acts]) {
-      const td = document.createElement("td");
-      if (c && typeof c === "object" && c.tagName) td.appendChild(c);
-      else td.textContent = String(c);
-      tr.appendChild(td);
-    }
-    tbody.appendChild(tr);
+  if (typeof renderTpStandardPager === "function") {
+    renderTpStandardPager("tp-netdisk-pager-bar", allEntries.length, pagerSt, renderTpNetdiskExplorer);
   }
 }
 
@@ -12438,37 +12480,53 @@ if ($("tp-erm-delete")) {
 }
 
 /* --- Task Execution History Modal (/tasks 历史) --- */
+function renderTpTaskHistoryModalRows() {
+  const tbody = $("tp-th-tbody");
+  if (!tbody) return;
+  tbody.textContent = "";
+  const taskItem = tpTaskHistoryModalState.taskItem;
+  const related = Array.isArray(tpTaskHistoryModalState.rows) ? tpTaskHistoryModalState.rows : [];
+  const pagerSt = tpPagerStates.taskHistory || (tpPagerStates.taskHistory = { page: 1, size: 10 });
+  if (!related.length) {
+    pagerSt.page = 1;
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.className = "empty-state";
+    td.textContent = "暂无执行记录";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    if (typeof renderTpStandardPager === "function") {
+      renderTpStandardPager("tp-th-pager-bar", 0, pagerSt, renderTpTaskHistoryModalRows);
+    }
+    return;
+  }
+  const paged = typeof sliceByTpPager === "function" ? sliceByTpPager(related, pagerSt) : related;
+  for (const r of paged) {
+    const tr = document.createElement("tr");
+    const logBtn = button("查看日志", () => {
+      if ($("tp-task-history-modal")) $("tp-task-history-modal").hidden = true;
+      openTpLogDrawer(r.run_id, taskItem ? taskItem.id : "");
+    }, false, "secondary-button");
+    for (const c of [short(r.run_id, 14), r.worker_id, stateNode(r.state), formatMasterTime(r.created_at), logBtn]) {
+      const td = document.createElement("td");
+      if (c && typeof c === "object" && c.tagName) td.appendChild(c);
+      else td.textContent = String(c);
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  if (typeof renderTpStandardPager === "function") {
+    renderTpStandardPager("tp-th-pager-bar", related.length, pagerSt, renderTpTaskHistoryModalRows);
+  }
+}
+
 function openTpTaskHistoryModal(taskItem) {
   if ($("tp-th-title")) $("tp-th-title").textContent = "🕒 执行历史 · " + taskItem.id;
-  const tbody = $("tp-th-tbody");
-  if (tbody) {
-    tbody.textContent = "";
-    const related = (cache.runs || []).filter((r) => r.worker_id === taskItem.workerId && String(r.project_version_id || "").startsWith(taskItem.projectId + "@")).slice(0, 15);
-    if (!related.length) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 5;
-      td.className = "empty-state";
-      td.textContent = "暂无执行记录";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-    } else {
-      for (const r of related) {
-        const tr = document.createElement("tr");
-        const logBtn = button("查看日志", () => {
-          if ($("tp-task-history-modal")) $("tp-task-history-modal").hidden = true;
-          openTpLogDrawer(r.run_id, taskItem.id);
-        }, false, "secondary-button");
-        for (const c of [short(r.run_id, 14), r.worker_id, stateNode(r.state), formatMasterTime(r.created_at), logBtn]) {
-          const td = document.createElement("td");
-          if (c && typeof c === "object" && c.tagName) td.appendChild(c);
-          else td.textContent = String(c);
-          tr.appendChild(td);
-        }
-        tbody.appendChild(tr);
-      }
-    }
-  }
+  const related = (cache.runs || []).filter((r) => r.worker_id === taskItem.workerId && String(r.project_version_id || "").startsWith(taskItem.projectId + "@"));
+  tpTaskHistoryModalState = { taskItem, rows: related };
+  tpPagerStates.taskHistory.page = 1;
+  renderTpTaskHistoryModalRows();
   if ($("tp-task-history-modal")) $("tp-task-history-modal").hidden = false;
 }
 if ($("tp-th-close")) $("tp-th-close").addEventListener("click", () => { if ($("tp-task-history-modal")) $("tp-task-history-modal").hidden = true; });
@@ -13120,8 +13178,15 @@ const tpPagerStates = {
   projects: { page: 1, size: 10 },
   envs: { page: 1, size: 10 },
   alertHistory: { page: 1, size: 10 },
+  pipPackages: { page: 1, size: 10 },
+  logFiles: { page: 1, size: 10 },
+  netdisk: { page: 1, size: 10 },
+  taskHistory: { page: 1, size: 10 },
+  workflowHistory: { page: 1, size: 10 },
 };
 let tpAlertHistoryCache = [];
+let tpTaskHistoryModalState = { taskItem: null, rows: [] };
+let tpWorkflowHistoryModalState = { wf: null, hist: [] };
 
 function sliceByTpPager(items, st) {
   const totalPages = Math.max(1, Math.ceil(items.length / st.size));
@@ -15390,24 +15455,28 @@ if ($("tp-wfrt-back-btn")) {
   });
 }
 
-function openTpWorkflowHistoryModal(wf, stepRuns) {
-  if ($("tp-wfh-title")) $("tp-wfh-title").textContent = "运行记录";
-  if ($("tp-wfh-sub")) $("tp-wfh-sub").textContent = (wf.name || wf.workflow_id) + " | 最近 10 次运行记录";
+function renderTpWorkflowHistoryModalRows() {
+  const wf = tpWorkflowHistoryModalState.wf;
+  const allHist = Array.isArray(tpWorkflowHistoryModalState.hist) ? tpWorkflowHistoryModalState.hist : [];
+  const pagerSt = tpPagerStates.workflowHistory || (tpPagerStates.workflowHistory = { page: 1, size: 10 });
   const cardsBox = $("tp-wfh-cards-list");
   const tbody = $("tp-wfh-tbody");
-  const hist = (wf.run_history || []).slice(0, 10);
+  const pagedHist = allHist.length
+    ? (typeof sliceByTpPager === "function" ? sliceByTpPager(allHist, pagerSt) : allHist)
+    : [];
+  if (!allHist.length) pagerSt.page = 1;
   if (cardsBox) {
     cardsBox.textContent = "";
-    if (!hist.length) {
+    if (!pagedHist.length) {
       emptyText(cardsBox, "暂无运行记录，点击流程卡片「▶ 运行」即可触发追踪。");
     } else {
-      for (const h of hist) {
+      for (const h of pagedHist) {
         const card = document.createElement("div");
         card.className = "tp-wfh-run-card";
         const head = document.createElement("div");
         head.className = "tp-pro-ide-sidehead";
         const stTitle = document.createElement("strong");
-        stTitle.textContent = wf.name || wf.workflow_id;
+        stTitle.textContent = (wf && (wf.name || wf.workflow_id)) || "-";
         const stBadge = document.createElement("span");
         stBadge.className = "tp-pill " + (h.status === "success" ? "tp-pill-green" : "tp-pill-red");
         stBadge.textContent = h.status || "success";
@@ -15443,8 +15512,7 @@ function openTpWorkflowHistoryModal(wf, stepRuns) {
   }
   if (tbody) {
     tbody.textContent = "";
-    const hist = wf.run_history || [];
-    if (!hist.length) {
+    if (!pagedHist.length) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.colSpan = 6;
@@ -15453,7 +15521,7 @@ function openTpWorkflowHistoryModal(wf, stepRuns) {
       tr.appendChild(td);
       tbody.appendChild(tr);
     } else {
-      for (const h of hist) {
+      for (const h of pagedHist) {
         const tr = document.createElement("tr");
         const stBadge = document.createElement("span");
         stBadge.className = "tp-pill " + (h.status === "success" ? "tp-pill-green" : "tp-pill-red");
@@ -15478,6 +15546,18 @@ function openTpWorkflowHistoryModal(wf, stepRuns) {
       }
     }
   }
+  if (typeof renderTpStandardPager === "function") {
+    renderTpStandardPager("tp-wfh-pager-bar", allHist.length, pagerSt, renderTpWorkflowHistoryModalRows);
+  }
+}
+
+function openTpWorkflowHistoryModal(wf, stepRuns) {
+  const allHist = Array.isArray(wf && wf.run_history) ? wf.run_history : [];
+  if ($("tp-wfh-title")) $("tp-wfh-title").textContent = "运行记录";
+  if ($("tp-wfh-sub")) $("tp-wfh-sub").textContent = (wf.name || wf.workflow_id) + " | 共 " + allHist.length + " 次运行记录";
+  tpWorkflowHistoryModalState = { wf, hist: allHist };
+  tpPagerStates.workflowHistory.page = 1;
+  renderTpWorkflowHistoryModalRows();
   if ($("tp-wf-history-modal")) $("tp-wf-history-modal").hidden = false;
 }
 if ($("tp-wfh-close")) $("tp-wfh-close").addEventListener("click", () => { if ($("tp-wf-history-modal")) $("tp-wf-history-modal").hidden = true; });

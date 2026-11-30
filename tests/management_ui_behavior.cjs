@@ -1905,3 +1905,64 @@ test("alert push history table paginates cleanly with 10/20/50 page sizes and re
   assert.match(tbody.children[0].children[0].textContent, /暂无异常告警推送记录/);
   assert.match(pagerText(), /显示 0 到 0 条，共 0 条/);
 });
+
+test("all 5 detail tables (pip packages, log files, netdisk, task history, workflow history) paginate 10/20/50 cleanly", async () => {
+  const s = setup(() => ({}));
+  const btnsOf = (id) => s.nodes.get(id).children[1].children.filter((el) => String(el.tagName || "").toLowerCase() === "button");
+  const selOf = (id) => s.nodes.get(id).children[1].children.find((el) => String(el.tagName || "").toLowerCase() === "select");
+
+  // 1. Pip packages (24 packages -> 10 on page 1, switch to 20 -> 20 on page 1, 4 on page 2)
+  const pkgs = Array.from({ length: 24 }, (_, i) => ({
+    name: `pkg-${i + 1}`, version: `1.0.${i}`, source: "pip", status: "SYNCED", updated_at: "2026-11-30T00:00:00Z",
+  }));
+  s.run(`tpPipPackagesCache = ${JSON.stringify(pkgs)}; tpPagerStates.pipPackages.page = 1; tpPagerStates.pipPackages.size = 10; renderTpPipTable();`);
+  assert.equal(s.nodes.get("tp-pip-tbody").children.length, 10);
+  const pipSel = selOf("tp-pip-pager-bar");
+  pipSel.value = "20";
+  for (const fn of pipSel.events.change || []) await fn();
+  assert.equal(s.nodes.get("tp-pip-tbody").children.length, 20);
+  await btnsOf("tp-pip-pager-bar")[2].click();
+  assert.equal(s.nodes.get("tp-pip-tbody").children.length, 4);
+
+  // 2. Log archive files (15 files -> 10 on page 1, 5 on page 2)
+  const logs = Array.from({ length: 15 }, (_, i) => ({
+    task_name: `job-${i + 1}`, file_name: `job-${i + 1}.log`, worker_id: "linux-207",
+    estimated_bytes: 1024, updated_at: "2026-11-30T00:00:00Z", latest_run_id: `run-${i + 1}`, run_count: 1,
+  }));
+  s.run(`tpTaskLogFilesCache = ${JSON.stringify(logs)}; tpPagerStates.logFiles.page = 1; tpPagerStates.logFiles.size = 10; renderTpTaskLogFilesTable();`);
+  assert.equal(s.nodes.get("tp-log-files-tbody").children.length, 10);
+  await btnsOf("tp-log-files-pager-bar")[2].click();
+  assert.equal(s.nodes.get("tp-log-files-tbody").children.length, 5);
+
+  // 3. Netdisk explorer (13 direct files -> 10 on page 1, 3 on page 2)
+  const files = Array.from({ length: 13 }, (_, i) => ({
+    file_id: `f-${i + 1}`, relative_path: `item-${i + 1}.csv`, size_bytes: 512,
+    project_id: "demo", namespace: "RUN_OUTPUT", created_at: "2026-11-30T00:00:00Z", status: "ACTIVE",
+  }));
+  s.run(`cache.managedFiles = ${JSON.stringify(files)}; tpNetdiskPrefix = ""; tpPagerStates.netdisk.page = 1; tpPagerStates.netdisk.size = 10; renderTpNetdiskExplorer();`);
+  assert.equal(s.nodes.get("tp-netdisk-tbody").children.length, 10);
+  await btnsOf("tp-netdisk-pager-bar")[2].click();
+  assert.equal(s.nodes.get("tp-netdisk-tbody").children.length, 3);
+
+  // 4. Task history modal (18 runs -> no longer truncated at 15; 10 on page 1, 8 on page 2)
+  const runs18 = Array.from({ length: 18 }, (_, i) => ({
+    run_id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+    worker_id: "linux-207", project_version_id: "demo-proj@abc", state: "SUCCEEDED", created_at: "2026-11-30T00:00:00Z",
+  }));
+  s.run(`cache.runs = ${JSON.stringify(runs18)}; openTpTaskHistoryModal({ id: "t1", workerId: "linux-207", projectId: "demo-proj" });`);
+  assert.equal(s.nodes.get("tp-th-tbody").children.length, 10);
+  await btnsOf("tp-th-pager-bar")[2].click();
+  assert.equal(s.nodes.get("tp-th-tbody").children.length, 8);
+
+  // 5. Workflow history modal (14 runs -> no longer capped at 10; 10 on page 1, 4 on page 2)
+  const wfHist = Array.from({ length: 14 }, (_, i) => ({
+    wf_run_id: `wfr-${i + 1}`, version_tag: "v1", trigger_source: "MANUAL", status: "success",
+    started_at: "2026-11-30T00:00:00Z", finished_at: "2026-11-30T00:01:00Z", duration_ms: 1200, node_results: [],
+  }));
+  s.run(`openTpWorkflowHistoryModal({ workflow_id: "wf-1", name: "Daily Pipeline", run_history: ${JSON.stringify(wfHist)} }, []);`);
+  assert.equal(s.nodes.get("tp-wfh-cards-list").children.length, 10);
+  assert.equal(s.nodes.get("tp-wfh-tbody").children.length, 10);
+  await btnsOf("tp-wfh-pager-bar")[2].click();
+  assert.equal(s.nodes.get("tp-wfh-cards-list").children.length, 4);
+  assert.equal(s.nodes.get("tp-wfh-tbody").children.length, 4);
+});

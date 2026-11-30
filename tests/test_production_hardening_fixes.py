@@ -1855,6 +1855,95 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         self.assertEqual(len(ops_audits), 5)
         self.assertEqual(len(auto_audits), 1)
 
+    def test_evaluate_alert_rule_dedups_unchanged_firing_within_cooldown(self):
+        """DAEMON_AUTO (persist_unchanged_ok=False) avoids 30s FIRING spam on same sample_run & observed value."""
+        import contextlib
+        from datetime import datetime, timedelta, timezone
+
+        inserts = []
+        recent_dt = datetime.now(timezone.utc) - timedelta(minutes=5)
+        old_dt = datetime.now(timezone.utc) - timedelta(minutes=45)
+        matched_rows = [{"run_id": "run-fail-1", "worker_id": "linux-207"}]
+
+        class _Cur:
+            def __init__(self):
+                self._one = None
+                self._all = []
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self._one = None
+                self._all = []
+                if "FROM crawler.runs r" in s:
+                    self._all = list(matched_rows)
+                elif "INSERT INTO crawler.alert_events" in s:
+                    inserts.append(params)
+                    self._one = {"evaluated_at": datetime.now(timezone.utc)}
+            def fetchone(self):
+                return self._one
+            def fetchall(self):
+                return self._all
+
+        @contextlib.contextmanager
+        def _tx():
+            yield _Cur()
+
+        rule_state = {
+            "rule_id": "r-fire", "name": "Fail Guard", "condition_kind": "RUN_FAILED",
+            "threshold": 1, "window_minutes": 60, "severity": "WARNING",
+            "worker_id": None, "project_id": None, "enabled": True,
+            "last_alert_id": "prev-fire-1", "last_alert_status": "FIRING",
+            "last_observed_value": 1, "last_sample_run_id": "run-fail-1",
+            "last_evaluated_at": recent_dt,
+        }
+        svc = object.__new__(ManagementService)
+        svc.transaction = _tx
+        svc.alert_audit = lambda *a, **kw: None
+        svc.list_notifications = lambda limit=50: {"channels": []}
+        svc._get_alert_policy_config = lambda: {"rule_cooldown_minutes": 30}
+        svc._fetch_alert_rule = lambda cur, rid: dict(rule_state)
+
+        # 1. Same FIRING (same observed=1 & same sample_run=run-fail-1) within 30m cooldown -> skipped
+        ev1 = svc.evaluate_alert_rule("ops", "r-fire", "k-f1", persist_unchanged_ok=False)
+        self.assertEqual(ev1["status"], "FIRING")
+        self.assertFalse(ev1.get("persisted", True))
+        self.assertEqual(len(inserts), 0)
+
+        # 2. New failed sample_run_id -> persists immediately even within cooldown
+        matched_rows[0] = {"run_id": "run-fail-2", "worker_id": "linux-207"}
+        ev2 = svc.evaluate_alert_rule("ops", "r-fire", "k-f2", persist_unchanged_ok=False)
+        self.assertEqual(ev2["status"], "FIRING")
+        self.assertTrue(ev2.get("persisted", True))
+        self.assertEqual(len(inserts), 1)
+
+        # 3. Same sample_run_id after cooldown expires (45m > 30m) -> persists again
+        matched_rows[0] = {"run_id": "run-fail-1", "worker_id": "linux-207"}
+        rule_state["last_evaluated_at"] = old_dt
+        ev3 = svc.evaluate_alert_rule("ops", "r-fire", "k-f3", persist_unchanged_ok=False)
+        self.assertEqual(ev3["status"], "FIRING")
+        self.assertEqual(len(inserts), 2)
+
+    def test_all_public_api_post_routes_are_whitelisted_in_public_ui_proxy(self):
+        """Prevent 405 drift between FastAPI /api/v1/* POST routes and public_ui_proxy.POST_PATHS."""
+        import re as _re
+        code_root = Path(__file__).resolve().parents[1]
+        api_txt = (code_root / "src/crawler_management/api.py").read_text(encoding="utf-8")
+        proxy_txt = (code_root / "deploy/scripts/public_ui_proxy.py").read_text(encoding="utf-8")
+        m_pp = _re.search(r"POST_PATHS\s*=\s*\((.*?)\n\)", proxy_txt, _re.S)
+        self.assertIsNotNone(m_pp)
+        pats = [_re.compile(p) for p in _re.findall(r"re\.compile\(r'([^']+)'\)", m_pp.group(1))]
+        missing = []
+        for route in sorted(set(_re.findall(r'@app\.post\("(/api/v1/[^"]+)"', api_txt))):
+            sample = route
+            for k in ("run_id", "alert_id", "event_id", "file_id", "option_id", "grant_id"):
+                sample = sample.replace("{" + k + "}", "00000000-0000-4000-8000-000000000001")
+            sample = sample.replace("{archive_sha256}", "a" * 64)
+            sample = sample.replace("{hook_token}", "hooktoken_1234567890abcdef")
+            sample = sample.replace("{var_name}", "MY_VAR_1")
+            sample = _re.sub(r"\{[^}]+\}", "demo-id-1", sample)
+            if not any(p.fullmatch(sample) for p in pats):
+                missing.append(route)
+        self.assertEqual(missing, [], f"POST routes missing from public_ui_proxy.POST_PATHS: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()

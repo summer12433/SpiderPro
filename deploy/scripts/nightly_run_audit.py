@@ -192,8 +192,19 @@ def evaluate_cluster_readiness(
         tasks_out.append(t_item)
         if t.get("trigger_kind") in {"CRON", "INTERVAL"} and not t.get("active"):
             issues.append({"severity": "WARNING", "code": "SCHEDULE_PAUSED", "target": t.get("id")})
-        if lr.get("state") in {"TIMED_OUT", "LOST"}:
-            issues.append({"severity": "CRITICAL", "code": "LAST_RUN_ABNORMAL", "target": t.get("id"), "state": lr.get("state")})
+        lr_state = str(lr.get("state") or "").upper()
+        if lr_state in {"TIMED_OUT", "LOST"}:
+            issues.append({"severity": "CRITICAL", "code": "LAST_RUN_ABNORMAL", "target": t.get("id"), "state": lr_state})
+        elif lr_state == "FAILED" and t.get("active") and t.get("trigger_kind") in {"CRON", "INTERVAL"}:
+            hpct = ltel.get("request_health_rate_pct")
+            if hpct is None or float(hpct) < 95.0:
+                issues.append({
+                    "severity": "WARNING" if (hpct is not None and float(hpct) >= 80.0) else "CRITICAL",
+                    "code": "LAST_RUN_FAILED",
+                    "target": t.get("id"),
+                    "state": lr_state,
+                    "health_pct": hpct,
+                })
 
     checkpoints = settings_payload.get("checkpoints") or []
     latest_backup = next((c for c in checkpoints if c.get("checkpoint_kind") == "BACKUP_MANIFEST"), None)
