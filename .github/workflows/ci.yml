@@ -185,6 +185,9 @@ jobs:
           printf '{"keep":true}\n' > "${SANDBOX}/etc/management-https.json"
           printf 'keep-secret\n' > "${SANDBOX}/secrets/ca.key"
           printf '# old proxy\n' > "${SANDBOX}/bin/public-ui-proxy.py"
+          printf '# old audit\n' > "${SANDBOX}/bin/nightly-run-audit.py"
+          cp ../scripts/upgrade-master.sh "${SANDBOX}/deploy/scripts/upgrade-master.sh"
+          chmod 0755 "${SANDBOX}/deploy/scripts/upgrade-master.sh"
           cat > "${SANDBOX}/app/tools/build_python_https_manifest.py" <<'PY'
           import hashlib, json, pathlib
           def manifest_bytes(v): return (json.dumps(v, sort_keys=True, indent=2) + "\n").encode("utf-8")
@@ -210,7 +213,7 @@ jobs:
               p.write_text(f"#!/bin/bash\n# checked {mf} file {sha}\necho PYTHON_HTTPS_PREFLIGHT_OK\n", encoding="utf-8")
           ' "${SANDBOX}"
           OLD_MF_SHA="$(sha256sum "${SANDBOX}/etc/python-runtime-manifest.json" | awk '{print $1}')"
-          bash ../scripts/upgrade-master.sh --repo https://github.com/summer12433/SpiderPro --app-root "${SANDBOX}" --skip-restart
+          bash "${SANDBOX}/deploy/scripts/upgrade-master.sh" --repo https://github.com/summer12433/SpiderPro --app-root "${SANDBOX}" --skip-restart
           UPGRADED_VER="$(tr -d '\r\n' < "${SANDBOX}/app/VERSION")"
           test "${UPGRADED_VER}" != "v0.9.0"
           printf '%s\n' "${UPGRADED_VER}" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'

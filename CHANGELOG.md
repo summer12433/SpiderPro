@@ -2,6 +2,16 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.4] - 2026-11-30
+
+Atomic self-updating `upgrade-master.sh` fix (prevents Bash in-place overwrite parse error during cross-version upgrades).
+
+### Fixed
+- **Atomic Inode-Swap Self-Update (`deploy/scripts/upgrade-master.sh`)**:
+  - Wrapped the full upgrade routine inside `main() { ... }; main "$@"` so Bash parses the entire script into memory before execution
+  - Replaced in-place `cp -a ... upgrade-master.sh` with `atomic_install_file` (`cp` to temp file + `chmod` + atomic `mv -f`) so updating `upgrade-master.sh` across versions of different byte lengths never corrupts the active script's read offset
+  - Also atomically upgrades `bin/public-ui-proxy.py` and `bin/nightly-run-audit.py` (with full backup & automatic rollback)
+
 ## [v1.0.3] - 2026-11-30
 
 Production stability, anti-bloat hardening, monitoring accuracy, proxy parity, and full detail-table pagination.

@@ -167,6 +167,10 @@ class SystemUpdateTests(unittest.TestCase):
         self.assertIn('item.get("file")', text)
         self.assertIn("--connect-timeout 10 --max-time 20", text)
         self.assertIn("--connect-timeout 15 --max-time 180", text)
+        self.assertIn("atomic_install_file", text)
+        self.assertIn('mv -f "$tmp" "$dst"', text)
+        self.assertIn('main "$@"', text)
+        self.assertNotIn('cp -a "$SRC_ROOT/deploy/scripts/upgrade-master.sh"', text)
 
         dockerfile = (CODE_ROOT / "deploy" / "quickstart" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("VERSION /app/", dockerfile)
