@@ -2,6 +2,34 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.7] - 2026-11-30
+
+Environment deletion fix for project & host-shared runtimes, Windows headed browser task mode, deployment-receipt-gated schedule updates, Worker re-onboarding tombstone auto-clear, sanitized Worker pre-start rejection logs, and streamlined today-only/live task cards.
+
+### Fixed
+- **Project & Host-Shared Environment Deletion (`src/crawler_management/service.py`, `src/crawler_management/spiderpro/app.js`)**:
+  - Removed the rigid `409 MANAGEMENT_ENVIRONMENT_NOT_MANAGED` gate in `_execute_true_runtime_uninstall` when physical directory removal is unavailable: non-protected project virtual environments (e.g., root-owned or offline-node venvs) and host-shared general runtimes (Miniconda base, NVM/Node.js, `/usr/local/bin/python3`, etc.) now cleanly deregister from SpiderPro, disable their runtime profile, and add their executable paths (both Python and Node.js) to the worker exclusion list so rescanning does not re-import them—without ever deleting host-shared directories on disk
+  - Kept strict `409 MANAGEMENT_ENVIRONMENT_PROTECTED` protection for OS core interpreters (`/usr/bin/*`, `C:\Windows\*`), local Master runtime, and environments with active tasks
+  - Aligned `list_managed_python_versions` active-task protection counting with `_active_runtime_task_counts` so deleted tasks and retired schedules no longer leave stale protection locks on Python versions
+  - Moved protection verification before `pyver DELETE` tombstone insertion in `record_entity_lifecycle` so rejected `409` deletes never leave orphan tombstones
+  - Added Node.js path un-exclusion on `create_distributed_environment` and updated UI toast messaging to clearly distinguish physical uninstall vs. platform-only removal
+- **Deployment-Receipt-Gated Auto-Sync & Create-Before-Retire Schedule Updates (`src/crawler_management/service.py`)**:
+  - Added bounded `_wait_for_deployment_receipts` polling (`20s`) before `_auto_sync_project_tasks_version` advances active schedules, preventing scheduled tasks from switching to an unready project SHA on remote Workers
+  - Switched `upsert_taskpyro_task` to create the replacement schedule (or `IMMEDIATE` run) before retiring the previous active schedule so transient admission/deployment failures never disable a running schedule
+- **Worker Re-Onboarding Tombstone Auto-Clear (`src/crawler_management/service.py`)**:
+  - `register_worker_onboarding` now writes a `node` `UPSERT` revision in `platform_entity_revisions`, clearing stale `DELETE` tombstones so re-registering a previously deleted `worker_id` becomes immediately visible in Web UI
+- **UTF-8 Python Output Default (`src/crawler_management/service.py`)**:
+  - Automatically defaults `PYTHONIOENCODING=utf-8` alongside `PYTHONUNBUFFERED=1` for Python task templates so Windows Workers emit clean UTF-8 logs
+- **Sanitized Worker Pre-Start Rejection Logging (`worker/agent/handler.go`, `worker/agent/prestart_failure_test.go`, `docs/CRAWLER_ONBOARDING_AND_OPS.md`)**:
+  - Emits path-free, payload-free stable diagnostic codes (`WORKER_AGENT_PREPARE_REJECTED` / `WORKER_AGENT_PRESTART_REJECTED`, e.g., `WORKER_PROJECT_CONTENT_INVALID`, `WORKER_RUNTIME_NOT_ALLOWED`) in Worker logs when tasks fail before process start, and documents read-only cache troubleshooting
+
+### Added
+- **Windows Headed Browser Task Mode (`src/crawler_management/api.py`, `src/crawler_management/service.py`, `src/crawler_management/spiderpro/index.html`, `src/crawler_management/spiderpro/app.js`)**:
+  - Added `headed` boolean toggle to task creation/editing, template catalog, and backfill/auto-sync flows; emits `worker_selector: {"worker_id": ..., "os": "windows", "interactive": true}` to route headed browser crawlers into an active Windows desktop session via `CrawlerInteractiveRunner`
+- **Streamlined Task Cards & Today-Only / Live Progress Metrics (`src/crawler_management/service.py`, `src/crawler_management/spiderpro/app.js`)**:
+  - Removed cluttered grey tag chips from task cards to focus directly on the execution command and real-time crawl progress
+  - Scoped task card progress, success/failure rates, and error badges to today (`Asia/Shanghai` 00:00–24:00) or currently running (`RUNNING`/`LEASED`) executions so stale previous-day metrics reset cleanly after midnight
+
 ## [v1.0.6] - 2026-11-30
 
 Automated Go `worker-agent` Release binary publishing and one-command atomic Worker upgrade pipeline.

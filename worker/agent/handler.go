@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -177,17 +178,35 @@ func (c *liveCoalescer) flushAll(ctx context.Context) error {
 	return nil
 }
 
+func sanitizePrepareErrorCode(err error) string {
+	if err != nil && projectSyncStableCode.MatchString(err.Error()) {
+		return err.Error()
+	}
+	return "WORKER_PROJECT_PREPARE_FAILED"
+}
+
+func sanitizeLogDispatchID(m *v2.MasterTaskMessage) string {
+	if m != nil && m.Envelope != nil && uuidPattern.MatchString(m.Envelope.DispatchId) {
+		return m.Envelope.DispatchId
+	}
+	return "unknown"
+}
+
 func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskMessage, started func() error, emit func(context.Context, v2.StreamKind, []byte) error) (RunResult, error) {
+	dispatchID := sanitizeLogDispatchID(m)
 	if h.Prepare != nil {
-		var err error
-		m, err = h.Prepare(ctx, m)
+		prepared, err := h.Prepare(ctx, m)
 		if err != nil {
 			// Preparation has no execution authority: no child has been
 			// spawned. A definite local rejection must become a durable FAILED
 			// result, not strand an EXECUTING reservation on reconnect. Never
 			// include the original path/payload-bearing error in the report.
+			if ctx.Err() == nil {
+				log.Printf("WORKER_AGENT_PREPARE_REJECTED dispatch=%s code=%s", dispatchID, sanitizePrepareErrorCode(err))
+			}
 			return prestartFailure(ctx, v2.FailureKind_EXECUTION_FAILURE)
 		}
+		m = prepared
 	}
 	task, err := parseTaskWithCapabilities(m, h.SupportsInteractive(), false)
 	if err != nil {
@@ -212,6 +231,9 @@ func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskM
 			matched = isTrustedManagedInterpreter(h.ManagedRuntimeDir, task.Entrypoint.Argv[0])
 		}
 		if !matched {
+			if ctx.Err() == nil {
+				log.Printf("WORKER_AGENT_PRESTART_REJECTED dispatch=%s code=WORKER_RUNTIME_NOT_ALLOWED", dispatchID)
+			}
 			return prestartFailure(ctx, v2.FailureKind_RUNTIME_UNAVAILABLE)
 		}
 	}

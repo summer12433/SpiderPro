@@ -1766,7 +1766,7 @@ test("full-audit UI fixes: remote dashboard ring telemetry, native Linux subtitl
         trigger_kind: "CRON", cron_expr: "30 2 * * *", sched_rule: "Cron: 30 2 * * *",
         active: true, is_running: false, has_error: true,
         last_run: {
-          run_id: "r-1", state: "FAILED", created_at: "2026-11-26T10:00:00Z",
+          run_id: "r-1", state: "FAILED", created_at: new Date().toISOString(),
           telemetry: { requests_succeeded: 17, requests_failed: 103, no_nonstop_routes: 103, technical_failures: 0, request_health_rate_pct: 100.0, progress_current: 120, progress_total: 120, progress_pct: 100 },
         },
       },
@@ -2024,4 +2024,78 @@ test("final 3 admin/settings tables (users, envvars, python versions) paginate 1
   assert.equal(pyTbody.children.length, 10);
   await btnsOf("tp-pyvers-pager-bar")[2].click();
   assert.equal(pyTbody.children.length, 2);
+});
+
+test("task cards hide tag chips and show progress/rates only for today (CST) or live running tasks", () => {
+  const s = setup(() => ({}));
+  const nowIso = new Date().toISOString();
+  const yesterdayIso = new Date(Date.now() - 36 * 3600 * 1000).toISOString();
+  s.run(`
+    tpTasksApiCache = [
+      {
+        id: "task-yesterday", schedule_id: "task-yesterday", is_schedule: true, template_id: "tpl-y",
+        worker_id: "linux-211", project_id: "proj-y", env_id: "env-y", description: "Yesterday task",
+        command: "python -u main.py --yesterday", tags: ["secret-tag-alpha", "daily"],
+        trigger_kind: "CRON", cron_expr: "0 2 * * *", sched_rule: "Cron: 0 2 * * *",
+        active: true, is_running: false, has_error: true,
+        last_run: {
+          run_id: "run-y", state: "FAILED", created_at: ${JSON.stringify(yesterdayIso)}, finished_at: ${JSON.stringify(yesterdayIso)},
+          telemetry: { requests_succeeded: 17, requests_failed: 103, progress_current: 120, progress_total: 120, progress_pct: 100 },
+        },
+      },
+      {
+        id: "task-today", schedule_id: "task-today", is_schedule: true, template_id: "tpl-t",
+        worker_id: "windows-104", project_id: "expedia-off", env_id: "win-env", description: "Today task",
+        command: "python -u expedia_main.py --fresh", tags: ["expedia", "headed"],
+        trigger_kind: "CRON", cron_expr: "0 4 * * *", sched_rule: "Cron: 0 4 * * *",
+        active: true, is_running: false, has_error: false,
+        last_run: {
+          run_id: "run-t", state: "SUCCEEDED", created_at: ${JSON.stringify(nowIso)}, finished_at: ${JSON.stringify(nowIso)},
+          telemetry: { requests_succeeded: 50, requests_failed: 0, progress_current: 50, progress_total: 50, progress_pct: 100, stored_succeeded: 50 },
+        },
+      },
+      {
+        id: "task-live-cross-midnight", schedule_id: "task-live-cross-midnight", is_schedule: true, template_id: "tpl-l",
+        worker_id: "linux-207", project_id: "proj-l", env_id: "env-l", description: "Live task",
+        command: "python -u run.py --live", tags: ["live-tag"],
+        trigger_kind: "CRON", cron_expr: "50 23 * * *", sched_rule: "Cron: 50 23 * * *",
+        active: true, is_running: true, has_error: false, active_run_id: "run-l",
+        last_run: {
+          run_id: "run-l", state: "RUNNING", created_at: ${JSON.stringify(yesterdayIso)},
+          telemetry: { requests_succeeded: 20, requests_failed: 2, progress_current: 22, progress_total: 100, progress_pct: 22 },
+        },
+      },
+    ];
+    tpPagerStates.tasks.page = 1;
+    renderTpTasksFromCache();
+  `);
+  const cards = s.nodes.get("tp-unified-tasks-list").children;
+  assert.equal(cards.length, 3);
+  const dumpById = (id) => JSON.stringify(cards.find((c) => JSON.stringify(c).includes(id)));
+
+  // 1. Zero tag chip rows on any task card; command is present
+  for (const c of cards) {
+    const raw = JSON.stringify(c);
+    assert.doesNotMatch(raw, /tp-task-tags-row/);
+    assert.doesNotMatch(raw, /secret-tag-alpha/);
+  }
+
+  // 2. Yesterday's finished task clears progress & success/failure rates (and resets stale error badge)
+  const yDump = dumpById("task-yesterday");
+  assert.match(yDump, /python -u main\.py --yesterday/);
+  assert.doesNotMatch(yDump, /采集进度/);
+  assert.doesNotMatch(yDump, /成功率/);
+  assert.match(yDump, /活跃/);
+
+  // 3. Today's finished task shows command + today's progress & success rate
+  const tDump = dumpById("task-today");
+  assert.match(tDump, /python -u expedia_main\.py --fresh/);
+  assert.match(tDump, /采集进度 50\/50/);
+  assert.match(tDump, /成功率 100%/);
+
+  // 4. Live running task always displays real-time progress even if started before midnight
+  const lDump = dumpById("task-live-cross-midnight");
+  assert.match(lDump, /python -u run\.py --live/);
+  assert.match(lDump, /采集进度 22\/100/);
+  assert.match(lDump, /运行中/);
 });

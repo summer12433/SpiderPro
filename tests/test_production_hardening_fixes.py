@@ -2033,6 +2033,139 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         svc2._cache_pop("_live_pkg_cache", "pip:p39")
         self.assertEqual(len(svc2._live_pkg_cache), 9)
 
+    def test_upsert_taskpyro_task_create_before_retire_preserves_active_schedule_on_failure(self):
+        """upsert_taskpyro_task creates replacement schedule BEFORE retiring old one; failure keeps old Cron active."""
+        dummy_tpl = TaskTemplate(
+            "seed-tpl", "seed@" + ("0" * 64), ("linux-207",),
+            {"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
+        )
+        svc = ManagementService(lambda: None, (dummy_tpl,))
+        events = []
+        created_tpls = [
+            {
+                "template_id": "tpl-cron-job", "project_version_id": "demo@" + ("a" * 64),
+                "runtime_profile_id": "py313", "worker_ids": ["linux-207"],
+                "script_path": "main.py", "script_args": [], "timeout_sec": 900,
+            },
+        ]
+        schedules = [
+            {
+                "schedule_id": "cron-job", "template_id": "tpl-cron-job", "worker_id": "linux-207",
+                "trigger_kind": "CRON", "cron_expr": "30 2 * * *", "interval_seconds": None,
+                "once_at": None, "overlap_policy": "SKIP", "enabled": True, "state": "ACTIVE",
+            },
+        ]
+        meta = {
+            "cron-job": {
+                "entity_id": "cron-job", "action": "UPSERT",
+                "payload": {"active_schedule_id": "cron-job", "retired_schedule_ids": []},
+            },
+        }
+        svc.resolve_task_worker_strategy = lambda token, preferred_env_id="": ("linux-207", "SPECIFIC")
+        svc.list_project_versions = lambda pid: {"versions": [{"project_version_id": f"{pid}@{'b'*64}", "archive_sha256": "b" * 64}]}
+        svc.list_project_files = lambda pid, sha: {"files": [{"path": "main.py"}]}
+        svc.list_template_catalog = lambda limit=100: {"templates": created_tpls}
+        svc.list_schedules = lambda limit=100: {"schedules": schedules}
+        svc._latest_entity_map = lambda et: dict(meta) if et == "task" else {}
+        svc.create_template_catalog = lambda actor, tid, pvid, rpid, script, **kw: created_tpls.append({"template_id": tid, "project_version_id": pvid}) or {"template_id": tid}
+        svc.record_entity_lifecycle = lambda actor, et, eid, act, payload, *, key: meta.__setitem__(eid, {"entity_id": eid, "action": act, "payload": dict(payload)}) or {"entity_id": eid}
+
+        def _set_state(actor, sid, enabled, key):
+            events.append(("set_schedule_state", sid, enabled))
+            for s in schedules:
+                if s["schedule_id"] == sid:
+                    s["enabled"] = enabled
+
+        svc.set_schedule_state = _set_state
+
+        # 1. If create_schedule raises MANAGEMENT_PROJECT_NOT_DEPLOYED, old schedule MUST remain enabled=True
+        def _fail_create(*a, **kw):
+            events.append(("create_schedule_fail",))
+            raise ManagementError("MANAGEMENT_PROJECT_NOT_DEPLOYED", 409)
+
+        svc.create_schedule = _fail_create
+        with self.assertRaises(ManagementError) as cm:
+            svc.upsert_taskpyro_task(
+                "ops", "cron-job", command="python main.py", trigger_kind="CRON",
+                cron_expr="30 2 * * *", worker_id="linux-207", project_id="demo",
+                env_id="py313", is_edit=True, key="k-fail-not-dep",
+            )
+        self.assertEqual(cm.exception.code, "MANAGEMENT_PROJECT_NOT_DEPLOYED")
+        self.assertEqual(events, [("create_schedule_fail",)])
+        self.assertTrue(schedules[0]["enabled"], "Existing Cron schedule must stay enabled when replacement fails")
+
+        # 2. When create_schedule succeeds, order MUST be create_schedule FIRST, then set_schedule_state(old, False)
+        events.clear()
+
+        def _ok_create(actor, sid, tid, wid, trig, **kw):
+            events.append(("create_schedule", sid, kw.get("enabled")))
+            schedules.append({"schedule_id": sid, "template_id": tid, "worker_id": wid, "trigger_kind": trig, "enabled": kw.get("enabled", True)})
+            return {"schedule_id": sid}
+
+        svc.create_schedule = _ok_create
+        res = svc.upsert_taskpyro_task(
+            "ops", "cron-job", command="python main.py", trigger_kind="CRON",
+            cron_expr="30 2 * * *", worker_id="linux-207", project_id="demo",
+            env_id="py313", is_edit=True, key="k-ok-dep",
+        )
+        self.assertEqual(events[0][0], "create_schedule")
+        self.assertEqual(events[0][2], True)
+        self.assertEqual(events[1], ("set_schedule_state", "cron-job", False))
+        self.assertFalse(schedules[0]["enabled"])
+        self.assertNotEqual(res["schedule_id"], "cron-job")
+
+    def test_auto_sync_project_tasks_version_waits_for_receipts_and_skips_unready_workers(self):
+        """_auto_sync_project_tasks_version waits boundedly for online worker receipts and leaves unready workers untouched."""
+        import contextlib
+
+        sha = "d" * 64
+        ver_id = f"proj-y@{sha}"
+        poll_counts = {"linux-207": 0, "linux-211": 0}
+        upserts = []
+
+        class _FakeDeps:
+            def has_receipt(self, cur, wid, pvid):
+                poll_counts[wid] = poll_counts.get(wid, 0) + 1
+                # linux-207 reports INSTALLED on 2nd poll; linux-211 stays unready
+                return wid == "linux-207" and poll_counts[wid] >= 2
+
+        @contextlib.contextmanager
+        def _tx():
+            yield object()
+
+        svc = object.__new__(ManagementService)
+        svc.transaction = _tx
+        svc.deployments = _FakeDeps()
+        svc._DEPLOY_RECEIPT_WAIT_SEC = 0.06
+        svc._DEPLOY_RECEIPT_POLL_SEC = 0.01
+        svc._default_worker_id = lambda: "linux-207"
+        svc._latest_entity_map = lambda et: {
+            "cron-207": {
+                "action": "UPSERT",
+                "payload": {
+                    "project_id": "proj-y", "trigger_kind": "CRON", "cron_expr": "30 2 * * *",
+                    "command": "python run.py", "worker_id": "linux-207", "env_id": "py313",
+                },
+            },
+            "cron-211": {
+                "action": "UPSERT",
+                "payload": {
+                    "project_id": "proj-y", "trigger_kind": "CRON", "cron_expr": "0 2 * * *",
+                    "command": "python run.py", "worker_id": "linux-211", "env_id": "py313",
+                },
+            },
+        }
+        svc.upsert_taskpyro_task = lambda actor, tid, **kw: upserts.append((tid, kw)) or {"ok": True}
+
+        synced = svc._auto_sync_project_tasks_version(
+            "ops", "proj-y", ver_id, sha, "k-sync-wait-1",
+            deployed_worker_ids={"linux-207", "linux-211"},
+        )
+        self.assertEqual(synced, 1)
+        self.assertEqual([u[0] for u in upserts], ["cron-207"])
+        self.assertGreaterEqual(poll_counts["linux-207"], 2)
+        self.assertGreaterEqual(poll_counts["linux-211"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

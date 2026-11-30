@@ -8333,21 +8333,11 @@ function renderTpUnifiedTasks() {
     titleRow.appendChild(st);
     titleRow.appendChild(badge);
 
-    const tagsRow = document.createElement("div");
-    tagsRow.className = "tp-task-tags-row";
-    for (const txt of [
-      "❐ " + it.projectId,
-      "❖ " + it.envId,
-      "☍ " + it.workerId,
-      it.command || "python main.py",
-    ]) {
-      const chip = document.createElement("span");
-      chip.className = "tp-path-chip";
-      chip.textContent = txt;
-      tagsRow.appendChild(chip);
-    }
+    const cmdLine = document.createElement("code");
+    cmdLine.className = "tp-cmd-code-line";
+    cmdLine.textContent = it.command || "python main.py";
     main.appendChild(titleRow);
-    main.appendChild(tagsRow);
+    main.appendChild(cmdLine);
 
     const metaCols = document.createElement("div");
     metaCols.className = "tp-horiz-meta-cols";
@@ -8467,6 +8457,7 @@ function openTpCreateTaskModal(editTask = null) {
     if ($("tp-ct-timeout")) $("tp-ct-timeout").value = String(editTask.timeoutSec || 900);
     if ($("tp-ct-tags")) $("tp-ct-tags").value = (editTask.tags || []).join(",");
     const mc = Math.max(1, Math.min(5, Number(editTask.maxConcurrency || 1)));
+    if ($("tp-ct-headed-chk")) $("tp-ct-headed-chk").checked = Boolean(editTask.headed);
     if ($("tp-ct-concurrency-chk")) $("tp-ct-concurrency-chk").checked = mc > 1;
     if ($("tp-ct-concurrency-wrap")) $("tp-ct-concurrency-wrap").hidden = !(mc > 1);
     if ($("tp-ct-concurrency-val")) $("tp-ct-concurrency-val").value = String(mc > 1 ? mc : 2);
@@ -8488,6 +8479,7 @@ function openTpCreateTaskModal(editTask = null) {
     if ($("tp-ct-first-start")) $("tp-ct-first-start").value = "";
     if ($("tp-ct-timeout")) $("tp-ct-timeout").value = "900";
     if ($("tp-ct-tags")) $("tp-ct-tags").value = "";
+    if ($("tp-ct-headed-chk")) $("tp-ct-headed-chk").checked = false;
     if ($("tp-ct-concurrency-chk")) $("tp-ct-concurrency-chk").checked = false;
     if ($("tp-ct-concurrency-wrap")) $("tp-ct-concurrency-wrap").hidden = true;
     if ($("tp-ct-concurrency-val")) $("tp-ct-concurrency-val").value = "2";
@@ -8600,6 +8592,7 @@ if ($("tp-ct-submit")) {
         max_concurrency: maxConc,
         timeout_sec: timeoutSec,
         tags: taskTags,
+        headed: Boolean($("tp-ct-headed-chk") && $("tp-ct-headed-chk").checked),
         is_edit: Boolean(tpEditingTaskId),
       });
       showToast((tpEditingTaskId ? "已更新任务 " : "已创建任务 ") + taskName);
@@ -10382,7 +10375,7 @@ async function deleteTpEnvironmentRowNow(envItem) {
     return;
   }
   const pth = envItem.python_path || envItem.node_path || "";
-  if (!(await spConfirm("确认从节点「" + envItem.worker_id + "」彻底卸载并删除环境「" + envItem.profile_id + "」(" + pth + ")？删除后重新扫描节点也将无法获取该环境。", { title: "删除运行环境", confirmText: "确认删除" }))) return;
+  if (!(await spConfirm("确认从节点「" + envItem.worker_id + "」移除环境「" + envItem.profile_id + "」(" + pth + ")？托管隔离虚拟环境将尝试物理卸载，宿主机共享/外部目录仅从平台移除且重新扫描不会自动重新接入。", { title: "删除运行环境", confirmText: "确认删除" }))) return;
   const res = await post("/api/v1/environments/runtimes/" + segment(envItem.profile_id) + "/admin", { action: "DELETE" });
   await Promise.all([
     loadEnvironments().catch(() => null),
@@ -10390,7 +10383,12 @@ async function deleteTpEnvironmentRowNow(envItem) {
     reloadTpManagedPyVersions().catch(() => null),
     loadWorkers().catch(() => null),
   ]);
-  showToast("✓ 已彻底删除环境 " + envItem.profile_id + (res && res.physical_removed ? "（节点磁盘目录已物理卸载）" : ""));
+  const delSuffix = (res && res.physical_removed)
+    ? "（节点磁盘目录已物理卸载）"
+    : ((res && res.duplicate_alias_removed)
+      ? "（重复环境别名已移除）"
+      : "（已从平台移除，宿主机共享/外部目录已保留）");
+  showToast("✓ 已删除环境 " + envItem.profile_id + delSuffix);
 }
 
 function openTpAddNodeModal(prefillId = "", mode = "docker") {
@@ -13307,6 +13305,33 @@ async function loadTpTasksList() {
   }
 }
 
+function getMasterDayKey(ts) {
+  const d = ts ? new Date(ts) : new Date();
+  if (Number.isNaN(d.getTime())) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(d);
+    const get = (t) => (parts.find((p) => p.type === t) || {}).value || "";
+    return get("year") + "-" + get("month") + "-" + get("day");
+  } catch (_) {
+    return new Date(d.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+}
+
+function isTaskRunTodayOrLive(it) {
+  if (!it || !it.lastRun) return false;
+  if (it.isRunning || ["RUNNING", "LEASED"].includes(String(it.lastRun.state || "").toUpperCase())) {
+    return true;
+  }
+  const runTs = it.lastRun.finished_at || it.lastRun.started_at || it.lastRun.created_at || "";
+  if (!runTs) return false;
+  return getMasterDayKey(runTs) === getMasterDayKey(null);
+}
+
 function renderTpTasksFromCache() {
   const list = Array.isArray(tpTasksApiCache) ? tpTasksApiCache : [];
   const box = $("tp-unified-tasks-list");
@@ -13417,6 +13442,7 @@ function renderTpTasksFromCache() {
       command: t.command,
       backfillCommand: t.backfill_command || "",
       backfillTemplateId: t.backfill_template_id || "",
+      headed: Boolean(t.headed),
       triggerKind: t.trigger_kind,
       intervalValue: t.interval_value,
       intervalUnit: t.interval_unit,
@@ -13446,9 +13472,11 @@ function renderTpTasksFromCache() {
     infoIco.className = "panel-meta";
     infoIco.title = it.description || "无描述";
     infoIco.textContent = "ⓘ";
-    const lrTel = it.lastRun && it.lastRun.telemetry ? it.lastRun.telemetry : null;
+    const showTodayTel = isTaskRunTodayOrLive(it);
+    const lrTel = (showTodayTel && it.lastRun && it.lastRun.telemetry) ? it.lastRun.telemetry : null;
+    const effHasError = Boolean(!it.isRunning && it.hasError && showTodayTel);
     const isHighHealthNonZero = Boolean(
-      !it.isRunning && it.hasError && lrTel
+      effHasError && lrTel
       && lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined
       && Number(lrTel.request_health_rate_pct) >= 95
       && Number(lrTel.technical_failures || 0) === 0
@@ -13458,13 +13486,13 @@ function renderTpTasksFromCache() {
     badge.className = "tp-pill " + (
       it.isRunning ? "tp-pill-green"
         : (isHighHealthNonZero ? "tp-pill-amber"
-          : (it.hasError ? "tp-pill-red" : (it.active ? "tp-pill-green" : "tp-pill-amber")))
+          : (effHasError ? "tp-pill-red" : (it.active ? "tp-pill-green" : "tp-pill-amber")))
     );
     badge.textContent = it.isRunning ? "▶ 运行中"
       : (isHighHealthNonZero ? "局部无直达"
-        : (it.hasError ? "错误" : (it.active ? "活跃" : "已暂停")));
+        : (effHasError ? "错误" : (it.active ? "活跃" : "已暂停")));
     if (isHighHealthNonZero) {
-      badge.title = "最近执行退出码非 0，但技术异常 0 · 请求健康率 " + lrTel.request_health_rate_pct + "%（无直达航线不计为技术故障）";
+      badge.title = "今日执行退出码非 0，但技术异常 0 · 请求健康率 " + lrTel.request_health_rate_pct + "%（无直达航线不计为技术故障）";
     }
     titleRow.appendChild(st);
     titleRow.appendChild(infoIco);
@@ -13476,23 +13504,6 @@ function renderTpTasksFromCache() {
       bfBadge.title = "局部技术异常时自动触发断点补采:\n" + it.backfillCommand;
       titleRow.appendChild(bfBadge);
     }
-    const tagsRow = document.createElement("div");
-    tagsRow.className = "tp-task-tags-row";
-    const nodeDisp = isLocalMasterWorker(it.workerId) ? "本地节点" : it.workerId;
-    const stratSuffix = (it.nodeStrategy && it.nodeStrategy !== "SPECIFIC") ? (" [" + it.nodeStrategy + "]") : "";
-    const chipSeen = new Set();
-    for (const rawTxt of [it.projectId, it.envId, nodeDisp + stratSuffix, ...(it.tags || [])]) {
-      const txt = String(rawTxt || "").trim();
-      if (!txt || chipSeen.has(txt)) continue;
-      chipSeen.add(txt);
-      const chip = document.createElement("span");
-      chip.className = "tp-path-chip";
-      chip.textContent = txt;
-      tagsRow.appendChild(chip);
-    }
-    const addTagBtn = button("+", () => openTpCreateTaskModal(it), true, "text-button");
-    addTagBtn.title = "添加或编辑任务标签";
-    tagsRow.appendChild(addTagBtn);
 
     const cmdLine = document.createElement("code");
     cmdLine.className = "tp-cmd-code-line";
@@ -13502,7 +13513,6 @@ function renderTpTasksFromCache() {
       if (cmdLine.classList) cmdLine.classList.toggle("is-expanded");
     });
     main.appendChild(titleRow);
-    main.appendChild(tagsRow);
     main.appendChild(cmdLine);
 
     if (lrTel && (lrTel.progress_total > 0 || (lrTel.requests_succeeded || 0) + (lrTel.requests_failed || 0) + (lrTel.items_succeeded || 0) + (lrTel.items_failed || 0) > 0)) {

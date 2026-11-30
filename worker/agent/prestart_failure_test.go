@@ -1,16 +1,20 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	v2 "crawler-platform/contracts/gen/agent/v2"
 	gw "crawler-platform/contracts/gen/gateway/v1"
+	"crawler-platform/contracts/worker/project"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -125,4 +129,101 @@ func TestPreparationContextLossDoesNotMintTerminal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrepareRejectionLogsSanitizedCodeWithoutPaths(t *testing.T) {
+	captureLog := func(t *testing.T) *bytes.Buffer {
+		t.Helper()
+		var buf bytes.Buffer
+		prevOut := log.Writer()
+		prevFlags := log.Flags()
+		log.SetOutput(&buf)
+		log.SetFlags(0)
+		t.Cleanup(func() {
+			log.SetOutput(prevOut)
+			log.SetFlags(prevFlags)
+		})
+		return &buf
+	}
+
+	t.Run("unlisted-pycache-logs-content-invalid", func(t *testing.T) {
+		buf := captureLog(t)
+		prepare, o, root, _, digest := managedFixture(t)
+		manifest, err := project.Resolve(context.Background(), root, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pycache := filepath.Join(manifest.ContentDir(), "__pycache__")
+		if err := os.MkdirAll(pycache, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pycache, "main.cpython-313.pyc"), []byte("bytecode"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		started := 0
+		r, err := (JSONProcessHandler{Prepare: prepare}).Handle(context.Background(), o, func() error { started++; return nil })
+		if err != nil || r.Status != v2.TerminalStatus_FAILED || r.Failure != v2.FailureKind_EXECUTION_FAILURE || started != 0 {
+			t.Fatalf("expected prestart FAILED without spawn, got result=%v err=%v started=%d", r, err, started)
+		}
+		logged := buf.String()
+		want := "WORKER_AGENT_PREPARE_REJECTED dispatch=" + o.Envelope.DispatchId + " code=WORKER_PROJECT_CONTENT_INVALID"
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected sanitized code log %q, got %q", want, logged)
+		}
+		if strings.Contains(logged, root) || strings.Contains(logged, "__pycache__") || strings.Contains(logged, digest) {
+			t.Fatalf("prepare rejection log leaked path or digest: %q", logged)
+		}
+	})
+
+	t.Run("raw-path-error-falls-back-to-generic-code", func(t *testing.T) {
+		buf := captureLog(t)
+		o := testOffer()
+		h := JSONProcessHandler{Prepare: func(context.Context, *v2.MasterTaskMessage) (*v2.MasterTaskMessage, error) {
+			return nil, errors.New("/secret/host/path token=sensitive-value failed")
+		}}
+		r, err := h.Handle(context.Background(), o, func() error { t.Error("unexpected spawn"); return nil })
+		if err != nil || r.Status != v2.TerminalStatus_FAILED || r.Failure != v2.FailureKind_EXECUTION_FAILURE {
+			t.Fatalf("expected prestart FAILED, got result=%v err=%v", r, err)
+		}
+		logged := buf.String()
+		want := "WORKER_AGENT_PREPARE_REJECTED dispatch=" + o.Envelope.DispatchId + " code=WORKER_PROJECT_PREPARE_FAILED"
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected fallback code log %q, got %q", want, logged)
+		}
+		if strings.Contains(logged, "/secret/host/path") || strings.Contains(logged, "sensitive-value") {
+			t.Fatalf("raw error details leaked into worker log: %q", logged)
+		}
+	})
+
+	t.Run("disallowed-runtime-logs-code-without-exe-path", func(t *testing.T) {
+		buf := captureLog(t)
+		o := testOffer()
+		disallowed := filepath.Join(filepath.Dir(os.Args[0]), "not-allowed-runtime")
+		h := JSONProcessHandler{AllowedExecutables: []string{disallowed}}
+		r, err := h.Handle(context.Background(), o, func() error { t.Error("unexpected spawn"); return nil })
+		if err != nil || r.Status != v2.TerminalStatus_FAILED || r.Failure != v2.FailureKind_RUNTIME_UNAVAILABLE {
+			t.Fatalf("expected RUNTIME_UNAVAILABLE, got result=%v err=%v", r, err)
+		}
+		logged := buf.String()
+		want := "WORKER_AGENT_PRESTART_REJECTED dispatch=" + o.Envelope.DispatchId + " code=WORKER_RUNTIME_NOT_ALLOWED"
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected runtime rejection log %q, got %q", want, logged)
+		}
+		if strings.Contains(logged, "not-allowed-runtime") || strings.Contains(logged, os.Args[0]) {
+			t.Fatalf("executable path leaked into worker log: %q", logged)
+		}
+	})
+
+	t.Run("context-cancel-does-not-log-prepare-rejection", func(t *testing.T) {
+		buf := captureLog(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		h := JSONProcessHandler{Prepare: func(context.Context, *v2.MasterTaskMessage) (*v2.MasterTaskMessage, error) {
+			cancel()
+			return nil, context.Canceled
+		}}
+		_, _ = h.Handle(ctx, testOffer(), func() error { return nil })
+		if strings.Contains(buf.String(), "WORKER_AGENT_PREPARE_REJECTED") {
+			t.Fatalf("context cancel should not emit prepare rejection log: %q", buf.String())
+		}
+	})
 }

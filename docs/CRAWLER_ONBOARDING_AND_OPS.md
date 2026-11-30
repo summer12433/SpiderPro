@@ -50,3 +50,22 @@
 | 本机 Worker 证书 365 天轮换 | `/home/crawler-platform-master/bin/rotate-worker-mtls-cert.py --mode rotate --worker-id <local-worker-id> --days 365 --install-local --revoke-old --apply` | 先写库重叠再切流，校验失败自动回滚 |
 | 远端 Worker 零信任 CSR 签发 | `/home/crawler-platform-master/bin/rotate-worker-mtls-cert.py --mode sign-csr --worker-id <wid> --csr-file worker.csr --out-cert worker.pem --days 365 --apply` | 私钥全程留在远端 Worker 本地，仅回传公钥 CSR 签发 |
 | 清理已禁用测试节点残留证书 | `/home/crawler-platform-master/bin/rotate-worker-mtls-cert.py --mode revoke-stale --worker-ids <wid1,wid2> --apply` | 强拒绝吊销任何 `ACTIVE` 或在线握手证书 |
+
+## 4. Worker 只读项目缓存边界与启动前拒绝排查
+
+1. **禁止直接在 Worker 只读缓存目录内手工运行脚本**
+   - Worker 本地发布缓存 `/home/crawler-platform-worker/projects/versions/<archive_sha256>/files/` 为**只读内容寻址镜像**；每次平台调度执行前，`worker-agent` 都会按 `manifest.json` 严格校验目录内所有文件数量、路径与 SHA-256，校验通过后再将受信任字节复制到隔离工作区 `/home/crawler-platform-worker/runs/attempt-<uuid>/` 运行。
+   - **切勿**在 `projects/versions/<sha>/files/` 内直接执行 `python main.py`、写入日志/断点或手工修改文件：Python 生成的 `__pycache__/*.pyc`、爬虫写出的 `output/` 等任何未在 `manifest.json` 登记的文件，都会触发完整性校验拦截（`WORKER_PROJECT_CONTENT_INVALID`），导致后续平台调度在启动子进程前即秒级返回 `FAILED`（且任务 stdout/stderr 为空）。
+2. **安全调试方式**
+   - 优先通过 SpiderPro Web UI「项目 → 代码编辑 / 调试运行」或直接触发任务/补采执行；
+   - 如确需在 Worker 宿主机手工调试，请先将目录复制到 `/tmp/debug-<project>/` 再运行，或至少带上 `python -B` / `PYTHONDONTWRITEBYTECODE=1` 并将输出目录指向 `/tmp`。
+3. **启动前秒败（空日志）快速定位与恢复**
+   - 在目标 Worker 节点查询脱敏后的启动拒绝错误码（不含路径与敏感载荷）：
+     ```bash
+     journalctl -u crawler-platform-worker-worker.service -n 80 --no-pager | grep -E "WORKER_AGENT_(PREPARE|PRESTART)_REJECTED"
+     ```
+   - 常见稳定错误码与处置：
+     - `WORKER_PROJECT_CONTENT_INVALID`：只读缓存目录存在多余文件（如 `__pycache__/`、`output/`）或被手工改写；清理未在 `manifest.json` 列出的文件/目录，或在平台重新发布一个新版本即可恢复；
+     - `WORKER_PROJECT_VERSION_UNAVAILABLE`：节点尚未拉取到目标项目版本，核查 `journalctl` 中 `WORKER_PROJECT_SYNC_ERROR` 或在项目页重新下发部署；
+     - `WORKER_PROJECT_ENTRY_FILE_REQUIRED` / `WORKER_PROJECT_ENTRY_UNVERIFIED`：任务命令使用了内联 `-c` 或入口脚本不在 `manifest.json` 中；
+     - `WORKER_RUNTIME_NOT_ALLOWED`：任务解释器不在 Worker 托管运行时目录或允许列表中。

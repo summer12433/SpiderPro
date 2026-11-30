@@ -331,6 +331,7 @@ class TemplateCatalogCreateRequest(BaseModel):
     workdir: str = "."
     timeout_sec: int = Field(default=120, ge=10, le=86400)
     env_vars: dict[str, str] | None = None
+    headed: bool = False
     enabled: bool = True
 
 
@@ -858,6 +859,7 @@ class TaskPyroTaskUpsertRequest(BaseModel):
     max_concurrency: int = Field(default=1, ge=1, le=5)
     timeout_sec: int = Field(default=900, ge=10, le=86400)
     tags: list[str] = Field(default_factory=list)
+    headed: bool = False
     is_edit: bool = False
 
 
@@ -1818,7 +1820,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             worker_id=body.worker_id, node_strategy=body.node_strategy,
             project_id=body.project_id, env_id=body.env_id,
             max_concurrency=body.max_concurrency, timeout_sec=body.timeout_sec,
-            tags=body.tags, is_edit=body.is_edit, key=idempotency_key,
+            tags=body.tags, headed=body.headed, is_edit=body.is_edit, key=idempotency_key,
         )
 
     @app.get("/api/v1/spiderpro/workflows")
@@ -2484,7 +2486,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         return service.create_template_catalog(
             p.actor_id, body.template_id, body.project_version_id, body.runtime_profile_id,
             body.script_path, workdir=body.workdir, timeout_sec=body.timeout_sec,
-            env_vars=body.env_vars, enabled=body.enabled, key=idempotency_key)
+            env_vars=body.env_vars, headed=body.headed, enabled=body.enabled, key=idempotency_key)
 
     @app.post("/api/v1/templates/catalog/{template_id}/state")
     def template_catalog_state(template_id: str, body: TemplateCatalogStateRequest, request: Request,

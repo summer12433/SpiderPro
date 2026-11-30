@@ -10,6 +10,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import hmac
 import json
@@ -1333,6 +1334,8 @@ class TaskTemplate:
 
 class ManagementService:
     ALERT_HISTORY_MAX_EVENTS = 200
+    _DEPLOY_RECEIPT_WAIT_SEC = 20.0
+    _DEPLOY_RECEIPT_POLL_SEC = 0.5
     _LIVE_PKG_CACHE_MAX = 128
     _RUN_TPL_CACHE_MAX = 2048
     _LOCAL_MASTER_WID_CACHE_MAX = 256
@@ -5867,9 +5870,9 @@ class ManagementService:
             "last_updated_at": last_updated,
         }
 
-    def _get_template_script_args(self, template_id: str, cur=None) -> list[str]:
+    def _get_template_extras(self, template_id: str, cur=None) -> tuple[list[str], bool]:
         if not template_id:
-            return []
+            return [], False
         ent_id = f"tpl_args:{template_id}"[:128]
         sql = """SELECT action, payload_json FROM crawler.platform_entity_revisions
             WHERE entity_type='notification_config' AND entity_id=%s
@@ -5883,13 +5886,18 @@ class ManagementService:
                     c.execute(sql, (ent_id,))
                     row = c.fetchone()
         except Exception:
-            return []
+            return [], False
         if not row or row.get("action") == "DELETE":
-            return []
-        raw_args = (row.get("payload_json") or {}).get("args")
-        if not isinstance(raw_args, list):
-            return []
-        return [str(a) for a in raw_args if isinstance(a, str) and a and "\x00" not in a][:24]
+            return [], False
+        payload = row.get("payload_json") or {}
+        raw_args = payload.get("args")
+        args = [str(a) for a in raw_args if isinstance(a, str) and a and "\x00" not in a][:24] if isinstance(raw_args, list) else []
+        headed = bool(payload.get("headed"))
+        return args, headed
+
+    def _get_template_script_args(self, template_id: str, cur=None) -> list[str]:
+        args, _ = self._get_template_extras(template_id, cur=cur)
+        return args
 
     def _fetch_catalog_template(self, cur, template_id: str) -> dict:
         cur.execute(self._TEMPLATE_CATALOG_SELECT + " WHERE t.template_id = %s", (template_id,))
@@ -5897,7 +5905,9 @@ class ManagementService:
         if not row:
             raise ManagementError("MANAGEMENT_TEMPLATE_NOT_FOUND", 404)
         fmt = self._format_catalog_template(row)
-        fmt["script_args"] = self._get_template_script_args(template_id, cur=cur)
+        sargs, headed = self._get_template_extras(template_id, cur=cur)
+        fmt["script_args"] = sargs
+        fmt["headed"] = headed
         return fmt
 
     def _resolve_template(self, template_id: str, cur=None) -> TaskTemplate | None:
@@ -5919,14 +5929,14 @@ class ManagementService:
             c.execute(self._TEMPLATE_CATALOG_SELECT + " WHERE t.template_id = %s", (template_id,))
             found = c.fetchone()
             genv = self._active_global_env_map(c) if found else {}
-            sargs = self._get_template_script_args(template_id, cur=c) if found else []
-            return found, genv, sargs
+            sargs, headed = self._get_template_extras(template_id, cur=c) if found else ([], False)
+            return found, genv, sargs, headed
         try:
             if cur is not None:
-                row, cat_global_env, script_args = _lookup(cur)
+                row, cat_global_env, script_args, tpl_headed = _lookup(cur)
             else:
                 with self.transaction() as c:
-                    row, cat_global_env, script_args = _lookup(c)
+                    row, cat_global_env, script_args, tpl_headed = _lookup(c)
         except ManagementError:
             raise
         except Exception:
@@ -5936,14 +5946,17 @@ class ManagementService:
         fmt = self._format_catalog_template(row)
         if not fmt["enabled"]:
             raise ManagementError("MANAGEMENT_TEMPLATE_DISABLED", 409)
-        task_spec = {
+        task_spec: dict[str, object] = {
             "entrypoint": {"mode": "argv", "argv": [fmt["interpreter_path"], fmt["script_path"], *script_args],
                            "workdir": fmt["workdir"]},
             "timeout_sec": fmt["timeout_sec"],
         }
+        if tpl_headed:
+            task_spec["worker_selector"] = {"worker_id": fmt["worker_id"], "os": "windows", "interactive": True}
         merged_cat_env = {**(cat_global_env or {}), **dict(fmt.get("env_vars") or {})}
         if "python" in str(fmt.get("interpreter_path") or "").lower():
             merged_cat_env.setdefault("PYTHONUNBUFFERED", "1")
+            merged_cat_env.setdefault("PYTHONIOENCODING", "utf-8")
         if merged_cat_env:
             task_spec["env"] = merged_cat_env
         return TaskTemplate(
@@ -6073,6 +6086,7 @@ class ManagementService:
                                 script_args: list[str] | None = None,
                                 workdir: str = ".", timeout_sec: int = 120,
                                 env_vars: dict[str, str] | None = None,
+                                headed: bool = False,
                                 enabled: bool = True, key: str):
         if not isinstance(actor, str) or not IDENTIFIER.fullmatch(actor):
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
@@ -6090,7 +6104,7 @@ class ManagementService:
                 or script_path.startswith(("/", "\\", "."))
                 or ".." in script_path.replace("\\", "/").split("/")):
             raise ManagementError("MANAGEMENT_TEMPLATE_SCRIPT_INVALID")
-        if type(timeout_sec) is not int or not 10 <= timeout_sec <= 86400 or type(enabled) is not bool:
+        if type(timeout_sec) is not int or not 10 <= timeout_sec <= 86400 or type(enabled) is not bool or type(headed) is not bool:
             raise ManagementError("MANAGEMENT_TEMPLATE_INVALID")
         workdir_parts = workdir.replace(chr(92), "/").split("/") if isinstance(workdir, str) else []
         if (not isinstance(workdir, str) or not workdir or len(workdir) > 256
@@ -6163,11 +6177,13 @@ class ManagementService:
                     raise ManagementError("MANAGEMENT_TEMPLATE_ARGV_REQUIRED")
                 clean_args.append(a)
         # Validate TaskTemplate shape and verify script_path exists in published version manifest
-        TaskTemplate(
-            template_id, project_version_id, (rt["worker_id"],),
-            {"entrypoint": {"mode": "argv", "argv": [interpreter_path, script_path, *clean_args], "workdir": clean_workdir},
-             "timeout_sec": timeout_sec, "env": clean_env},
-        )
+        validate_task_doc: dict[str, object] = {
+            "entrypoint": {"mode": "argv", "argv": [interpreter_path, script_path, *clean_args], "workdir": clean_workdir},
+            "timeout_sec": timeout_sec, "env": clean_env,
+        }
+        if headed:
+            validate_task_doc["worker_selector"] = {"worker_id": rt["worker_id"], "os": "windows", "interactive": True}
+        TaskTemplate(template_id, project_version_id, (rt["worker_id"],), validate_task_doc)
         if self.projects is not None:
             listing = self.list_project_files(proj_id, archive_sha)
             if not any(f.get("path") == script_path for f in listing.get("files", [])):
@@ -6186,8 +6202,13 @@ class ManagementService:
                 (template_id, project_version_id, runtime_profile_id, rt["worker_id"],
                  interpreter_path, script_path, clean_workdir, timeout_sec, env_bytes.decode("utf-8"), enabled,
                  actor, key_hash, request_hash))
-            if clean_args:
-                args_payload = json.dumps({"args": clean_args}, sort_keys=True)
+            if clean_args or headed:
+                extra_doc: dict[str, object] = {}
+                if clean_args:
+                    extra_doc["args"] = clean_args
+                if headed:
+                    extra_doc["headed"] = True
+                args_payload = json.dumps(extra_doc, sort_keys=True)
                 args_key_hash = digest(f"{key}:tpl-args:{template_id}".encode("utf-8"))
                 args_req_hash = digest(f"tpl_args:{template_id}:{args_payload}".encode("utf-8"))
                 cur.execute("""INSERT INTO crawler.platform_entity_revisions(
@@ -6598,6 +6619,18 @@ class ManagementService:
                 (onboarding_id, worker_id, os_name, arch, clean_host, clean_dir,
                  clean_sha, validity_days, actor, key_hash, request_hash))
             onboarded_at = cur.fetchone()["onboarded_at"]
+            # Clear any stale DELETE tombstone so re-onboarding a previously deleted worker_id becomes visible immediately.
+            restore_payload = json.dumps({
+                "host_label": clean_host, "install_dir": clean_dir, "os": os_name, "arch": arch,
+            }, sort_keys=True, separators=(",", ":"))
+            restore_key_hash = digest(f"{key}:restore:{worker_id}".encode("utf-8"))
+            restore_req_hash = digest(f"node:{worker_id}:UPSERT:{restore_payload}".encode("utf-8"))
+            cur.execute("""INSERT INTO crawler.platform_entity_revisions(
+                    revision_id, entity_type, entity_id, action, payload_json,
+                    actor_id, idempotency_key_sha256, request_sha256
+                ) VALUES (%s,'node',%s,'UPSERT',%s::jsonb,%s,%s,%s)
+                ON CONFLICT (actor_id, idempotency_key_sha256) DO NOTHING""",
+                (uuid4(), worker_id, restore_payload, actor, restore_key_hash, restore_req_hash))
             return {
                 "onboarding_id": str(onboarding_id),
                 "worker_id": worker_id,
@@ -8126,6 +8159,7 @@ class ManagementService:
                  clean_note, actor, key_hash, request_hash))
             published_at = cur.fetchone()["published_at"]
         deployed_workers = 0
+        deployed_worker_ids: set[str] = set()
         if self.deployments is not None:
             for w in self.list_workers():
                 if w.get("online"):
@@ -8135,12 +8169,14 @@ class ManagementService:
                             f"edit-dep:{project_id[:20]}:{w['worker_id'][:18]}:{key[:24]}"[:128], 86400,
                         )
                         deployed_workers += 1
+                        deployed_worker_ids.add(str(w["worker_id"]))
                     except Exception:
                         pass
         synced_tasks = 0
         try:
             synced_tasks = self._auto_sync_project_tasks_version(
                 actor, project_id, str(ver_res.get("project_version_id") or ""), new_sha, key,
+                deployed_worker_ids=deployed_worker_ids if self.deployments is not None else None,
             )
         except Exception:
             synced_tasks = 0
@@ -8156,8 +8192,37 @@ class ManagementService:
             synced_tasks=synced_tasks,
         )
 
+    def _wait_for_deployment_receipts(
+        self, worker_ids: set[str] | list[str], project_version_id: str, *, max_wait_sec: float | None = None,
+    ) -> tuple[bool, set[str]]:
+        """Wait boundedly for Worker INSTALLED receipts after issuing a deployment.
+
+        Returns (checked, ready_worker_ids) where checked=False means deployment ledger or DB
+        was unavailable (e.g., unit-test stubs) so callers should proceed without blocking.
+        """
+        deps = getattr(self, "deployments", None)
+        targets = {str(w).strip() for w in (worker_ids or []) if str(w).strip()}
+        if deps is None or not targets or not project_version_id or not hasattr(deps, "has_receipt"):
+            return False, set()
+        ready: set[str] = set()
+        wait_limit = float(getattr(self, "_DEPLOY_RECEIPT_WAIT_SEC", 20.0) if max_wait_sec is None else max_wait_sec)
+        poll_sec = max(0.01, float(getattr(self, "_DEPLOY_RECEIPT_POLL_SEC", 0.5)))
+        deadline = time.monotonic() + max(0.0, wait_limit)
+        while True:
+            try:
+                with self.transaction() as cur:
+                    for wid in list(targets - ready):
+                        if deps.has_receipt(cur, wid, project_version_id):
+                            ready.add(wid)
+            except Exception:
+                return False, ready
+            if ready >= targets or time.monotonic() >= deadline:
+                return True, ready
+            time.sleep(min(poll_sec, max(0.01, deadline - time.monotonic())))
+
     def _auto_sync_project_tasks_version(
         self, actor: str, project_id: str, new_version_id: str, new_sha: str, key: str,
+        *, deployed_worker_ids: set[str] | None = None,
     ) -> int:
         if not project_id or not new_version_id or not new_sha:
             return 0
@@ -8174,6 +8239,22 @@ class ManagementService:
         ]
         if not candidates:
             return 0
+        scheduled_workers: set[str] = set()
+        for _, tp in candidates:
+            trig = str(tp.get("trigger_kind") or "INTERVAL").strip().upper()
+            if trig not in {"IMMEDIATE", "ONCE"}:
+                wid_c = str(tp.get("worker_id") or "").strip()
+                if wid_c:
+                    scheduled_workers.add(wid_c)
+        wait_targets = (
+            scheduled_workers & set(deployed_worker_ids)
+            if deployed_worker_ids is not None
+            else scheduled_workers
+        )
+        receipts_checked, ready_workers = self._wait_for_deployment_receipts(wait_targets, new_version_id)
+        if not receipts_checked and scheduled_workers and deployed_worker_ids is not None and not wait_targets:
+            # No target worker was online to deploy; check if receipts already exist without waiting.
+            receipts_checked, ready_workers = self._wait_for_deployment_receipts(scheduled_workers, new_version_id, max_wait_sec=0.0)
         synced = 0
         for tid, tp in candidates:
             try:
@@ -8190,11 +8271,14 @@ class ManagementService:
                     if not env_id:
                         continue
                     new_tpl = f"tpl-{tid[:42]}-{new_sha[:6]}-{uuid4().hex[:4]}"[:64]
+                    is_headed = bool(tp.get("headed"))
+                    headed_kw = {"headed": True} if is_headed else {}
                     self.create_template_catalog(
                         actor, new_tpl, new_version_id, env_id,
                         script_candidate, script_args=script_args, workdir=".",
                         timeout_sec=eff_timeout, enabled=True,
                         key=f"sync-tpl:{tid[:24]}:{new_sha[:10]}:{key[:16]}"[:128],
+                        **headed_kw,
                     )
                     new_bf_tpl = str(tp.get("backfill_template_id") or "")
                     bf_cmd = str(tp.get("backfill_command") or "").strip()
@@ -8206,6 +8290,7 @@ class ManagementService:
                             bf_script, script_args=bf_args, workdir=".",
                             timeout_sec=max(300, min(eff_timeout, 7200)), enabled=True,
                             key=f"sync-bf:{tid[:24]}:{new_sha[:10]}:{key[:16]}"[:128],
+                            **headed_kw,
                         )
                     updated_tp = dict(tp, template_id=new_tpl, backfill_template_id=new_bf_tpl)
                     self.record_entity_lifecycle(
@@ -8213,6 +8298,10 @@ class ManagementService:
                         key=f"sync-meta:{tid[:24]}:{new_sha[:10]}:{key[:16]}"[:128],
                     )
                     synced += 1
+                    continue
+                target_wid = str(tp.get("worker_id") or self._default_worker_id())
+                if receipts_checked and target_wid not in ready_workers:
+                    # Target worker has not confirmed INSTALLED receipt yet; leave active schedule untouched.
                     continue
                 self.upsert_taskpyro_task(
                     actor, tid,
@@ -8225,13 +8314,14 @@ class ManagementService:
                     cron_expr=str(tp.get("cron_expr") or "0 * * * *"),
                     once_at=str(tp.get("once_at") or ""),
                     first_start_at=str(tp.get("first_start_at") or ""),
-                    worker_id=str(tp.get("worker_id") or self._default_worker_id()),
+                    worker_id=target_wid,
                     project_id=project_id,
                     env_id=str(tp.get("env_id") or ""),
                     node_strategy=str(tp.get("node_strategy") or "SPECIFIC"),
                     max_concurrency=int(tp.get("max_concurrency") or 1),
                     timeout_sec=int(tp.get("timeout_sec") or 900),
                     tags=list(tp.get("tags") or []),
+                    headed=bool(tp.get("headed")),
                     is_edit=True,
                     key=f"sync-tsk:{tid[:24]}:{new_sha[:10]}:{key[:16]}"[:128],
                 )
@@ -11189,6 +11279,7 @@ if __name__ == "__main__":
                     protected, _reason = self._evaluate_runtime_protection(wid, None, resolved_nd_path)
                     if protected:
                         raise ManagementError("MANAGEMENT_ENVIRONMENT_PROTECTED_PATH", 409)
+                self._unexclude_worker_runtime_path(actor, wid, resolved_nd_path, key=f"{key[:84]}-ndunex-{idx}")
                 nd_cfg = {
                     "version": (node_version or "20.11").strip()[:32],
                     "path": resolved_nd_path,
@@ -12374,6 +12465,8 @@ if __name__ == "__main__":
         tpls = self.list_templates()
         schedules_res = self.list_schedules(100).get("schedules", [])
         cat_tpls = self.list_template_catalog(100).get("templates", [])
+        tp_task_map = self._latest_entity_map("task")
+        rt_task_counts = self._active_runtime_task_counts(cat_tpls, schedules_res, tp_task_map)
         py_lifecycle = self._latest_entity_map("pyver")
         deleted_wids = self._deleted_worker_ids()
         installed_rows = []
@@ -12407,8 +12500,7 @@ if __name__ == "__main__":
                 continue
             k = (ir["worker_id"], ir["executable_path"])
             seen.add(k)
-            bound_tpl_ids = {t["template_id"] for t in cat_tpls if t.get("runtime_profile_id") == cand_pid}
-            t_cnt = len(bound_tpl_ids) + sum(1 for s in schedules_res if s.get("template_id") in bound_tpl_ids)
+            t_cnt = int(rt_task_counts.get(cand_pid, 0))
             is_prot, prot_reason = self._evaluate_runtime_protection(ir["worker_id"], ir["executable_path"], None, t_cnt)
             items.append({
                 "version": ir["version_spec"],
@@ -12450,8 +12542,7 @@ if __name__ == "__main__":
                         if pl and pl["action"] == "SET_DEFAULT":
                             prev_it["is_default"] = False
                 default_by_node.add(rt["worker_id"])
-            bound_tpl_ids = {t["template_id"] for t in cat_tpls if t.get("runtime_profile_id") == rt["profile_id"]}
-            t_cnt = len(bound_tpl_ids) + sum(1 for s in schedules_res if s.get("template_id") in bound_tpl_ids)
+            t_cnt = int(rt_task_counts.get(rt["profile_id"], 0))
             is_prot, prot_reason = self._evaluate_runtime_protection(rt["worker_id"], rt["python_path"], rt.get("node_path"), t_cnt)
             items.append({
                 "version": ver_str,
@@ -13143,6 +13234,39 @@ if __name__ == "__main__":
             prev = cur.fetchone()
             if prev:
                 return {"entity_type": entity_type, "entity_id": clean_id, "action": action, "replayed": True}
+
+        if entity_type == "pyver" and action == "DELETE" and ":" in clean_id:
+            wid_part, ver_part = clean_id.split(":", 1)
+            auto_pid = f"py-{ver_part.replace('.', '')}-{wid_part}"[:64]
+            target_path = str(clean_payload.get("path") or "")
+            target_prof = str(clean_payload.get("profile_id") or "")
+            rts_all = self.list_environments(100).get("runtimes", [])
+            matched_rt_row = next(
+                (
+                    r for r in rts_all
+                    if (target_prof and r["profile_id"] == target_prof)
+                    or (target_path and r["worker_id"] == wid_part and r.get("python_path") == target_path)
+                    or (not target_prof and not target_path and r["worker_id"] == wid_part and str(r.get("python_version") or "") == ver_part)
+                ),
+                None,
+            )
+            self._execute_true_runtime_uninstall(
+                actor,
+                profile_id=matched_rt_row["profile_id"] if matched_rt_row else auto_pid,
+                worker_id=wid_part,
+                python_path=(matched_rt_row.get("python_path") if matched_rt_row else target_path) or None,
+                python_version=ver_part,
+                node_path=matched_rt_row.get("node_path") if matched_rt_row else None,
+                node_version=matched_rt_row.get("node_version") if matched_rt_row else None,
+                key=f"{key[:88]}-pdel",
+            )
+
+        with self.transaction() as cur:
+            cur.execute("""SELECT request_sha256 FROM crawler.platform_entity_revisions
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            prev = cur.fetchone()
+            if prev:
+                return {"entity_type": entity_type, "entity_id": clean_id, "action": action, "replayed": True}
             if action == "SET_DEFAULT" and entity_type == "pyver" and ":" in clean_id:
                 wid_prefix = clean_id.split(":", 1)[0] + ":"
                 cur.execute("""SELECT DISTINCT ON (entity_id) entity_id, action, payload_json
@@ -13188,31 +13312,6 @@ if __name__ == "__main__":
                 self.set_worker_state(actor, clean_id, "DISABLED", "SpiderPro 节点管理移除", f"{key[:96]}-wdis")
             except Exception:
                 pass
-        elif entity_type == "pyver" and action == "DELETE" and ":" in clean_id:
-            wid_part, ver_part = clean_id.split(":", 1)
-            auto_pid = f"py-{ver_part.replace('.', '')}-{wid_part}"[:64]
-            target_path = str(clean_payload.get("path") or "")
-            target_prof = str(clean_payload.get("profile_id") or "")
-            rts_all = self.list_environments(100).get("runtimes", [])
-            matched_rt_row = next(
-                (
-                    r for r in rts_all
-                    if (target_prof and r["profile_id"] == target_prof)
-                    or (target_path and r["worker_id"] == wid_part and r.get("python_path") == target_path)
-                    or (not target_prof and not target_path and r["worker_id"] == wid_part and str(r.get("python_version") or "") == ver_part)
-                ),
-                None,
-            )
-            self._execute_true_runtime_uninstall(
-                actor,
-                profile_id=matched_rt_row["profile_id"] if matched_rt_row else auto_pid,
-                worker_id=wid_part,
-                python_path=(matched_rt_row.get("python_path") if matched_rt_row else target_path) or None,
-                python_version=ver_part,
-                node_path=matched_rt_row.get("node_path") if matched_rt_row else None,
-                node_version=matched_rt_row.get("node_version") if matched_rt_row else None,
-                key=f"{key[:88]}-pdel",
-            )
         return {"entity_type": entity_type, "entity_id": clean_id, "action": action, "payload": clean_payload}
 
     @staticmethod
@@ -13359,6 +13458,26 @@ if __name__ == "__main__":
                 return r.get("worker_id") == entry["wid"] and str(r.get("project_version_id") or "").startswith(entry["proj_id"] + "@")
             return False
 
+        today_cst = (datetime.now(timezone.utc) + timedelta(hours=8)).date()
+
+        def _is_run_today_or_live(r: dict | None) -> bool:
+            if not r:
+                return False
+            if str(r.get("state") or "").upper() in {"LEASED", "RUNNING"}:
+                return True
+            ts = r.get("finished_at") or r.get("started_at") or r.get("created_at")
+            if not ts:
+                return False
+            if isinstance(ts, str):
+                try:
+                    ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                except ValueError:
+                    return False
+            if isinstance(ts, datetime):
+                dt_utc = ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+                return (dt_utc + timedelta(hours=8)).date() == today_cst
+            return False
+
         out = []
         matched_pairs: list[tuple[dict, dict | None, dict | None]] = []
         run_ids_for_tel: list = []
@@ -13366,8 +13485,8 @@ if __name__ == "__main__":
             last_run = next((r for r in runs if _match_task_run(r, entry)), None)
             active_run = next((r for r in runs if r.get("state") in {"LEASED", "RUNNING"} and _match_task_run(r, entry)), None)
             matched_pairs.append((entry, last_run, active_run))
-            for target_r in (last_run, active_run):
-                if target_r and target_r.get("run_id") and target_r["run_id"] not in run_ids_for_tel:
+            for target_r in (active_run, last_run):
+                if target_r and target_r.get("run_id") and _is_run_today_or_live(target_r) and target_r["run_id"] not in run_ids_for_tel:
                     run_ids_for_tel.append(target_r["run_id"])
         tel_by_run: dict[str, dict] = {}
         if run_ids_for_tel:
@@ -13385,11 +13504,23 @@ if __name__ == "__main__":
             proj_id = entry["proj_id"]
             wid = entry["wid"]
             tpl_id = entry["tpl_id"]
+            tel_target = active_run or (last_run if _is_run_today_or_live(last_run) else None)
             if last_run:
                 last_run = dict(last_run)
-                lr_tel = tel_by_run.get(str(last_run.get("run_id") or ""))
+                last_run.pop("telemetry", None)
+                if tel_target is not None:
+                    lr_tel = tel_by_run.get(str(tel_target.get("run_id") or ""))
+                    if lr_tel:
+                        last_run["telemetry"] = lr_tel
+            elif active_run:
+                last_run = dict(active_run)
+                lr_tel = tel_by_run.get(str(active_run.get("run_id") or ""))
                 if lr_tel:
                     last_run["telemetry"] = lr_tel
+            today_has_error = bool(
+                not active_run and last_run and _is_run_today_or_live(last_run)
+                and last_run.get("state") in {"FAILED", "TIMED_OUT", "LOST"}
+            )
             if entry["kind"] == "sched":
                 env_id = tp.get("env_id")
                 if not env_id:
@@ -13430,12 +13561,13 @@ if __name__ == "__main__":
                     "max_concurrency": int(tp.get("max_concurrency") or 1),
                     "timeout_sec": int(tp.get("timeout_sec") or 900),
                     "tags": list(tp.get("tags") or []),
+                    "headed": bool(tp.get("headed")),
                     "sched_rule": rule_txt,
                     "next_run": eff_sched.get("next_run_at") or "",
                     "last_run": last_run,
                     "active_run_id": active_run["run_id"] if active_run else "",
                     "is_running": bool(active_run),
-                    "has_error": bool(last_run and last_run.get("state") in {"FAILED", "TIMED_OUT", "LOST"}),
+                    "has_error": today_has_error,
                     "active": eff_sched.get("state") == "ACTIVE" or eff_sched.get("enabled") is not False,
                 })
             else:
@@ -13470,12 +13602,13 @@ if __name__ == "__main__":
                     "max_concurrency": int(tp.get("max_concurrency") or 1),
                     "timeout_sec": int(tp.get("timeout_sec") or 900),
                     "tags": list(tp.get("tags") or []),
+                    "headed": bool(tp.get("headed")),
                     "sched_rule": rule_txt2,
                     "next_run": (eff_sched.get("next_run_at") or "") if eff_sched else "",
                     "last_run": last_run,
                     "active_run_id": active_run["run_id"] if active_run else "",
                     "is_running": bool(active_run),
-                    "has_error": bool(last_run and last_run.get("state") in {"FAILED", "TIMED_OUT", "LOST"}),
+                    "has_error": today_has_error,
                     "active": (eff_sched.get("state") == "ACTIVE" or eff_sched.get("enabled") is not False) if eff_sched else True,
                 })
         out.sort(key=lambda x: (not x["active"], x["id"]))
@@ -13530,6 +13663,7 @@ if __name__ == "__main__":
         node_strategy: str = "",
         max_concurrency: int = 1, timeout_sec: int = 900,
         tags: list[str] | None = None,
+        headed: bool = False,
         is_edit: bool = False, key: str,
     ) -> dict:
         clean_name = (task_name or "").strip()
@@ -13567,14 +13701,17 @@ if __name__ == "__main__":
             same_script = (not cur_tpl.get("script_path")) or (cur_tpl.get("script_path") == script_candidate)
             same_args = list(cur_tpl.get("script_args") or []) == list(script_args)
             same_timeout = int(cur_tpl.get("timeout_sec") or 900) == eff_timeout
-            if not (same_ver and same_worker and same_rt and same_script and same_args and same_timeout):
+            same_headed = bool(cur_tpl.get("headed")) == bool(headed)
+            if not (same_ver and same_worker and same_rt and same_script and same_args and same_timeout and same_headed):
                 tpl_id = f"tpl-{clean_name[:42]}-{latest_ver['archive_sha256'][:6]}-{uuid4().hex[:4]}"[:64]
                 cur_tpl = None
         if cur_tpl is None:
+            headed_kw = {"headed": True} if headed else {}
             self.create_template_catalog(
                 actor, tpl_id, latest_ver["project_version_id"], env_id,
                 script_candidate, script_args=script_args, workdir=".",
                 timeout_sec=eff_timeout, enabled=True, key=f"{key[:96]}-tpl",
+                **headed_kw,
             )
         if (self.deployments is not None
                 and latest_ver.get("project_version_id")
@@ -13588,13 +13725,7 @@ if __name__ == "__main__":
                         f"task-dep:{clean_name[:20]}:{worker_id[:16]}:{latest_ver['archive_sha256'][:10]}:{key[:16]}"[:128],
                         86400,
                     )
-                    if trigger_kind == "IMMEDIATE":
-                        deadline = time.monotonic() + 8.0
-                        while time.monotonic() < deadline:
-                            time.sleep(0.5)
-                            with self.transaction() as cur:
-                                if self.deployments.has_receipt(cur, worker_id, latest_ver["project_version_id"]):
-                                    break
+                    self._wait_for_deployment_receipts({worker_id}, latest_ver["project_version_id"])
             except Exception:
                 pass
 
@@ -13621,6 +13752,7 @@ if __name__ == "__main__":
         dispatched_run = None
 
         if trigger_kind == "IMMEDIATE":
+            dispatched_run = self.create_run(actor, tpl_id, worker_id, f"{key[:96]}-imm")
             if prev_active_sid and prev_active_sid in existing_sched_map:
                 try:
                     self.set_schedule_state(actor, prev_active_sid, False, f"{key[:90]}-schpause")
@@ -13629,7 +13761,6 @@ if __name__ == "__main__":
                 if prev_active_sid not in retired_ids:
                     retired_ids.append(prev_active_sid)
                 active_sched_id = ""
-            dispatched_run = self.create_run(actor, tpl_id, worker_id, f"{key[:96]}-imm")
         else:
             sched_kwargs = {
                 "cron_expr": clean_cron if trigger_kind == "CRON" else None,
@@ -13664,18 +13795,20 @@ if __name__ == "__main__":
                 )
                 if not unchanged:
                     prev_enabled = bool(prev_s.get("enabled", True))
+                    rev_sid = f"{clean_name[:44]}-r{uuid4().hex[:6]}"[:64]
+                    # Create-before-retire: never disable the existing active schedule if
+                    # creating the replacement schedule fails (e.g. deployment receipt pending).
+                    self.create_schedule(
+                        actor, rev_sid, tpl_id, worker_id, trigger_kind,
+                        enabled=prev_enabled if is_edit else True,
+                        key=f"{key[:90]}-schrev", **sched_kwargs,
+                    )
                     try:
                         self.set_schedule_state(actor, prev_active_sid, False, f"{key[:90]}-schret")
                     except Exception:
                         pass
                     if prev_active_sid not in retired_ids:
                         retired_ids.append(prev_active_sid)
-                    rev_sid = f"{clean_name[:44]}-r{uuid4().hex[:6]}"[:64]
-                    self.create_schedule(
-                        actor, rev_sid, tpl_id, worker_id, trigger_kind,
-                        enabled=prev_enabled if is_edit else True,
-                        key=f"{key[:90]}-schrev", **sched_kwargs,
-                    )
                     active_sched_id = rev_sid
                 elif not is_edit:
                     try:
@@ -13701,15 +13834,18 @@ if __name__ == "__main__":
                     and ((not cur_bf.get("runtime_profile_id")) or (cur_bf.get("runtime_profile_id") == env_id))
                     and ((not cur_bf.get("script_path")) or (cur_bf.get("script_path") == bf_script))
                     and list(cur_bf.get("script_args") or []) == list(bf_args)
+                    and bool(cur_bf.get("headed")) == bool(headed)
                 )
                 if not same_bf:
                     bf_tpl_id = f"tpl-{clean_name[:34]}-bf-{latest_ver['archive_sha256'][:6]}-{uuid4().hex[:4]}"[:64]
                     cur_bf = None
             if cur_bf is None:
+                headed_kw = {"headed": True} if headed else {}
                 self.create_template_catalog(
                     actor, bf_tpl_id, latest_ver["project_version_id"], env_id,
                     bf_script, script_args=bf_args, workdir=".",
                     timeout_sec=max(300, min(eff_timeout, 7200)), enabled=True, key=f"{key[:92]}-bftpl",
+                    **headed_kw,
                 )
             bf_configured_at = prev_bf_at if (prev_bf_at and str(prev_tp.get("backfill_command") or "").strip() == eff_bf_cmd) else datetime.now(timezone.utc).isoformat()
         elif is_edit:
@@ -13744,13 +13880,14 @@ if __name__ == "__main__":
             "env_id": env_id,
             "max_concurrency": max(1, min(5, int(max_concurrency or 1))),
             "tags": [str(t).strip()[:32] for t in (tags or []) if str(t).strip()][:8],
+            "headed": bool(headed),
         }
         self.record_entity_lifecycle(actor, "task", clean_name, "UPSERT", meta_payload, key=f"{key[:96]}-meta")
         return {
             "task_id": clean_name, "schedule_id": active_sched_id, "template_id": tpl_id,
             "backfill_template_id": bf_tpl_id, "backfill_command": eff_bf_cmd,
             "worker_id": worker_id, "node_strategy": eff_strategy, "script_args": script_args,
-            "timeout_sec": eff_timeout, "dispatched_run": dispatched_run, "updated": is_edit,
+            "timeout_sec": eff_timeout, "headed": bool(headed), "dispatched_run": dispatched_run, "updated": is_edit,
         }
 
     def list_taskpyro_workflows(self) -> dict:
@@ -15771,6 +15908,7 @@ if __name__ == "__main__":
         uninstall_root = self._resolve_safe_uninstall_root(target_exe, other_paths)
         physical_removed = False
         uninstall_reason = ""
+        is_managed_isolated = False
         if uninstall_root:
             low_uroot = uninstall_root.replace("\\", "/").lower()
             u_parts = [p for p in low_uroot.rstrip("/").split("/") if p]
@@ -15786,32 +15924,50 @@ if __name__ == "__main__":
                     if u_target.exists():
                         shutil.rmtree(u_target)
                     physical_removed = not u_target.exists()
+                except OSError as exc:
+                    physical_removed = False
+                    uninstall_reason = "FILESYSTEM_READ_ONLY" if exc.errno == errno.EROFS else "PERMISSION_DENIED"
                 except Exception:
                     physical_removed = False
             if is_managed_isolated and not physical_removed:
                 # The management service may be deliberately unprivileged while
-                # the local Worker Agent owns root-level runtime directories.
-                # Use the same authenticated Agent uninstall path as a remote
-                # Worker instead of claiming a database-only deletion.
-                rem_res = self._run_remote_agent_env_discovery(
-                    actor, worker_id, key=f"{key[:84]}-rm", uninstall_dir=target_exe if not is_managed_isolated else uninstall_root,
-                )
-                if isinstance(rem_res, dict) and rem_res.get("removed"):
-                    physical_removed = True
-                elif isinstance(rem_res, dict):
-                    uninstall_reason = str(rem_res.get("reason") or "")
+                # the local Worker Agent owns runtime directories. Try the
+                # authenticated Agent uninstall path when available.
+                try:
+                    rem_res = self._run_remote_agent_env_discovery(
+                        actor, worker_id, key=f"{key[:84]}-rm", uninstall_dir=uninstall_root,
+                    )
+                    if isinstance(rem_res, dict) and rem_res.get("removed"):
+                        physical_removed = True
+                    elif isinstance(rem_res, dict) and rem_res.get("reason"):
+                        uninstall_reason = str(rem_res.get("reason") or "")
+                except Exception:
+                    pass
 
-        if not physical_removed:
-            if uninstall_reason == "FILESYSTEM_READ_ONLY":
-                raise ManagementError("MANAGEMENT_ENVIRONMENT_READ_ONLY", 409)
-            raise ManagementError("MANAGEMENT_ENVIRONMENT_NOT_MANAGED", 409)
+        # Always allow deregistering non-protected environments from SpiderPro:
+        # - Platform-managed isolated venvs are physically removed when permissions allow;
+        #   if owned by root / read-only / worker offline, they are still deregistered & excluded.
+        # - Host-shared/general runtimes (Miniconda base, NVM, /usr/local, C:\ProgramData\miniconda3,
+        #   C:\nvm4w\nodejs, etc.) are never physically rmtree'd, and are cleanly deregistered & excluded.
+        physical_skip_reason = (
+            ""
+            if physical_removed
+            else (
+                uninstall_reason
+                or ("HOST_SHARED_RUNTIME" if not (uninstall_root and is_managed_isolated) else "UNPRIVILEGED_OR_OFFLINE")
+            )
+        )
 
+        target_exes = [p for p in (python_path, node_path) if str(p or "").strip()]
+        norm_targets = {self._norm_exec_key(worker_id, p) for p in target_exes if self._norm_exec_key(worker_id, p)}
         rts_all = self.list_environments(100).get("runtimes", [])
-        norm_target = self._norm_exec_key(worker_id, target_exe)
         matching_pids = {profile_id}
         for r in rts_all:
-            if r["worker_id"] == worker_id and norm_target:
-                if self._norm_exec_key(worker_id, r.get("python_path")) == norm_target or self._norm_exec_key(worker_id, r.get("node_path")) == norm_target:
+            if r["worker_id"] == worker_id and norm_targets:
+                if (
+                    self._norm_exec_key(worker_id, r.get("python_path")) in norm_targets
+                    or self._norm_exec_key(worker_id, r.get("node_path")) in norm_targets
+                ):
                     matching_pids.add(r["profile_id"])
 
         for idx_p, m_pid in enumerate(sorted(matching_pids)):
@@ -15841,22 +15997,26 @@ if __name__ == "__main__":
                         ) VALUES (%s,'pyver',%s,'DELETE',%s::jsonb,%s,%s,%s)
                         ON CONFLICT (actor_id, idempotency_key_sha256) DO NOTHING""",
                         (uuid4(), f"{worker_id}:{python_version}"[:128], json.dumps({"path": target_exe}), actor, p_kh, p_rh))
+                self._cache_pop("_entity_map_cache", "pyver")
             except Exception:
                 pass
 
-        if target_exe:
-            self._exclude_worker_runtime_path(actor, worker_id, target_exe, key=f"{key[:84]}-excl")
+        if target_exes:
+            for ex_idx, exe_item in enumerate(target_exes):
+                self._exclude_worker_runtime_path(
+                    actor, worker_id, exe_item, key=f"{key[:80]}-excl-{ex_idx}",
+                )
             try:
                 cached_scan = (self._latest_entity_map("node").get(f"envscan:{worker_id}") or {}).get("payload")
                 if isinstance(cached_scan, dict):
                     updated_scan = dict(cached_scan)
                     updated_scan["pythons"] = [
                         p for p in (cached_scan.get("pythons") or [])
-                        if self._norm_exec_key(worker_id, p.get("path")) != norm_target
+                        if self._norm_exec_key(worker_id, p.get("path")) not in norm_targets
                     ]
                     updated_scan["nodes"] = [
                         n for n in (cached_scan.get("nodes") or [])
-                        if self._norm_exec_key(worker_id, n.get("path")) != norm_target
+                        if self._norm_exec_key(worker_id, n.get("path")) not in norm_targets
                     ]
                     self.record_entity_lifecycle(
                         actor, "node", f"envscan:{worker_id}"[:128], "UPSERT",
@@ -15872,6 +16032,9 @@ if __name__ == "__main__":
             "executable_path": target_exe,
             "uninstall_root": uninstall_root,
             "physical_removed": physical_removed,
+            "unregistered_only": not physical_removed,
+            "physical_skip_reason": physical_skip_reason,
+            "removed_profiles": sorted(matching_pids),
         }
 
     def delete_worker_node(self, actor: str, worker_id: str, *, key: str) -> dict:
