@@ -1,0 +1,19 @@
+{
+  "profile_id": "fixture-linux-python",
+  "os": "linux",
+  "arch": "amd64",
+  "python": {
+    "version": "3.11.9",
+    "path": "/opt/python/bin/python3",
+    "requirements_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "browser_profiles": [],
+  "package_sources": {
+    "python_index": "https://packages.example.test/simple",
+    "node_registry": "https://packages.example.test/npm"
+  },
+  "max_concurrency": 2,
+  "labels": [
+    "linux"
+  ]
+}

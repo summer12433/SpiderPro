@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/node-topology.v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "project_name", "master_root", "edge", "internal_ports", "local_worker", "known_host_ports"],
+  "properties": {
+    "schema": {"const": "crawler.node-topology.v1"},
+    "project_name": {"type": "string", "maxLength": 63, "pattern": "^crawler-platform(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?$"},
+    "master_root": {"type": "string", "maxLength": 256},
+    "edge": {
+      "type": "object", "additionalProperties": false,
+      "required": ["mode", "bind_address", "listen_port", "public_host", "public_port"],
+      "properties": {
+        "mode": {"enum": ["direct", "reverse-proxy"]},
+        "bind_address": {"type": "string", "maxLength": 64},
+        "listen_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "public_host": {"type": "string", "minLength": 1, "maxLength": 253},
+        "public_port": {"type": "integer", "minimum": 1, "maximum": 65535}
+      }
+    },
+    "internal_ports": {
+      "type": "object", "additionalProperties": false,
+      "required": ["postgres", "redis", "publish_to_host"],
+      "properties": {
+        "postgres": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "redis": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "publish_to_host": {"const": false}
+      }
+    },
+    "local_worker": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "max_parallel", "work_directory"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "max_parallel": {"type": "integer", "minimum": 1, "maximum": 1024},
+        "work_directory": {"type": "string", "minLength": 1, "maxLength": 160, "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*$"}
+      }
+    },
+    "known_host_ports": {
+      "type": "array", "maxItems": 4096, "uniqueItems": true,
+      "items": {"type": "integer", "minimum": 1, "maximum": 65535}
+    }
+  }
+}

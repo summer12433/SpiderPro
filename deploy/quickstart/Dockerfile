@@ -1,0 +1,53 @@
+ARG GO_IMAGE=golang:1.26-bookworm
+ARG PYTHON_IMAGE=python:3.11-slim
+
+FROM ${GO_IMAGE} AS go-builder
+WORKDIR /build
+COPY go.mod go.sum ./
+RUN go mod download
+COPY gateway ./gateway
+COPY worker ./worker
+COPY gen ./gen
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/gateway-daemon ./gateway/cmd/gateway-daemon && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/edge-router ./gateway/cmd/edge-router && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/project-cache ./worker/cmd/project-cache && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/project-install ./worker/cmd/project-install
+
+FROM ${PYTHON_IMAGE} AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl git openssl && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 10001 spiderpro && \
+    useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash spiderpro
+
+WORKDIR /app
+COPY requirements.txt /app/requirements.txt
+COPY schemas /app/schemas
+RUN python3 -c "from pathlib import Path; req=Path('/app/requirements.txt'); txt=req.read_text('utf-8'); req.write_text(txt.replace('../schemas/requirements.txt', 'schemas/requirements.txt') if Path('/app/schemas/requirements.txt').exists() else '\n'.join(l for l in txt.splitlines() if not l.strip().startswith('-r ')), encoding='utf-8')" && \
+    pip install --no-cache-dir -r /app/requirements.txt
+
+COPY --from=go-builder /out/ /app/bin/
+COPY src /app/src
+COPY migrations /app/migrations
+COPY sdk /app/sdk
+COPY deploy/scripts /app/deploy/scripts
+COPY deploy/quickstart/entrypoint.py /app/deploy/quickstart/entrypoint.py
+COPY management_api.py migrate_database.py /app/
+
+RUN chmod 0755 /app/bin/gateway-daemon /app/bin/edge-router /app/bin/project-cache /app/bin/project-install && \
+    mkdir -p /data && \
+    chown -R spiderpro:spiderpro /app /data && \
+    chmod 0700 /data
+
+USER spiderpro
+EXPOSE 18443 18446
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=6 \
+    CMD curl -skf https://127.0.0.1:18446/healthz >/dev/null || exit 1
+
+ENTRYPOINT ["python3", "/app/deploy/quickstart/entrypoint.py"]

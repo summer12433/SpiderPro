@@ -1,0 +1,26 @@
+{
+  "profile_id": "fixture-win2016-python-node",
+  "os": "windows",
+  "arch": "amd64",
+  "python": {
+    "version": "3.11.9",
+    "requirements_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "node": {
+    "version": "20.19.0",
+    "path": "C:\\Runtimes\\Node20\\node.exe",
+    "lock_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "browser_profiles": [
+    "fixture-chrome"
+  ],
+  "package_sources": {
+    "python_index": "https://packages.example.test/simple",
+    "node_registry": "https://packages.example.test/npm"
+  },
+  "max_concurrency": 2,
+  "labels": [
+    "windows",
+    "interactive"
+  ]
+}

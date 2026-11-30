@@ -1,0 +1,811 @@
+"""SpiderPro quickstart Master entrypoint and supervisor.
+
+Idempotently initializes PostgreSQL 17 migrations (0001..0045), least-privilege
+non-superuser database login roles, self-signed TLS/mTLS PKI, strict private
+configurations, and supervises all five Master processes:
+  1. management_api.py --management-https (127.0.0.1:18445)
+  2. management_api.py --worker-artifacts (127.0.0.1:18444)
+  3. gateway-daemon                       (127.0.0.1:18441)
+  4. edge-router                          (<public-iface-ip>:18443)
+  5. public_ui_proxy.py                   (0.0.0.0:18446, HTTPS + 308 redirect)
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from typing import Any
+from urllib.parse import quote
+
+APP_ROOT = Path(os.environ.get("SPIDERPRO_APP_ROOT", "/app")).resolve()
+if str(APP_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(APP_ROOT / "src"))
+
+INTERNAL_UI_PORT = 18446
+INTERNAL_EDGE_PORT = 18443
+INTERNAL_MGMT_PORT = 18440
+INTERNAL_GATEWAY_PORT = 18441
+INTERNAL_ARTIFACTS_PORT = 18444
+INTERNAL_MGMT_HTTPS_PORT = 18445
+
+LOGIN_ROLES: tuple[tuple[str, str], ...] = (
+    ("crawler_management_login", "crawler_management"),
+    ("crawler_gateway_login", "crawler_gateway"),
+    ("crawler_relay_login", "crawler_relay"),
+)
+
+
+def _log(msg: str) -> None:
+    print(f"[spiderpro-quickstart] {msg}", flush=True)
+
+
+def _ensure_private_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(path, 0o700)
+    return path
+
+
+def _write_private_file(path: Path, content: str, *, mode: int = 0o600) -> Path:
+    _ensure_private_dir(path.parent)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    data = content.encode("utf-8")
+    if os.name == "posix":
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)
+    else:
+        tmp.write_bytes(data)
+    os.replace(tmp, path)
+    if os.name == "posix":
+        os.chmod(path, mode)
+    return path
+
+
+def _read_or_create_secret(path: Path, nbytes: int = 32) -> str:
+    if path.is_file():
+        existing = path.read_text(encoding="utf-8").strip()
+        if len(existing) >= 32:
+            if os.name == "posix":
+                os.chmod(path, 0o600)
+            return existing
+    val = secrets.token_urlsafe(nbytes)
+    _write_private_file(path, val + "\n", mode=0o600)
+    return val
+
+
+def _format_pg_dsn(*, host: str, port: int, dbname: str, user: str, password: str) -> str:
+    return (
+        f"postgresql://{quote(user, safe='')}:{quote(password, safe='')}"
+        f"@{host}:{port}/{quote(dbname, safe='')}?sslmode=disable"
+    )
+
+
+def _ipv4_of_interface_linux(iface: str) -> str | None:
+    try:
+        import fcntl
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(
+                s.fileno(),
+                0x8915,  # SIOCGIFADDR
+                struct.pack("256s", iface.encode("utf-8")[:15]),
+            )
+            return socket.inet_ntoa(packed[20:24])
+        finally:
+            s.close()
+    except Exception:
+        return None
+
+
+def detect_edge_listen_ip() -> str:
+    """Resolve a concrete non-unspecified IPv4 for edge-router.
+
+    edge-router deliberately forbids 0.0.0.0. In multi-network Docker Compose
+    (spiderpro_internal + spiderpro_public), the interface holding the default
+    route (Destination == 00000000 in /proc/net/route) belongs to
+    spiderpro_public, which receives published host port traffic.
+    """
+    override = os.environ.get("SPIDERPRO_EDGE_LISTEN_IP", "").strip()
+    if override:
+        addr = ipaddress.ip_address(override)
+        if not addr.is_unspecified and not addr.is_multicast:
+            return str(addr)
+        raise ValueError("SPIDERPRO_EDGE_LISTEN_IP_INVALID")
+
+    route_file = Path("/proc/net/route")
+    if route_file.is_file():
+        try:
+            for line in route_file.read_text(encoding="utf-8").splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 4 and cols[1] == "00000000":
+                    ip = _ipv4_of_interface_linux(cols[0])
+                    if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+                        return ip
+        except Exception:
+            pass
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 80))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+            return ip
+    except Exception:
+        pass
+    finally:
+        sock.close()
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+                return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def _run_openssl(args: list[str]) -> None:
+    res = subprocess.run(
+        ["openssl", *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"OPENSSL_FAILED: {res.stderr.strip()}")
+
+
+def _san_entry(host: str) -> str | None:
+    h = host.strip()
+    if not h or h == "0.0.0.0":
+        return None
+    try:
+        ip = ipaddress.ip_address(h)
+        return f"IP:{ip}"
+    except ValueError:
+        if all(c.isalnum() or c in ".-" for c in h) and len(h) <= 253:
+            return f"DNS:{h}"
+    return None
+
+
+def ensure_pki(pki_dir: Path, *, trust_domain: str = "crawler.internal", public_host: str = "") -> dict[str, Path]:
+    """Idempotently generate self-signed CA and service TLS certs."""
+    _ensure_private_dir(pki_dir)
+    ca_key = pki_dir / "ca.key"
+    ca_crt = pki_dir / "ca.crt"
+    manage_key = pki_dir / "manage.key"
+    manage_crt = pki_dir / "manage.crt"
+    worker_key = pki_dir / "worker-server.key"
+    worker_crt = pki_dir / "worker-server.crt"
+    public_key = pki_dir / "public-ui.key"
+    public_crt = pki_dir / "public-ui.crt"
+
+    cnf_path = pki_dir / ".openssl.cnf"
+    _write_private_file(cnf_path, "[req]\ndistinguished_name = dn\n[dn]\n", mode=0o600)
+
+    try:
+        if not (ca_key.is_file() and ca_crt.is_file()):
+            _log("Generating self-signed SpiderPro root CA...")
+            _run_openssl([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-config", str(cnf_path),
+                "-keyout", str(ca_key), "-out", str(ca_crt),
+                "-days", "3650", "-subj", f"/CN=SpiderPro Quickstart Root CA ({trust_domain})",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            ])
+            if os.name == "posix":
+                os.chmod(ca_key, 0o600)
+                os.chmod(ca_crt, 0o644)
+
+        def _issue_leaf(name: str, key_path: Path, crt_path: Path, cn: str, sans: list[str]) -> None:
+            if key_path.is_file() and crt_path.is_file():
+                if os.name == "posix":
+                    os.chmod(key_path, 0o600)
+                return
+            _log(f"Issuing TLS certificate for {name} ({cn})...")
+            csr_path = pki_dir / f".{name}.csr"
+            ext_path = pki_dir / f".{name}.ext"
+            ext_text = (
+                "basicConstraints=CA:FALSE\n"
+                "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\n"
+                f"subjectAltName={','.join(sans)}\n"
+            )
+            _write_private_file(ext_path, ext_text, mode=0o600)
+            try:
+                _run_openssl([
+                    "req", "-newkey", "rsa:2048", "-nodes",
+                    "-config", str(cnf_path),
+                    "-keyout", str(key_path), "-out", str(csr_path),
+                    "-subj", f"/CN={cn}",
+                ])
+                _run_openssl([
+                    "x509", "-req", "-in", str(csr_path),
+                    "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial",
+                    "-out", str(crt_path), "-days", "825", "-sha256",
+                    "-extfile", str(ext_path),
+                ])
+            finally:
+                csr_path.unlink(missing_ok=True)
+                ext_path.unlink(missing_ok=True)
+            if os.name == "posix":
+                os.chmod(key_path, 0o600)
+                os.chmod(crt_path, 0o644)
+
+        manage_sni = f"manage.{trust_domain}"
+        worker_sni = f"worker.{trust_domain}"
+        _issue_leaf("manage", manage_key, manage_crt, manage_sni, [f"DNS:{manage_sni}", "IP:127.0.0.1"])
+        _issue_leaf("worker-server", worker_key, worker_crt, worker_sni, [f"DNS:{worker_sni}", "IP:127.0.0.1"])
+
+        pub_sans = ["DNS:localhost", "IP:127.0.0.1"]
+        for raw_host in public_host.split(","):
+            entry = _san_entry(raw_host)
+            if entry and entry not in pub_sans:
+                pub_sans.append(entry)
+        _issue_leaf("public-ui", public_key, public_crt, "spiderpro-ui", pub_sans)
+    finally:
+        cnf_path.unlink(missing_ok=True)
+
+    return {
+        "ca_key": ca_key,
+        "ca_crt": ca_crt,
+        "manage_key": manage_key,
+        "manage_crt": manage_crt,
+        "worker_key": worker_key,
+        "worker_crt": worker_crt,
+        "public_key": public_key,
+        "public_crt": public_crt,
+    }
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_service_configs(
+    *,
+    data_dir: Path,
+    pki: dict[str, Path],
+    helper_binary: Path,
+    pg_host: str,
+    pg_port: int,
+    pg_db: str,
+    role_passwords: dict[str, str],
+    redis_address: str,
+    redis_password: str,
+    edge_listen_ip: str,
+    trust_domain: str = "crawler.internal",
+) -> dict[str, Path]:
+    """Generate validated private config files for management, gateway, and edge."""
+    data_dir = data_dir.resolve()
+    _ensure_private_dir(data_dir)
+    etc_dir = _ensure_private_dir(data_dir / "etc")
+    secrets_dir = _ensure_private_dir(data_dir / "secrets")
+    pg_secrets_dir = _ensure_private_dir(secrets_dir / "pg")
+    projects_root = _ensure_private_dir(data_dir / "projects")
+    staging_root = _ensure_private_dir(data_dir / "staging")
+
+    mgmt_dsn_file = _write_private_file(
+        pg_secrets_dir / "management.dsn",
+        _format_pg_dsn(
+            host=pg_host,
+            port=pg_port,
+            dbname=pg_db,
+            user="crawler_management_login",
+            password=role_passwords["crawler_management_login"],
+        ) + "\n",
+    )
+    gw_dsn_file = _write_private_file(
+        pg_secrets_dir / "gateway.dsn",
+        _format_pg_dsn(
+            host=pg_host,
+            port=pg_port,
+            dbname=pg_db,
+            user="crawler_gateway_login",
+            password=role_passwords["crawler_gateway_login"],
+        ) + "\n",
+    )
+    relay_dsn_file = _write_private_file(
+        pg_secrets_dir / "relay.dsn",
+        _format_pg_dsn(
+            host=pg_host,
+            port=pg_port,
+            dbname=pg_db,
+            user="crawler_relay_login",
+            password=role_passwords["crawler_relay_login"],
+        ) + "\n",
+    )
+    redis_pw_file = _write_private_file(secrets_dir / "redis.password", redis_password + "\n")
+
+    operator_token_file = secrets_dir / "operator.token"
+    operator_token = _read_or_create_secret(operator_token_file, nbytes=36)
+    credentials_file = _write_private_file(
+        secrets_dir / "credentials.json",
+        json.dumps(
+            [
+                {
+                    "actor_id": "quickstart-operator",
+                    "role": "operator",
+                    "token_sha256": hashlib.sha256(operator_token.encode("utf-8")).hexdigest(),
+                }
+            ],
+            indent=2,
+        ) + "\n",
+    )
+    templates_file = _write_private_file(
+        secrets_dir / "templates.json",
+        json.dumps(
+            [
+                {
+                    "template_id": "quickstart-demo-template",
+                    "project_version_id": "0" * 64,
+                    "worker_ids": ["worker-default"],
+                    "task": {
+                        "entrypoint": {
+                            "mode": "argv",
+                            "argv": ["python3", "main.py"],
+                            "workdir": ".",
+                        },
+                        "timeout_sec": 300,
+                        "runtime_profile": "linux-default",
+                        "env": {},
+                    },
+                }
+            ],
+            indent=2,
+        ) + "\n",
+    )
+
+    runtime_profiles_file = _write_private_file(
+        etc_dir / "runtime_profiles.json",
+        json.dumps(
+            [
+                {
+                    "profile_id": "linux-default",
+                    "os": "linux",
+                    "arch": "amd64",
+                    "max_concurrency": 4,
+                    "browser_profiles": [],
+                    "labels": ["linux", "python"],
+                }
+            ],
+            indent=2,
+        ) + "\n",
+        mode=0o600,
+    )
+    browser_profiles_file = _write_private_file(etc_dir / "browser_profiles.json", "[]\n", mode=0o600)
+
+    helper_path = helper_binary.resolve()
+    manage_sni = f"manage.{trust_domain}"
+    worker_sni = f"worker.{trust_domain}"
+
+    management_cfg = {
+        "port": INTERNAL_MGMT_PORT,
+        "dsn_file": str(mgmt_dsn_file),
+        "credentials_file": str(credentials_file),
+        "templates_file": str(templates_file),
+        "projects": {
+            "root": str(projects_root),
+            "staging_root": str(staging_root),
+            "helper_binary": str(helper_path),
+            "helper_sha256": _file_sha256(helper_path),
+            "max_versions": 100,
+        },
+        "management_https": {
+            "host": "127.0.0.1",
+            "port": INTERNAL_MGMT_HTTPS_PORT,
+            "server_name": manage_sni,
+            "server_cert_file": str(pki["manage_crt"].resolve()),
+            "server_key_file": str(pki["manage_key"].resolve()),
+        },
+        "worker_artifacts": {
+            "host": "127.0.0.1",
+            "port": INTERNAL_ARTIFACTS_PORT,
+            "trust_domain": trust_domain,
+            "server_cert_file": str(pki["worker_crt"].resolve()),
+            "server_key_file": str(pki["worker_key"].resolve()),
+            "client_ca_file": str(pki["ca_crt"].resolve()),
+        },
+    }
+    management_cfg_file = _write_private_file(
+        etc_dir / "management.json",
+        json.dumps(management_cfg, indent=2) + "\n",
+    )
+
+    gateway_cfg = {
+        "listen_network": "tcp",
+        "listen_host": "127.0.0.1",
+        "listen_port": INTERNAL_GATEWAY_PORT,
+        "trust_domain": trust_domain,
+        "server_cert_file": str(pki["worker_crt"].resolve()),
+        "server_key_file": str(pki["worker_key"].resolve()),
+        "client_ca_file": str(pki["ca_crt"].resolve()),
+        "gateway_postgres_dsn_file": str(gw_dsn_file),
+        "relay_postgres_dsn_file": str(relay_dsn_file),
+        "redis_address": redis_address,
+        "redis_db": 0,
+        "redis_username": "",
+        "redis_password_file": str(redis_pw_file),
+        "stream_name": "crawler:dispatch:v1",
+        "consumer_group": "crawler-gateway-v1",
+        "consumer_name": "gateway-master-1",
+        "relay_batch": 16,
+        "relay_lease_seconds": 30,
+        "source_block_milliseconds": 1000,
+        "source_min_idle_milliseconds": 30000,
+        "refresh_interval_seconds": 5,
+        "refresh_fail_limit": 5,
+        "hello_timeout_seconds": 10,
+        "idle_timeout_seconds": 60,
+        "max_sessions": 64,
+        "runtime_profiles_file": str(runtime_profiles_file),
+        "browser_profiles_file": str(browser_profiles_file),
+        "connect_timeout_seconds": 5,
+        "startup_timeout_seconds": 30,
+        "shutdown_timeout_seconds": 10,
+        "relay_interval_milliseconds": 500,
+        "max_postgres_connections": 8,
+    }
+    gateway_cfg_file = _write_private_file(
+        etc_dir / "gateway.json",
+        json.dumps(gateway_cfg, indent=2) + "\n",
+    )
+
+    edge_cfg = {
+        "listen_address": f"{edge_listen_ip}:{INTERNAL_EDGE_PORT}",
+        "worker_server_name": worker_sni,
+        "grpc_upstream": f"127.0.0.1:{INTERNAL_GATEWAY_PORT}",
+        "artifact_upstream": f"127.0.0.1:{INTERNAL_ARTIFACTS_PORT}",
+        "management_server_name": manage_sni,
+        "management_upstream": f"127.0.0.1:{INTERNAL_MGMT_HTTPS_PORT}",
+        "hello_timeout_seconds": 5,
+        "dial_timeout_seconds": 5,
+        "max_connections": 128,
+    }
+    edge_cfg_file = _write_private_file(
+        etc_dir / "edge.json",
+        json.dumps(edge_cfg, indent=2) + "\n",
+    )
+
+    return {
+        "management_config": management_cfg_file,
+        "gateway_config": gateway_cfg_file,
+        "edge_config": edge_cfg_file,
+        "operator_token": operator_token_file,
+    }
+
+
+class _PsycopgTx:
+    def __init__(self, conn: Any):
+        self._conn = conn
+
+    def query(self, sql: str, params: Any = None) -> list[dict[str, Any]]:
+        with self._conn.cursor() as cur:
+            cur.execute(sql, params)
+            if cur.description is None:
+                return []
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def exec(self, sql: str) -> None:
+        self._conn.execute(sql)
+
+
+class _PsycopgMigrationAdapter:
+    def __init__(self, conn: Any):
+        self._conn = conn
+
+    @contextmanager
+    def transaction(self):
+        with self._conn.transaction():
+            yield _PsycopgTx(self._conn)
+
+
+def wait_for_redis(host: str, port: int, password: str, *, timeout_sec: int = 60) -> None:
+    deadline = time.monotonic() + timeout_sec
+    last_err = "REDIS_UNREACHABLE"
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=3) as s:
+                s.settimeout(3)
+                if password:
+                    cmd = f"*2\r\n$4\r\nAUTH\r\n${len(password.encode('utf-8'))}\r\n{password}\r\n"
+                    s.sendall(cmd.encode("utf-8"))
+                    resp = s.recv(256)
+                    if not resp.startswith(b"+OK"):
+                        raise RuntimeError("REDIS_AUTH_FAILED")
+                s.sendall(b"*1\r\n$4\r\nPING\r\n")
+                pong = s.recv(256)
+                if b"PONG" in pong:
+                    _log(f"Redis ready at {host}:{port}")
+                    return
+        except Exception as exc:
+            last_err = type(exc).__name__
+            time.sleep(1.0)
+    raise RuntimeError(f"REDIS_WAIT_TIMEOUT: {last_err}")
+
+
+def bootstrap_database(
+    *,
+    pg_host: str,
+    pg_port: int,
+    pg_db: str,
+    pg_user: str,
+    pg_password: str,
+    role_passwords: dict[str, str],
+    timeout_sec: int = 60,
+) -> None:
+    """Wait for PG17, apply forward-only migrations, and provision least-privilege logins."""
+    import psycopg
+    from psycopg import sql
+    from crawler_storage.migrations import apply_migrations, load_migrations
+
+    admin_dsn = _format_pg_dsn(host=pg_host, port=pg_port, dbname=pg_db, user=pg_user, password=pg_password)
+    deadline = time.monotonic() + timeout_sec
+    conn = None
+    while time.monotonic() < deadline:
+        try:
+            conn = psycopg.connect(admin_dsn, autocommit=False, connect_timeout=3)
+            break
+        except Exception:
+            time.sleep(1.0)
+    if conn is None:
+        raise RuntimeError("POSTGRES_WAIT_TIMEOUT")
+
+    try:
+        revisions = load_migrations()
+        result = apply_migrations(_PsycopgMigrationAdapter(conn), revisions)
+        _log(
+            f"PostgreSQL migrations ready: current_version={result['current_version']} "
+            f"(applied {len(result['applied'])} new revision(s))"
+        )
+
+        with conn.transaction():
+            for login_role, group_role in LOGIN_ROLES:
+                pwd = role_passwords[login_role]
+                exists = conn.execute(
+                    "SELECT 1 FROM pg_roles WHERE rolname = %s",
+                    (login_role,),
+                ).fetchone()
+                if exists is None:
+                    conn.execute(
+                        sql.SQL(
+                            "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}"
+                        ).format(sql.Identifier(login_role), sql.Literal(pwd))
+                    )
+                else:
+                    conn.execute(
+                        sql.SQL(
+                            "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            "NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}"
+                        ).format(sql.Identifier(login_role), sql.Literal(pwd))
+                    )
+                conn.execute(
+                    sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                        sql.Identifier(pg_db), sql.Identifier(login_role)
+                    )
+                )
+                conn.execute(
+                    sql.SQL("GRANT {} TO {}").format(
+                        sql.Identifier(group_role), sql.Identifier(login_role)
+                    )
+                )
+        _log("Provisioned least-privilege PostgreSQL login roles (management, gateway, relay)")
+    finally:
+        conn.close()
+
+
+def _wait_tcp(host: str, port: int, timeout_sec: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1.0):
+                return True
+        except OSError:
+            time.sleep(0.25)
+    return False
+
+
+def _preflight_configs(configs: dict[str, Path]) -> None:
+    checks = [
+        ("management-https", [sys.executable, str(APP_ROOT / "management_api.py"), "--config", str(configs["management_config"]), "--management-https", "--check-config"]),
+        ("worker-artifacts", [sys.executable, str(APP_ROOT / "management_api.py"), "--config", str(configs["management_config"]), "--worker-artifacts", "--check-config"]),
+        ("gateway-daemon", [str(APP_ROOT / "bin" / "gateway-daemon"), "--config", str(configs["gateway_config"]), "--check-config"]),
+        ("edge-router", [str(APP_ROOT / "bin" / "edge-router"), "--config", str(configs["edge_config"]), "--check-config"]),
+    ]
+    for name, cmd in checks:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        if res.returncode != 0:
+            raise RuntimeError(f"PREFLIGHT_FAILED ({name}): {(res.stderr or res.stdout).strip()}")
+        _log(f"Preflight OK: {name}")
+
+
+def main() -> int:
+    data_dir = Path(os.environ.get("SPIDERPRO_DATA_DIR", "/data")).resolve()
+    trust_domain = os.environ.get("SPIDERPRO_TRUST_DOMAIN", "crawler.internal").strip() or "crawler.internal"
+    public_host = os.environ.get("SPIDERPRO_PUBLIC_HOST", "").strip()
+    ui_port_ext = os.environ.get("SPIDERPRO_UI_PORT", str(INTERNAL_UI_PORT)).strip() or str(INTERNAL_UI_PORT)
+    edge_port_ext = os.environ.get("SPIDERPRO_EDGE_PORT", str(INTERNAL_EDGE_PORT)).strip() or str(INTERNAL_EDGE_PORT)
+    require_auth = os.environ.get("SPIDERPRO_REQUIRE_AUTH", "1").strip().lower() in ("1", "true", "yes")
+
+    pg_host = os.environ.get("POSTGRES_HOST", "postgres").strip()
+    pg_port = int(os.environ.get("POSTGRES_PORT", "5432"))
+    pg_db = os.environ.get("POSTGRES_DB", "crawler").strip()
+    pg_user = os.environ.get("POSTGRES_USER", "crawler_admin").strip()
+    pg_password = os.environ.get("POSTGRES_PASSWORD", "").strip()
+    redis_host = os.environ.get("REDIS_HOST", "redis").strip()
+    redis_port = int(os.environ.get("REDIS_PORT", "6379"))
+    redis_password = os.environ.get("REDIS_PASSWORD", "").strip()
+
+    if not pg_password or not redis_password:
+        _log("ERROR: POSTGRES_PASSWORD and REDIS_PASSWORD must be set.")
+        return 1
+
+    _ensure_private_dir(data_dir)
+    role_pw_dir = _ensure_private_dir(data_dir / "secrets" / "pg_passwords")
+    role_passwords = {
+        login_role: _read_or_create_secret(role_pw_dir / f"{login_role}.pw", nbytes=24)
+        for login_role, _ in LOGIN_ROLES
+    }
+
+    bootstrap_database(
+        pg_host=pg_host,
+        pg_port=pg_port,
+        pg_db=pg_db,
+        pg_user=pg_user,
+        pg_password=pg_password,
+        role_passwords=role_passwords,
+    )
+    wait_for_redis(redis_host, redis_port, redis_password)
+
+    pki = ensure_pki(data_dir / "secrets" / "pki", trust_domain=trust_domain, public_host=public_host)
+    edge_ip = detect_edge_listen_ip()
+    _log(f"Resolved edge-router bind address: {edge_ip}:{INTERNAL_EDGE_PORT}")
+
+    configs = build_service_configs(
+        data_dir=data_dir,
+        pki=pki,
+        helper_binary=APP_ROOT / "bin" / "project-cache",
+        pg_host=pg_host,
+        pg_port=pg_port,
+        pg_db=pg_db,
+        role_passwords=role_passwords,
+        redis_address=f"{redis_host}:{redis_port}",
+        redis_password=redis_password,
+        edge_listen_ip=edge_ip,
+        trust_domain=trust_domain,
+    )
+    _preflight_configs(configs)
+
+    child_env = dict(os.environ)
+    child_env["PYTHONPATH"] = str(APP_ROOT / "src")
+    child_env["SPIDERPRO_MASTER_TLS_PORT"] = edge_port_ext
+    child_env["SPIDERPRO_UI_PORT"] = ui_port_ext
+    if public_host:
+        first_host = public_host.split(",")[0].strip()
+        if first_host:
+            child_env.setdefault("SPIDERPRO_MASTER_HOST", first_host)
+            child_env.setdefault("SPIDERPRO_PUBLIC_URL", f"https://{first_host}:{ui_port_ext}")
+
+    procs: list[tuple[str, subprocess.Popen[Any]]] = []
+    shutting_down = False
+
+    def _shutdown(signum: int = 0, _frame: Any = None) -> None:
+        nonlocal shutting_down
+        if shutting_down:
+            return
+        shutting_down = True
+        _log(f"Stopping SpiderPro Master services (signal={signum})...")
+        for name, proc in reversed(procs):
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 10.0
+        for name, proc in reversed(procs):
+            remaining = max(0.2, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    try:
+        core_specs = [
+            (
+                "management-https",
+                [sys.executable, str(APP_ROOT / "management_api.py"), "--config", str(configs["management_config"]), "--management-https"],
+            ),
+            (
+                "worker-artifacts",
+                [sys.executable, str(APP_ROOT / "management_api.py"), "--config", str(configs["management_config"]), "--worker-artifacts"],
+            ),
+            (
+                "gateway-daemon",
+                [str(APP_ROOT / "bin" / "gateway-daemon"), "--config", str(configs["gateway_config"])],
+            ),
+            (
+                "edge-router",
+                [str(APP_ROOT / "bin" / "edge-router"), "--config", str(configs["edge_config"])],
+            ),
+        ]
+        for name, cmd in core_specs:
+            _log(f"Starting {name}...")
+            procs.append((name, subprocess.Popen(cmd, env=child_env, stdin=subprocess.DEVNULL)))
+
+        if not _wait_tcp("127.0.0.1", INTERNAL_MGMT_HTTPS_PORT, timeout_sec=45.0):
+            raise RuntimeError("MANAGEMENT_HTTPS_STARTUP_TIMEOUT")
+
+        proxy_cmd = [
+            sys.executable,
+            str(APP_ROOT / "deploy" / "scripts" / "public_ui_proxy.py"),
+            "--ca", str(pki["ca_crt"]),
+            "--bind", "0.0.0.0",
+            "--port", str(INTERNAL_UI_PORT),
+            "--tls-cert", str(pki["public_crt"]),
+            "--tls-key", str(pki["public_key"]),
+        ]
+        proxy_env = dict(child_env)
+        proxy_env["SPIDERPRO_UPSTREAM_SNI"] = f"manage.{trust_domain}"
+        if require_auth:
+            proxy_cmd.append("--require-auth")
+            _log("Starting public-ui-proxy (mandatory login mode)...")
+            procs.append(("public-ui-proxy", subprocess.Popen(proxy_cmd, env=proxy_env, stdin=subprocess.DEVNULL)))
+        else:
+            proxy_cmd.append("--token-stdin")
+            _log("Starting public-ui-proxy (operator bridge mode)...")
+            p = subprocess.Popen(proxy_cmd, env=proxy_env, stdin=subprocess.PIPE)
+            assert p.stdin is not None
+            token = configs["operator_token"].read_text(encoding="utf-8").strip()
+            p.stdin.write((token + "\n").encode("utf-8"))
+            p.stdin.flush()
+            p.stdin.close()
+            procs.append(("public-ui-proxy", p))
+
+        _log("All 5 SpiderPro Master services running.")
+        while not shutting_down:
+            for name, proc in procs:
+                rc = proc.poll()
+                if rc is not None:
+                    _log(f"ERROR: child process '{name}' exited unexpectedly with code {rc}")
+                    _shutdown()
+                    return rc if rc != 0 else 1
+            time.sleep(0.5)
+        return 0
+    except Exception as exc:
+        _log(f"FATAL: {exc}")
+        _shutdown()
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

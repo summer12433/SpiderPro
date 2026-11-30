@@ -1,0 +1,277 @@
+{
+  "schema": "crawler.pg-migrations.v1",
+  "schema_name": "crawler",
+  "target_major": 17,
+  "revisions": [
+    {
+      "version": 1,
+      "name": "dispatch_core",
+      "file": "0001_dispatch_core.sql",
+      "sha256": "61ed0414e33d20c3d9f17ab4b30f3e68a08fa942215de90a354605a66fc8f874"
+    },
+    {
+      "version": 2,
+      "name": "identity_dispatch",
+      "file": "0002_identity_dispatch.sql",
+      "sha256": "5f8bb9b4ee97996eece3556eb560d45327dfc2baf509e58a5fd6c1a31c58aa42"
+    },
+    {
+      "version": 3,
+      "name": "acceptance_message_digest",
+      "file": "0003_acceptance_message_digest.sql",
+      "sha256": "28ec966bd8ff3fe357eb9acd6c458116f549d9997e96482148eeaebaf000eb19"
+    },
+    {
+      "version": 4,
+      "name": "hello_identity_audit",
+      "file": "0004_hello_identity_audit.sql",
+      "sha256": "947c629faa260f753bb80339cc212d4bae2ecb4f36ded47530340955c2fc9113"
+    },
+    {
+      "version": 5,
+      "name": "service_roles",
+      "file": "0005_service_roles.sql",
+      "sha256": "28a8c9b4c34c9a755ae70b5799686c96c7a8edfee6e59094d671c666681a915d"
+    },
+    {
+      "version": 6,
+      "name": "terminal_resolution",
+      "file": "0006_terminal_resolution.sql",
+      "sha256": "29dfa94691f9d0ab41f455dc068f0ac4b8a23846153847b09364646bf1775bc8"
+    },
+    {
+      "version": 7,
+      "name": "task_started",
+      "file": "0007_task_started.sql",
+      "sha256": "151e8d09c56b051f5f54f01c3ac258b7a3f795e4c1db43f3012060b67554c2e5"
+    },
+    {
+      "version": 8,
+      "name": "stream_durable_ack",
+      "file": "0008_stream_durable_ack.sql",
+      "sha256": "edefa777dc1c6f30659c45e671a40a9cfa143a4822212ba9de3ae5ba755f0e4a"
+    },
+    {
+      "version": 9,
+      "name": "dispatch_admission",
+      "file": "0009_dispatch_admission.sql",
+      "sha256": "35822292d72b7e48bc932c7216993afce90339a07a51e50223ab9f9c5121e5d2"
+    },
+    {
+      "version": 10,
+      "name": "dispatch_lifecycle",
+      "file": "0010_dispatch_lifecycle.sql",
+      "sha256": "10f844ef4e3f3b98e8de24bfe8459626ddd6fc44b0a91bbb4da654186735573a"
+    },
+    {
+      "version": 11,
+      "name": "dispatch_replacement",
+      "file": "0011_dispatch_replacement.sql",
+      "sha256": "b2fe0a543fe89916c44ade1b54813b988bd8631c0ed3b86e900745ef908170e5"
+    },
+    {
+      "version": 12,
+      "name": "message_ledger",
+      "file": "0012_message_ledger.sql",
+      "sha256": "55bc45672917f35c6d96c6c6c40ea01321249c417fbafc0b3d527bb7b685caf7"
+    },
+    {
+      "version": 13,
+      "name": "worker_presence",
+      "file": "0013_worker_presence.sql",
+      "sha256": "181014b7de49e82a099bec04176d0df5156e9facae870566a83076470794f4f7"
+    },
+    {
+      "version": 14,
+      "name": "relay_claim_reconcile",
+      "file": "0014_relay_claim_reconcile.sql",
+      "sha256": "71f6264817a590f6630a7a9abaa02fe849293871d9c6722e3fd5fb3428eca5ae"
+    },
+    {
+      "version": 15,
+      "name": "operator_control",
+      "file": "0015_operator_control.sql",
+      "sha256": "2d1acc72897db56de89fe31aacde77635c1debeee83890be3f9e37a6ad2e1d23"
+    },
+    {
+      "version": 16,
+      "name": "control_intent_retry",
+      "file": "0016_control_intent_retry.sql",
+      "sha256": "515ec164bc46b98b13db6b77f4464e2f2a7c447ce7ef8900e15062b6c2ffb3fd"
+    },
+    {
+      "version": 17,
+      "name": "execution_control",
+      "file": "0017_execution_control.sql",
+      "sha256": "8346f20cc4a8e1e8d492b1ea775bb215bddcb9c79e640b572a25da6c0cbc670e"
+    },
+    {
+      "version": 18,
+      "name": "cancel_intent_replay",
+      "file": "0018_cancel_intent_replay.sql",
+      "sha256": "d2343c5bf21817cd498f9451a7a497a506438cf8541402d202bc0cb42dbed733"
+    },
+    {
+      "version": 19,
+      "name": "management_api",
+      "file": "0019_management_api.sql",
+      "sha256": "981256b88e844b45027fc0daf9bcbc564ebead51c15bac12415a0baeeee97768"
+    },
+    {
+      "version": 20,
+      "name": "project_versions",
+      "file": "0020_project_versions.sql",
+      "sha256": "f88379e82f84b3291430d9ca01c19b6c11bf4b069a676310da98ed0649648724"
+    },
+    {
+      "version": 21,
+      "name": "project_deployments",
+      "file": "0021_project_deployments.sql",
+      "sha256": "b9a85e8ff079614b2cd0f3e2c3ca17fe3ce8936d9ed9567072dcc9057abd5aa7"
+    },
+    {
+      "version": 22,
+      "name": "audit_read",
+      "file": "0022_audit_read.sql",
+      "sha256": "ff7b63919fe920cb677b9dfa0e1c3b4ea8437da44894b934428de561b71de45b"
+    },
+    {
+      "version": 23,
+      "name": "schedules",
+      "file": "0023_schedules.sql",
+      "sha256": "e5b88fd14677ba50b05183807e724d2d7195a96b0c99228acf1380548efe6215"
+    },
+    {
+      "version": 24,
+      "name": "environments",
+      "file": "0024_environments.sql",
+      "sha256": "43f3b5260ad37bcde69cd67a394db5a665e8951244177e84e0fc7dce86cceb33"
+    },
+    {
+      "version": 25,
+      "name": "metrics_alerts",
+      "file": "0025_metrics_alerts.sql",
+      "sha256": "6b7df9023a5c4d976999db26876238fb8a29ff85113197c921e4dd6c712c6334"
+    },
+    {
+      "version": 26,
+      "name": "access_files_notifications",
+      "file": "0026_access_files_notifications.sql",
+      "sha256": "480ce8166b710313350e0bc752d2e594ba7cabe05d2e16113855641b0b08c88b"
+    },
+    {
+      "version": 27,
+      "name": "system_settings",
+      "file": "0027_system_settings.sql",
+      "sha256": "93a634b1be4578393021ad500f7e777b39c3906d31ee4e6ac12f9c3254ece829"
+    },
+    {
+      "version": 28,
+      "name": "templates_scheduler_nodes_audit",
+      "file": "0028_templates_scheduler_nodes_audit.sql",
+      "sha256": "0949e3cdd2276274b50a95df8fc3c63ff6f7161ef1bf116b48c345cee71c9093"
+    },
+    {
+      "version": 29,
+      "name": "automation_workflows_node_control",
+      "file": "0029_automation_workflows_node_control.sql",
+      "sha256": "37f7af1bbb55f5d9c9fde78bae9650b93f77a874d7cd1a3211e79929c0383471"
+    },
+    {
+      "version": 30,
+      "name": "online_edit_env_templates_retention",
+      "file": "0030_online_edit_env_templates_retention.sql",
+      "sha256": "c0f684b1d417821824e8c45cf05244a76b2ac7999730b877e8e323241edffd6a"
+    },
+    {
+      "version": 31,
+      "name": "runtime_provisioning_credentials_notify_retry",
+      "file": "0031_runtime_provisioning_credentials_notify_retry.sql",
+      "sha256": "85b707070fcf47292a660554c0014ae67c1156952b8eeb67ebd17fd11d12ddd0"
+    },
+    {
+      "version": 32,
+      "name": "runtime_install_options",
+      "file": "0032_runtime_install_options.sql",
+      "sha256": "8d5bf352774fe96dbc5c2a79140925f42a7634fd8a5eb055d40ddc061ef2c741"
+    },
+    {
+      "version": 33,
+      "name": "runtime_env_lifecycle_cleanup",
+      "file": "0033_runtime_env_lifecycle_cleanup.sql",
+      "sha256": "e9ba2e58ebc97e49cce321f092987847962917d42dbfd3c8c2872afe00ebb480"
+    },
+    {
+      "version": 34,
+      "name": "unattended_patrol_daemon",
+      "file": "0034_unattended_patrol_daemon.sql",
+      "sha256": "2cf9e21dcf3b53b31499944a242aee2dcc43fa61d819b948bb317546a4fff6c9"
+    },
+    {
+      "version": 35,
+      "name": "worker_onboarding_telemetry",
+      "file": "0035_worker_onboarding_telemetry.sql",
+      "sha256": "ebf7e37dbf9fbc36ef514b1930b25d22c4a52f8ba3daa6cae74efa49fe644558"
+    },
+    {
+      "version": 36,
+      "name": "taskpyro_users",
+      "file": "0036_taskpyro_users.sql",
+      "sha256": "53ab92d612e10b5654fe32eb61c278afa6d9bfe41de81ae32210285b8a5edef3"
+    },
+    {
+      "version": 37,
+      "name": "taskpyro_envvars_and_sessions",
+      "file": "0037_taskpyro_envvars_and_sessions.sql",
+      "sha256": "bf9e9ec765028e0775950e6b19b47db057156e3ab2547375d72b2f63d1b6d51a"
+    },
+    {
+      "version": 38,
+      "name": "runtime_packages",
+      "file": "0038_runtime_packages.sql",
+      "sha256": "fcfc36cb0ce6ef01a10ea6ee85a18fc5807c9bdbb07112208af717baf3d6b3ad"
+    },
+    {
+      "version": 39,
+      "name": "distributed_nodes_and_mirrors",
+      "file": "0039_distributed_nodes_and_mirrors.sql",
+      "sha256": "cd2142cf2e547c09162dc2116885d2494eebd1d95cd614ca203eccbe3e1dc75a"
+    },
+    {
+      "version": 40,
+      "name": "taskpyro_full_parity",
+      "file": "0040_taskpyro_full_parity.sql",
+      "sha256": "bc421ea7236610c8d7d3562b209a997d9216db4f67682d008732f74a5c38789b"
+    },
+    {
+      "version": 41,
+      "name": "taskpyro_entity_lifecycle",
+      "file": "0041_taskpyro_entity_lifecycle.sql",
+      "sha256": "e0081bbaa14556f78e2b141fc22f7104b7d3975e044425c01feeb622406b7da0"
+    },
+    {
+      "version": 42,
+      "name": "reconcile_expired_running_attempt",
+      "file": "0042_reconcile_expired_running_attempt.sql",
+      "sha256": "ee6ab06b8f330d5516aad152a8ff7ae781dfb07c3f272ebdf3c71c074b7d0789"
+    },
+    {
+      "version": 43,
+      "name": "alert_high_tech_fail_rate",
+      "file": "0043_alert_high_tech_fail_rate.sql",
+      "sha256": "ef7b3048bdb8c832d6243eee5b4ab20319defd5d80736c3bcce280f53097c4d6"
+    },
+    {
+      "version": 44,
+      "name": "task_template_timeout_24h",
+      "file": "0044_task_template_timeout_24h.sql",
+      "sha256": "3a6dec7ec974f4dc9a45517d11e3bc3832686aea2d99bc07b9b89f95caa1788d"
+    },
+    {
+      "version": 45,
+      "name": "gateway_auto_lease_scan_fn",
+      "file": "0045_gateway_auto_lease_scan_fn.sql",
+      "sha256": "fe8fc55ac423723a6ff9a566bb3877c997a25bd61167661ec43248c214845885"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package crawler.gateway.v1;
+import "crawler/agent/v2/task_protocol.proto";
+option go_package = "crawler-platform/contracts/gen/gateway/v1;gatewayv1";
+
+// Session transport is independent of the frozen task-layer v2 contract.
+service AgentGateway {
+  rpc Connect(stream WorkerFrame) returns (stream MasterFrame);
+}
+
+message WorkerHello {
+  string protocol_version = 1; // exactly crawler.gateway.v1; no auto-downgrade
+  string worker_id = 2;        // must match the verified TLS principal
+}
+message MasterHello {
+  string protocol_version = 1;
+  string worker_id = 2;
+  string connection_id = 3; // server-created UUID; no execution authority
+}
+message Heartbeat { optional uint64 seq = 1; } // per-connection, starts at zero
+message HeartbeatAck { optional uint64 seq = 1; } // liveness only; never a durable data ACK
+
+message AcceptedCommitted {
+  string report_message_id = 1;
+  string dispatch_id = 2;
+  string run_id = 3;
+  string attempt_id = 4;
+  uint64 fencing_generation = 5;
+  bool duplicate = 6;
+}
+message WorkerFrame {
+  oneof body {
+    WorkerHello hello = 1;
+    Heartbeat heartbeat = 2;
+    crawler.agent.v2.WorkerTaskMessage task = 3;
+  }
+}
+message MasterFrame {
+  oneof body {
+    MasterHello hello = 1;
+    HeartbeatAck heartbeat_ack = 2;
+    crawler.agent.v2.MasterTaskMessage task = 3;
+    // Only after the trusted backend commits TaskAccepted/Inbox. Not XACK,
+    // TaskStarted, terminal commit, or log/event DurableAck; never trims spool.
+    AcceptedCommitted accepted_committed = 4;
+  }
+}

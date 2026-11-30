@@ -1,0 +1,572 @@
+[
+  {
+    "name": "task.valid",
+    "schema": "task",
+    "file": "task.valid.json",
+    "valid": true
+  },
+  {
+    "name": "task.headful.valid",
+    "schema": "task",
+    "file": "task.headful.valid.json",
+    "valid": true
+  },
+  {
+    "name": "task.shell.valid",
+    "schema": "task",
+    "file": "task.shell.valid.json",
+    "valid": true
+  },
+  {
+    "name": "task.invalid-uuid",
+    "schema": "task",
+    "file": "task.invalid-uuid.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "format",
+        "instance_path": "/run_id"
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-missing-timeout",
+    "schema": "task",
+    "file": "task.invalid-missing-timeout.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-unknown-field",
+    "schema": "task",
+    "file": "task.invalid-unknown-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "additionalProperties",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-nested-unknown",
+    "schema": "task",
+    "file": "task.invalid-nested-unknown.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "additionalProperties",
+        "instance_path": "/browser"
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-headful-service",
+    "schema": "task",
+    "file": "task.invalid-headful-service.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "const",
+        "instance_path": "/browser/session"
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-headful-missing-session",
+    "schema": "task",
+    "file": "task.invalid-headful-missing-session.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": "/browser"
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-interactive-selector",
+    "schema": "task",
+    "file": "task.invalid-interactive-selector.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "const",
+        "instance_path": "/worker_selector/interactive"
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-interactive-no-selector",
+    "schema": "task",
+    "file": "task.invalid-interactive-no-selector.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-date-time",
+    "schema": "task",
+    "file": "task.invalid-date-time.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "format",
+        "instance_path": "/created_at"
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-empty-argv",
+    "schema": "task",
+    "file": "task.invalid-empty-argv.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "minItems",
+        "instance_path": "/entrypoint/argv"
+      }
+    ]
+  },
+  {
+    "name": "task.invalid-timeout-bool",
+    "schema": "task",
+    "file": "task.invalid-timeout-bool.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "type",
+        "instance_path": "/timeout_sec"
+      }
+    ]
+  },
+  {
+    "name": "event.valid",
+    "schema": "event",
+    "file": "event.valid.json",
+    "valid": true
+  },
+  {
+    "name": "event.seq-zero.valid",
+    "schema": "event",
+    "file": "event.seq-zero.valid.json",
+    "valid": true
+  },
+  {
+    "name": "event.invalid-uuid",
+    "schema": "event",
+    "file": "event.invalid-uuid.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "format",
+        "instance_path": "/event_id"
+      }
+    ]
+  },
+  {
+    "name": "event.invalid-missing-field",
+    "schema": "event",
+    "file": "event.invalid-missing-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "event.invalid-unknown-field",
+    "schema": "event",
+    "file": "event.invalid-unknown-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "additionalProperties",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "event.invalid-seq-negative",
+    "schema": "event",
+    "file": "event.invalid-seq-negative.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "minimum",
+        "instance_path": "/seq"
+      }
+    ]
+  },
+  {
+    "name": "event.invalid-seq-string",
+    "schema": "event",
+    "file": "event.invalid-seq-string.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "type",
+        "instance_path": "/seq"
+      }
+    ]
+  },
+  {
+    "name": "event.invalid-seq-fraction",
+    "schema": "event",
+    "file": "event.invalid-seq-fraction.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "type",
+        "instance_path": "/seq"
+      }
+    ]
+  },
+  {
+    "name": "event.invalid-seq-bool",
+    "schema": "event",
+    "file": "event.invalid-seq-bool.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "type",
+        "instance_path": "/seq"
+      }
+    ]
+  },
+  {
+    "name": "event.invalid-date-time",
+    "schema": "event",
+    "file": "event.invalid-date-time.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "format",
+        "instance_path": "/timestamp"
+      }
+    ]
+  },
+  {
+    "name": "event.invalid-uri",
+    "schema": "event",
+    "file": "event.invalid-uri.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "format",
+        "instance_path": "/url"
+      }
+    ]
+  },
+  {
+    "name": "runtime.valid",
+    "schema": "runtime",
+    "file": "runtime.valid.json",
+    "valid": true
+  },
+  {
+    "name": "runtime.linux.valid",
+    "schema": "runtime",
+    "file": "runtime.linux.valid.json",
+    "valid": true
+  },
+  {
+    "name": "runtime.invalid-missing-field",
+    "schema": "runtime",
+    "file": "runtime.invalid-missing-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "runtime.invalid-unknown-field",
+    "schema": "runtime",
+    "file": "runtime.invalid-unknown-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "additionalProperties",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "runtime.invalid-zero-concurrency",
+    "schema": "runtime",
+    "file": "runtime.invalid-zero-concurrency.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "minimum",
+        "instance_path": "/max_concurrency"
+      }
+    ]
+  },
+  {
+    "name": "runtime.invalid-hash",
+    "schema": "runtime",
+    "file": "runtime.invalid-hash.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "pattern",
+        "instance_path": "/python/requirements_hash"
+      }
+    ]
+  },
+  {
+    "name": "runtime.invalid-uri",
+    "schema": "runtime",
+    "file": "runtime.invalid-uri.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "format",
+        "instance_path": "/package_sources/python_index"
+      }
+    ]
+  },
+  {
+    "name": "runtime.invalid-python-no-path",
+    "schema": "runtime",
+    "file": "runtime.invalid-python-no-path.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": "/python"
+      }
+    ]
+  },
+  {
+    "name": "browser.valid",
+    "schema": "browser",
+    "file": "browser.valid.json",
+    "valid": true
+  },
+  {
+    "name": "browser.headless.valid",
+    "schema": "browser",
+    "file": "browser.headless.valid.json",
+    "valid": true
+  },
+  {
+    "name": "browser.webdriver.valid",
+    "schema": "browser",
+    "file": "browser.webdriver.valid.json",
+    "valid": true
+  },
+  {
+    "name": "browser.invalid-missing-field",
+    "schema": "browser",
+    "file": "browser.invalid-missing-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "browser.invalid-unknown-field",
+    "schema": "browser",
+    "file": "browser.invalid-unknown-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "additionalProperties",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "browser.invalid-headful-no-interactive",
+    "schema": "browser",
+    "file": "browser.invalid-headful-no-interactive.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "contains",
+        "instance_path": "/labels"
+      }
+    ]
+  },
+  {
+    "name": "browser.invalid-webdriver-no-driver",
+    "schema": "browser",
+    "file": "browser.invalid-webdriver-no-driver.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "browser.invalid-headful-type",
+    "schema": "browser",
+    "file": "browser.invalid-headful-type.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "type",
+        "instance_path": "/headful"
+      }
+    ]
+  },
+  {
+    "name": "project.valid",
+    "schema": "project",
+    "file": "project.valid.json",
+    "valid": true
+  },
+  {
+    "name": "project.git.valid",
+    "schema": "project",
+    "file": "project.git.valid.json",
+    "valid": true
+  },
+  {
+    "name": "project.shell-headful.valid",
+    "schema": "project",
+    "file": "project.shell-headful.valid.json",
+    "valid": true
+  },
+  {
+    "name": "project.invalid-missing-field",
+    "schema": "project",
+    "file": "project.invalid-missing-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-unknown-field",
+    "schema": "project",
+    "file": "project.invalid-unknown-field.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "additionalProperties",
+        "instance_path": ""
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-entrypoint",
+    "schema": "project",
+    "file": "project.invalid-entrypoint.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "oneOf",
+        "instance_path": "/entrypoint"
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-source-unknown",
+    "schema": "project",
+    "file": "project.invalid-source-unknown.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "additionalProperties",
+        "instance_path": "/source"
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-hash",
+    "schema": "project",
+    "file": "project.invalid-hash.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "pattern",
+        "instance_path": "/source/sha256"
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-zip-no-artifact",
+    "schema": "project",
+    "file": "project.invalid-zip-no-artifact.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": "/source"
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-git-no-ref",
+    "schema": "project",
+    "file": "project.invalid-git-no-ref.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "required",
+        "instance_path": "/source"
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-git-uri",
+    "schema": "project",
+    "file": "project.invalid-git-uri.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "format",
+        "instance_path": "/source/git_url"
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-headful-service",
+    "schema": "project",
+    "file": "project.invalid-headful-service.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "const",
+        "instance_path": "/browser/session"
+      }
+    ]
+  },
+  {
+    "name": "project.invalid-interactive-selector",
+    "schema": "project",
+    "file": "project.invalid-interactive-selector.json",
+    "valid": false,
+    "expected_errors": [
+      {
+        "keyword": "const",
+        "instance_path": "/worker_selector/interactive"
+      }
+    ]
+  }
+]

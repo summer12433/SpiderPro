@@ -1,0 +1,46 @@
+{
+  "schema": "crawler.linux-services.v1",
+  "project_name": "crawler-platform-service-example",
+  "install_root": "/home/crawler-platform-service-example",
+  "services": [
+    {
+      "role": "gateway",
+      "user": "crawlergateway",
+      "group": "crawlergateway",
+      "uid": 45001,
+      "gid": 45001,
+      "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "config_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "write_paths": [],
+      "listen_address": "127.0.0.1:18443",
+      "process_stop_seconds": 15,
+      "unit_stop_seconds": 30
+    },
+    {
+      "role": "edge",
+      "user": "crawleredge",
+      "group": "crawleredge",
+      "uid": 45002,
+      "gid": 45002,
+      "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "config_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "write_paths": [],
+      "listen_address": "127.0.0.1:443",
+      "process_stop_seconds": 15,
+      "unit_stop_seconds": 30
+    },
+    {
+      "role": "worker",
+      "user": "crawlerworker",
+      "group": "crawlerworker",
+      "uid": 45003,
+      "gid": 45003,
+      "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "config_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "write_paths": ["state", "projects", "runs"],
+      "listen_address": null,
+      "process_stop_seconds": 40,
+      "unit_stop_seconds": 55
+    }
+  ]
+}

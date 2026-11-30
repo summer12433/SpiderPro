@@ -1,0 +1,93 @@
+name: spiderpro-master
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:17.11-alpine3.23}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-crawler}
+      POSTGRES_USER: ${POSTGRES_USER:-crawler_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (run install-master.sh)}
+    volumes:
+      - spiderpro_pgdata:/var/lib/postgresql/data
+    networks:
+      - spiderpro_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crawler_admin} -d ${POSTGRES_DB:-crawler}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7.4-alpine}
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --save
+      - "60"
+      - "1"
+      - --requirepass
+      - ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env (run install-master.sh)}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env (run install-master.sh)}
+    volumes:
+      - spiderpro_redisdata:/data
+    networks:
+      - spiderpro_internal
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  master:
+    build:
+      context: ../..
+      dockerfile: deploy/quickstart/Dockerfile
+      args:
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26-bookworm}
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.11-slim}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-crawler}
+      POSTGRES_USER: ${POSTGRES_USER:-crawler_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (run install-master.sh)}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env (run install-master.sh)}
+      SPIDERPRO_TRUST_DOMAIN: ${SPIDERPRO_TRUST_DOMAIN:-crawler.internal}
+      SPIDERPRO_PUBLIC_HOST: ${SPIDERPRO_PUBLIC_HOST:-}
+      SPIDERPRO_UI_PORT: ${SPIDERPRO_UI_PORT:-18446}
+      SPIDERPRO_EDGE_PORT: ${SPIDERPRO_EDGE_PORT:-18443}
+      SPIDERPRO_REQUIRE_AUTH: ${SPIDERPRO_REQUIRE_AUTH:-1}
+      SPIDERPRO_ALLOWED_HOSTS: ${SPIDERPRO_ALLOWED_HOSTS:-*}
+      SPIDERPRO_DEFAULT_ADMIN_PASSWORD: ${SPIDERPRO_DEFAULT_ADMIN_PASSWORD:-admin123}
+    ports:
+      - "${SPIDERPRO_UI_PORT:-18446}:18446"
+      - "${SPIDERPRO_EDGE_PORT:-18443}:18443"
+    volumes:
+      - spiderpro_masterdata:/data
+    networks:
+      - spiderpro_internal
+      - spiderpro_public
+
+networks:
+  spiderpro_internal:
+    driver: bridge
+    internal: true
+  spiderpro_public:
+    driver: bridge
+
+volumes:
+  spiderpro_pgdata:
+  spiderpro_redisdata:
+  spiderpro_masterdata:

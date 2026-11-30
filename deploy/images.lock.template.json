@@ -1,0 +1,20 @@
+{
+  "schema": "crawler.images.v1",
+  "platform": "linux/amd64",
+  "images": {
+    "postgres": {
+      "status": "pending",
+      "reference": null,
+      "archive_name": null,
+      "archive_sha256": null,
+      "evidence_reference": null
+    },
+    "redis": {
+      "status": "pending",
+      "reference": null,
+      "archive_name": null,
+      "archive_sha256": null,
+      "evidence_reference": null
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "browser_id": "fixture-chrome",
+  "kind": "chrome",
+  "binary_path": "C:\\Browsers\\Chrome\\chrome.exe",
+  "protocol": "webdriver",
+  "version": "fixed-test-version",
+  "headful": true,
+  "platform": "windows",
+  "labels": [
+    "interactive",
+    "browser"
+  ],
+  "driver_path": "C:\\Browsers\\Chrome\\chromedriver.exe",
+  "driver_version": "fixed-test-version"
+}

@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package crawler.agent.v2;
+import "google/protobuf/timestamp.proto";
+option go_package = "crawler-platform/contracts/gen/agent/v2;agentv2";
+
+// Task-scoped contract only. Authentication/registration transport is S2.
+// v1 remains a separate probe protocol; never infer v2 support from unknown fields.
+message TaskEnvelope {
+  string protocol_version = 1;
+  string message_id = 2;
+  string run_id = 3;
+  string attempt_id = 4;
+  string lease_token = 5;
+  google.protobuf.Timestamp created_at = 6;
+  string trace_id = 7;
+  string dispatch_id = 8;
+  optional uint64 fencing_generation = 9;
+  string worker_id = 10;
+}
+
+enum StreamKind { STREAM_UNSPECIFIED = 0; STDOUT = 1; STDERR = 2; EVENT = 3; }
+enum TerminalStatus {
+  TERMINAL_UNSPECIFIED = 0;
+  SUCCEEDED = 1; FAILED = 2; CANCELLED = 3; TIMED_OUT = 4; LOST = 5;
+}
+enum FailureKind {
+  FAILURE_UNSPECIFIED = 0;
+  EXECUTION_FAILURE = 1; RUNTIME_UNAVAILABLE = 2;
+  TASK_CANCELLED = 3; DEADLINE_EXCEEDED = 4; WORKER_LOST = 5;
+}
+enum ErrorCode {
+  ERROR_UNSPECIFIED = 0;
+  PROTOCOL_VERSION_UNSUPPORTED = 1; ID_INVALID = 2; FIELD_REQUIRED = 3;
+  FENCING_INVALID = 4; LEASE_MISMATCH = 5; LEASE_EXPIRED = 6;
+  OFFER_MISMATCH = 7; TASK_INVALID = 8; DIGEST_MISMATCH = 9;
+  RECORD_INVALID = 10; SEQUENCE_INVALID = 11; STREAM_INVALID = 12;
+  ACK_GAP = 13; ACK_REGRESSION = 14; ACK_CONFLICT = 15;
+  TERMINAL_INVALID = 16; TERMINAL_CONFLICT = 17; COMMIT_RECEIPT_REQUIRED = 18;
+  MESSAGE_CONFLICT = 19; EVENT_CONFLICT = 20;
+}
+
+message TaskOffer { bytes task_json = 1; }
+message TaskAccepted { string worker_id = 1; }
+message TaskStarted {}
+message StreamRecord {
+  optional uint64 seq = 1;  // starts at zero; absence is invalid
+  bytes data = 2;          // exact uncompressed record bytes; no implicit newline
+  string sha256 = 3;       // lowercase SHA-256 of data, not envelope or compression
+  optional string event_id = 4; // required only for EVENT (also inside event JSON)
+}
+message DataBatch { StreamKind stream = 1; repeated StreamRecord records = 2; }
+message DurableAck {
+  StreamKind stream = 1;
+  optional uint64 ack_through = 2; // contiguous committed prefix, inclusive
+  string boundary_sha256 = 3;     // digest of the record at ack_through
+}
+message TerminalReport {
+  TerminalStatus status = 1;
+  optional sint64 exit_code = 2; // POSIX negative signal / full Windows DWORD; absent != zero
+  FailureKind failure = 3;
+}
+message TerminalCommitted {
+  string report_message_id = 1;
+  TerminalStatus status = 2;
+}
+message ProtocolError { ErrorCode code = 1; string path = 2; string rejected_message_id = 3; }
+message CancelTask { string reason_code = 1; } // persistent intent, not cancellation confirmation
+message LeaseRenew { uint32 lease_seconds = 1; } // same attempt/token/generation
+
+message WorkerTaskMessage {
+  TaskEnvelope envelope = 1;
+  oneof body {
+    TaskAccepted task_accepted = 10;
+    TaskStarted task_started = 11;
+    DataBatch data_batch = 12;
+    TerminalReport terminal_report = 13;
+  }
+}
+message MasterTaskMessage {
+  TaskEnvelope envelope = 1;
+  oneof body {
+    TaskOffer task_offer = 10;
+    DurableAck durable_ack = 11;
+    TerminalCommitted terminal_committed = 12;
+    CancelTask cancel_task = 13;
+    LeaseRenew lease_renew = 14;
+    ProtocolError protocol_error = 15;
+  }
+}

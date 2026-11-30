@@ -1,0 +1,11 @@
+{
+  "name": "spiderpro",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:ui": "node --test tests/management_ui_behavior.cjs"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.3.14"
+  }
+}

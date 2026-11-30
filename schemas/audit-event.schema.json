@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/audit-event.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "event_id",
+    "occurred_at",
+    "actor_kind",
+    "actor_id",
+    "action",
+    "outcome"
+  ],
+  "properties": {
+    "schema": {
+      "const": "crawler.audit-event.v1"
+    },
+    "event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "actor_kind": {
+      "enum": [
+        "worker",
+        "operator",
+        "system"
+      ]
+    },
+    "actor_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:@/-]+$"
+    },
+    "action": {
+      "enum": [
+        "worker.identity.accepted",
+        "worker.identity.rejected",
+        "worker.registry.created",
+        "worker.registry.certificate_added",
+        "worker.registry.certificate_revoked",
+        "worker.registry.enabled",
+        "worker.registry.disabled",
+        "worker.hello.accepted",
+        "worker.identity.snapshot_refreshed",
+        "dispatch.outbox.admitted",
+        "dispatch.outbox.replayed",
+        "dispatch.outbox.rejected",
+        "dispatch.terminal.committed"
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "accepted",
+        "rejected",
+        "duplicate"
+      ]
+    },
+    "reason_code": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[A-Z0-9_]+$"
+    },
+    "worker_id": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "run_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "attempt_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "dispatch_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "fencing_generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "certificate_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

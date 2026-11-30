@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/linux-deployment-inputs.v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "topology_confirmation_reference", "production_ca_sha256", "worker_tls_server_name", "worker_id", "hosts"],
+  "properties": {
+    "schema": {"const": "crawler.linux-deployment-inputs.v1"},
+    "topology_confirmation_reference": {"$ref": "#/$defs/reference"},
+    "production_ca_sha256": {"$ref": "#/$defs/hash"},
+    "worker_tls_server_name": {"type": ["string", "null"], "maxLength": 253, "pattern": "^[a-z0-9.-]+$"},
+    "worker_id": {"type": ["string", "null"], "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+    "hosts": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["kind", "address", "operation_scope", "identity_reference", "acl_reference", "configuration_reference", "listener_reference", "leaf_certificate_sha256", "service_config"],
+        "properties": {
+          "kind": {"enum": ["master", "worker"]},
+          "address": {"type": "string", "maxLength": 15, "pattern": "^[0-9.]+$"},
+          "operation_scope": {"enum": [null, "read_only_preflight"]},
+          "identity_reference": {"$ref": "#/$defs/reference"},
+          "acl_reference": {"$ref": "#/$defs/reference"},
+          "configuration_reference": {"$ref": "#/$defs/reference"},
+          "listener_reference": {"$ref": "#/$defs/reference"},
+          "leaf_certificate_sha256": {"$ref": "#/$defs/hash"},
+          "service_config": {"type": "object"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "reference": {"type": ["string", "null"], "maxLength": 64, "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
+    "hash": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+  }
+}

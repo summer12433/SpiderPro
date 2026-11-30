@@ -1,0 +1,290 @@
+package redisstream
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"reflect"
+	"testing"
+	"time"
+)
+
+const (
+	uuid1 = "00000000-0000-4000-8000-000000000001"
+	uuid2 = "00000000-0000-4000-8000-000000000002"
+	uuid3 = "00000000-0000-4000-8000-000000000003"
+	uuid4 = "00000000-0000-4000-8000-000000000004"
+	uuid5 = "00000000-0000-4000-8000-000000000005"
+	uuid6 = "00000000-0000-4000-8000-000000000006"
+)
+
+type fakeStore struct {
+	messages []RelayMessage
+	marked   []string
+	released []string
+	markErr  error
+}
+
+func (f *fakeStore) Claim(context.Context, int, time.Duration) ([]RelayMessage, error) {
+	return append([]RelayMessage(nil), f.messages...), nil
+}
+func (f *fakeStore) MarkPublished(_ context.Context, dispatch, claim string) (bool, error) {
+	if f.markErr != nil {
+		return false, f.markErr
+	}
+	f.marked = append(f.marked, dispatch+":"+claim)
+	return true, nil
+}
+func (f *fakeStore) ReleaseClaim(_ context.Context, dispatch, claim string) (bool, error) {
+	f.released = append(f.released, dispatch+":"+claim)
+	return true, nil
+}
+
+type fakeStream struct {
+	added        []map[string]string
+	addedStreams []string
+	addErr       error
+	entries      []StreamEntry
+	pending      []StreamEntry
+	acked        []string
+	readCounts   []int
+	groupCalls   int
+	ackErr       error
+	ackZero      bool
+	nextPending  string
+}
+
+func (f *fakeStream) XGroupCreate(context.Context, string, string, string, bool) error {
+	f.groupCalls++
+	return nil
+}
+func (f *fakeStream) XAdd(_ context.Context, stream string, values map[string]string) (string, error) {
+	if f.addErr != nil {
+		return "", f.addErr
+	}
+	f.added = append(f.added, values)
+	f.addedStreams = append(f.addedStreams, stream)
+	return "1700000000000-0", nil
+}
+func (f *fakeStream) XReadGroup(_ context.Context, _ string, _ string, _ string, count int, _ time.Duration) ([]StreamEntry, error) {
+	f.readCounts = append(f.readCounts, count)
+	return f.entries, nil
+}
+func (f *fakeStream) XAutoClaim(context.Context, string, string, string, time.Duration, string, int) (string, []StreamEntry, error) {
+	return f.nextPending, f.pending, nil
+}
+func (f *fakeStream) XAck(_ context.Context, _ string, _ string, ids ...string) (int64, error) {
+	if f.ackErr != nil {
+		return 0, f.ackErr
+	}
+	if f.ackZero {
+		return 0, nil
+	}
+	f.acked = append(f.acked, ids...)
+	return int64(len(ids)), nil
+}
+
+type fakeResolution struct{ resolved bool }
+
+func (f fakeResolution) IsResolved(context.Context, Delivery) (bool, error) { return f.resolved, nil }
+
+type captureResolution struct {
+	got      Delivery
+	resolved bool
+}
+
+func (f *captureResolution) IsResolved(_ context.Context, delivery Delivery) (bool, error) {
+	f.got = delivery
+	return f.resolved, nil
+}
+
+func relayMessage(payload string) RelayMessage {
+	sum := sha256.Sum256([]byte(payload))
+	return RelayMessage{ClaimID: uuid1, AdmissionID: uuid6, DispatchID: uuid2, MessageID: uuid3, RunID: uuid4, AttemptID: uuid5,
+		WorkerID: "worker-01", FencingGeneration: 1, PayloadSHA256: hex.EncodeToString(sum[:]), PublicationAttempts: 1, Payload: []byte(payload)}
+}
+
+func TestPublisherCommitsClaimBeforeMarkAndPublishesStableFields(t *testing.T) {
+	store := &fakeStore{messages: []RelayMessage{relayMessage(`{"schema":"crawler.task.v2"}`)}}
+	stream := &fakeStream{}
+	publisher, err := NewPublisher(store, stream, DefaultStream, 8, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := publisher.Publish(context.Background())
+	if err != nil || report.Claimed != 1 || report.Published != 1 || len(store.marked) != 1 || len(stream.added) != 1 {
+		t.Fatalf("publish report=%+v err=%v marked=%v added=%v", report, err, store.marked, stream.added)
+	}
+	for _, key := range []string{FieldAdmissionID, FieldDispatchID, FieldMessageID, FieldRunID, FieldAttemptID, FieldWorkerID, FieldFencingGeneration, FieldPayloadSHA256, FieldTaskPayload} {
+		if stream.added[0][key] == "" {
+			t.Fatalf("missing stable field %q", key)
+		}
+	}
+	if stream.added[0][FieldDispatchID] != uuid2 {
+		t.Fatal("dispatch identity changed")
+	}
+	if stream.addedStreams[0] != DefaultStream+":worker-01" {
+		t.Fatalf("publisher used shared stream: %q", stream.addedStreams[0])
+	}
+}
+
+func TestPublisherReleasesClaimWhenXAddFailsAndNeverMarksPublished(t *testing.T) {
+	store := &fakeStore{messages: []RelayMessage{relayMessage(`{"schema":"crawler.task.v2"}`)}}
+	stream := &fakeStream{addErr: errors.New("transport failed")}
+	publisher, _ := NewPublisher(store, stream, DefaultStream, 1, 30*time.Second)
+	report, err := publisher.Publish(context.Background())
+	if err == nil || report.Released != 1 || len(store.marked) != 0 || len(store.released) != 1 {
+		t.Fatalf("report=%+v err=%v marked=%v released=%v", report, err, store.marked, store.released)
+	}
+}
+
+func TestPublisherRejectsDigestMismatchBeforeRedis(t *testing.T) {
+	message := relayMessage(`{"schema":"crawler.task.v2"}`)
+	message.PayloadSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	store := &fakeStore{messages: []RelayMessage{message}}
+	stream := &fakeStream{}
+	publisher, _ := NewPublisher(store, stream, DefaultStream, 1, 30*time.Second)
+	_, err := publisher.Publish(context.Background())
+	if err == nil || len(stream.added) != 0 || len(store.released) != 1 {
+		t.Fatalf("err=%v added=%v released=%v", err, stream.added, store.released)
+	}
+}
+
+func TestSourceNextDoesNotAckAndPendingRecoveryRetainsEntryID(t *testing.T) {
+	stream := &fakeStream{entries: []StreamEntry{entry("1700000000000-1", "worker-01", uuid2)},
+		pending: []StreamEntry{entry("1700000000000-2", "worker-01", uuid3)}, nextPending: "1700000000000-3"}
+	source, err := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 8, time.Second, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery, err := source.NextDelivery(context.Background(), "worker-01")
+	if err != nil || delivery.DispatchID != uuid2 || delivery.StreamEntryID != "1700000000000-1" || len(stream.acked) != 0 {
+		t.Fatalf("delivery=%+v err=%v acked=%v", delivery, err, stream.acked)
+	}
+	if !reflect.DeepEqual(stream.readCounts, []int{1}) {
+		t.Fatalf("source did not use configured count: %v", stream.readCounts)
+	}
+	next, recovered, err := source.RecoverPending(context.Background(), "worker-01", PendingStart)
+	if err != nil || next != "1700000000000-3" || len(recovered) != 1 || recovered[0].StreamEntryID != "1700000000000-2" {
+		t.Fatalf("next=%s recovered=%+v err=%v", next, recovered, err)
+	}
+	if stream.groupCalls != 0 {
+		t.Fatal("group was created unexpectedly")
+	}
+}
+
+func TestPendingRecoverySkipsInvalidForeignAndDuplicateEntries(t *testing.T) {
+	valid := entry("1700000000000-4", "worker-01", uuid2)
+	stream := &fakeStream{
+		pending: []StreamEntry{
+			entry("1700000000000-1", "worker-01", "not-a-uuid"),
+			entry("1700000000000-2", "worker-02", uuid3),
+			valid,
+			valid,
+		},
+		nextPending: "1700000000000-5",
+	}
+	source, err := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 8, 0, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, recovered, err := source.RecoverPending(context.Background(), "worker-01", PendingStart)
+	if err != nil || next != "1700000000000-5" || len(recovered) != 1 || recovered[0] != validDelivery(valid) {
+		t.Fatalf("next=%s recovered=%+v err=%v", next, recovered, err)
+	}
+}
+
+func TestSourceOnlyAcksAfterDurableResolution(t *testing.T) {
+	stream := &fakeStream{}
+	source, _ := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+	delivery := Delivery{StreamEntryID: "1700000000000-1", AdmissionID: uuid6, DispatchID: uuid2, RunID: uuid4, AttemptID: uuid5,
+		WorkerID: "worker-01", FencingGeneration: 1, PayloadSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	if acked, err := source.AckResolved(context.Background(), delivery, fakeResolution{}); err == nil || acked || len(stream.acked) != 0 {
+		t.Fatalf("unresolved acked=%v err=%v", acked, err)
+	}
+	acked, err := source.AckResolved(context.Background(), delivery, fakeResolution{resolved: true})
+	if err != nil || !acked || !reflect.DeepEqual(stream.acked, []string{"1700000000000-1"}) {
+		t.Fatalf("acked=%v err=%v stream=%v", acked, err, stream.acked)
+	}
+}
+
+func TestSourceDoesNotReportXAckZeroAsSuccess(t *testing.T) {
+	stream := &fakeStream{ackZero: true}
+	source, _ := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+	delivery := Delivery{StreamEntryID: "1700000000000-1", AdmissionID: uuid6, DispatchID: uuid2, RunID: uuid4, AttemptID: uuid5,
+		WorkerID: "worker-01", FencingGeneration: 1, PayloadSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	acked, err := source.AckResolved(context.Background(), delivery, fakeResolution{resolved: true})
+	if err != nil || acked || len(stream.acked) != 0 {
+		t.Fatalf("zero XACK acked=%v err=%v stream=%v", acked, err, stream.acked)
+	}
+}
+
+func TestAckResolutionChecksCompleteDeliveryBinding(t *testing.T) {
+	stream := &fakeStream{}
+	source, _ := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+	delivery := Delivery{StreamEntryID: "1700000000000-1", AdmissionID: uuid6, DispatchID: uuid2, RunID: uuid4, AttemptID: uuid5,
+		WorkerID: "worker-01", FencingGeneration: 7, PayloadSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+	checker := &captureResolution{resolved: true}
+	acked, err := source.AckResolved(context.Background(), delivery, checker)
+	if err != nil || !acked || checker.got != delivery {
+		t.Fatalf("acked=%v err=%v got=%+v want=%+v", acked, err, checker.got, delivery)
+	}
+	if acked, err := source.AckResolvedForWorker(context.Background(), "worker-02", delivery, checker); err == nil || acked {
+		t.Fatalf("cross-worker ack accepted=%v err=%v", acked, err)
+	}
+}
+
+func TestAckResolutionRequiresAdmissionIdentity(t *testing.T) {
+	stream := &fakeStream{}
+	source, _ := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+	delivery := Delivery{StreamEntryID: "1700000000000-1", DispatchID: uuid2, RunID: uuid4, AttemptID: uuid5,
+		WorkerID: "worker-01", FencingGeneration: 1, PayloadSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+	checker := &captureResolution{resolved: true}
+	if acked, err := source.AckResolved(context.Background(), delivery, checker); err == nil || acked || len(stream.acked) != 0 {
+		t.Fatalf("missing admission acked=%v err=%v stream=%v", acked, err, stream.acked)
+	}
+	delivery.AdmissionID = uuid6
+	if acked, err := source.AckResolved(context.Background(), delivery, checker); err != nil || !acked || checker.got != delivery {
+		t.Fatalf("valid admission acked=%v err=%v got=%+v", acked, err, checker.got)
+	}
+}
+
+func TestSourceRejectsWrongWorkerAndEmptyReadIsEOF(t *testing.T) {
+	stream := &fakeStream{entries: []StreamEntry{entry("1700000000000-1", "other", uuid2)}}
+	source, _ := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+	if _, err := source.Next(context.Background(), "worker-01"); err == nil {
+		t.Fatal("worker mismatch accepted")
+	}
+	stream.entries = nil
+	if _, err := source.Next(context.Background(), "worker-01"); !errors.Is(err, ErrEmptyRead) || errors.Is(err, io.EOF) {
+		t.Fatalf("empty read err=%v", err)
+	}
+}
+
+func validDelivery(e StreamEntry) Delivery {
+	return Delivery{StreamEntryID: e.ID, AdmissionID: e.Values[FieldAdmissionID],
+		DispatchID: e.Values[FieldDispatchID], RunID: e.Values[FieldRunID],
+		AttemptID: e.Values[FieldAttemptID], WorkerID: e.Values[FieldWorkerID], FencingGeneration: 1,
+		PayloadSHA256: e.Values[FieldPayloadSHA256]}
+}
+
+func TestSourceDiscardStale(t *testing.T) {
+	stream := &fakeStream{}
+	source, err := NewSource(stream, "crawler:dispatch:v1", "crawler-gateway-v1", "master-207", 8, time.Second, 30*time.Second)
+	if err != nil {
+		t.Fatalf("source: %v", err)
+	}
+	if err := source.DiscardStale(context.Background(), "worker-01", "1700000000000-1"); err != nil {
+		t.Fatalf("discard: %v", err)
+	}
+	if !reflect.DeepEqual(stream.acked, []string{"1700000000000-1"}) {
+		t.Fatalf("acked=%v", stream.acked)
+	}
+	for _, bad := range [][2]string{{"bad worker", "1-1"}, {"worker-01", ""}, {"", "1-1"}} {
+		if err := source.DiscardStale(context.Background(), bad[0], bad[1]); err == nil {
+			t.Fatalf("accepted invalid discard %q/%q", bad[0], bad[1])
+		}
+	}
+}

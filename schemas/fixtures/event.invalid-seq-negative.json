@@ -1,0 +1,14 @@
+{
+  "schema": "crawler.event.v1",
+  "event_id": "00000000-0000-4000-8000-000000000010",
+  "run_id": "00000000-0000-4000-8000-000000000001",
+  "attempt_id": "00000000-0000-4000-8000-000000000002",
+  "seq": -1,
+  "type": "item_succeeded",
+  "timestamp": "2026-10-23T04:00:01Z",
+  "item_key": "demo:1",
+  "spider": "demo",
+  "meta": {
+    "source": "fixture"
+  }
+}

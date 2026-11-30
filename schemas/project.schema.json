@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/project.schema.json",
+  "title": "Crawler project definition",
+  "type": "object",
+  "additionalProperties": false,
+  "allOf": [{ "$ref": "task.schema.json#/$defs/browser_session_consistency" }],
+  "required": ["name", "version", "source", "entrypoint"],
+  "properties": {
+    "name": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9._-]+$" },
+    "version": { "type": "string", "minLength": 1 },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sha256"],
+      "allOf": [
+        {
+          "if": { "required": ["kind"], "properties": { "kind": { "const": "zip" } } },
+          "then": { "required": ["artifact_id"] }
+        },
+        {
+          "if": { "required": ["kind"], "properties": { "kind": { "const": "git" } } },
+          "then": { "required": ["git_url", "ref"] }
+        }
+      ],
+      "properties": {
+        "kind": { "type": "string", "enum": ["zip", "git"] },
+        "artifact_id": { "type": "string", "minLength": 1 },
+        "git_url": { "type": "string", "format": "uri" },
+        "ref": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" }
+      }
+    },
+    "entrypoint": { "$ref": "task.schema.json#/properties/entrypoint" },
+    "worker_selector": { "$ref": "task.schema.json#/properties/worker_selector" },
+    "browser": { "$ref": "task.schema.json#/properties/browser" },
+    "metrics": { "$ref": "task.schema.json#/properties/metrics" },
+    "timeout_sec": { "$ref": "task.schema.json#/properties/timeout_sec" },
+    "max_retries": { "$ref": "task.schema.json#/properties/max_retries" },
+    "runtime_profile": { "type": "string", "minLength": 1 },
+    "browser_profile": { "type": "string", "minLength": 1 },
+    "persistent_data_root": { "type": "string" },
+    "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+  }
+}

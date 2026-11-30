@@ -1,0 +1,21 @@
+{
+  "schema": "crawler.python-https-services.v1",
+  "project_name": "crawler-platform-python-example",
+  "install_root": "/home/crawler-platform-python-example",
+  "python_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "runtime_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "services": [
+    {
+      "role": "management-https", "user": "crawlermanagement", "group": "crawlermanagement", "uid": 45004, "gid": 45004,
+      "config_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "listen_address": "127.0.0.1:18445", "write_paths": ["data/projects", "data/upload-staging"],
+      "supplementary_groups": [2000], "unit_stop_seconds": 150
+    },
+    {
+      "role": "worker-artifacts", "user": "crawlermanagement", "group": "crawlermanagement", "uid": 45004, "gid": 45004,
+      "config_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "listen_address": "127.0.0.1:18444", "write_paths": [],
+      "supplementary_groups": [2000], "unit_stop_seconds": 150
+    }
+  ]
+}

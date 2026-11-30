@@ -1,0 +1,30 @@
+schema: crawler.project-config.v1
+name: s5-local-chrome
+version: "2026.10.29.1"
+type: browser
+entrypoint:
+  mode: argv
+  # Replace the interpreter, browser binary, and profile root with the
+  # controlled values for the target Windows Worker.
+  argv:
+    - node
+    - browser_local.cjs
+    - --browser
+    - REPLACE_WITH_CONTROLLED_CHROME_BINARY
+    - --profile
+    - REPLACE_WITH_CONTROLLED_CHROME_PROFILE_ROOT
+  workdir: .
+runtime_profile: REPLACE_WITH_CONTROLLED_WINDOWS_RUNTIME_PROFILE
+browser_profile: REPLACE_WITH_CONTROLLED_CHROME_PROFILE
+worker_selector:
+  os: windows
+  arch: amd64
+  interactive: true
+  browser: chrome
+browser:
+  required: true
+  mode: headful
+  session: interactive
+timeout_sec: 30
+max_retries: 0
+tags: [s5-local, chrome, no-network]

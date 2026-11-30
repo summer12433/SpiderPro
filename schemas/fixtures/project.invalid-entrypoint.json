@@ -1,0 +1,16 @@
+{
+  "name": "fixture-crawler",
+  "version": "2026.10.23.1",
+  "source": {
+    "kind": "zip",
+    "artifact_id": "fixture-artifact-001",
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "entrypoint": {
+    "arbitrary": "must-not-pass"
+  },
+  "runtime_profile": "fixture-win2016-python-node",
+  "tags": [
+    "fixture"
+  ]
+}

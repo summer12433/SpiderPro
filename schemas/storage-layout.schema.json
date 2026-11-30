@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/storage-layout.v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "master_root",
+    "actions_executed",
+    "directories"
+  ],
+  "properties": {
+    "schema": {
+      "const": "crawler.storage-layout.v1"
+    },
+    "master_root": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "actions_executed": {
+      "const": false
+    },
+    "directories": {
+      "type": "array",
+      "minItems": 10,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "mode",
+          "ownership"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "maxLength": 280
+          },
+          "mode": {
+            "enum": [
+              "0700",
+              "0750"
+            ]
+          },
+          "ownership": {
+            "const": "operator-must-resolve-from-pinned-image"
+          }
+        }
+      }
+    }
+  }
+}

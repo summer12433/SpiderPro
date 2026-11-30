@@ -1,0 +1,194 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"crawler-platform/contracts/worker/project"
+)
+
+type ProjectInstallOptions struct {
+	BaseURL, Root, StagingRoot, VersionsFile string
+	WorkerID, GrantID, ProjectID, Digest     string
+	CertificateSHA256                        string
+	ManifestSHA256                           string
+	Client                                   *http.Client
+	Timeout                                  time.Duration
+	MaxVersions                              int
+}
+
+type ProjectInstallResult struct {
+	Status, ProjectVersionID, ArchiveSHA256, ManifestSHA256 string
+	ReceiptStatus                                           string
+	Manifest                                                project.Manifest
+	MappingUpdated, Replayed                                bool
+}
+
+// InstallProject publishes and commits the local map before reporting. A
+// failed receipt is not local rollback: safe installed bytes/map remain and
+// the same explicit grant can be retried. No archive code is executed here.
+func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstallResult, error) {
+	var result ProjectInstallResult
+	if ctx == nil || o.Client == nil || !workerIDPattern.MatchString(o.WorkerID) ||
+		!uuidPattern.MatchString(o.GrantID) || !projectIDPattern.MatchString(o.ProjectID) ||
+		!projectDigestPattern.MatchString(o.Digest) || !projectDigestPattern.MatchString(o.CertificateSHA256) {
+		return result, errors.New("WORKER_PROJECT_INSTALL_INVALID")
+	}
+	if o.ManifestSHA256 != "" && !projectDigestPattern.MatchString(o.ManifestSHA256) {
+		return result, errors.New("WORKER_PROJECT_INSTALL_INVALID")
+	}
+	if o.Timeout == 0 {
+		o.Timeout = 120 * time.Second
+	}
+	if o.Timeout < time.Second || o.Timeout > 300*time.Second {
+		return result, errors.New("WORKER_PROJECT_INSTALL_TIMEOUT_INVALID")
+	}
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	if o.MaxVersions == 0 {
+		o.MaxVersions = 100
+	}
+	if o.MaxVersions < 1 || o.MaxVersions > 1000 || privateRunRoot(o.Root) != nil ||
+		privateRunRoot(o.StagingRoot) != nil || privateRunRoot(filepath.Dir(o.VersionsFile)) != nil {
+		return result, errors.New("WORKER_PROJECT_INSTALL_PATH_INVALID")
+	}
+	for _, pair := range [][2]string{{o.Root, o.StagingRoot}, {o.Root, filepath.Dir(o.VersionsFile)}, {o.StagingRoot, filepath.Dir(o.VersionsFile)}} {
+		if _, ok := pathWithin(pair[0], pair[1]); ok {
+			return result, errors.New("WORKER_PROJECT_INSTALL_PATH_OVERLAP")
+		}
+		if _, ok := pathWithin(pair[1], pair[0]); ok {
+			return result, errors.New("WORKER_PROJECT_INSTALL_PATH_OVERLAP")
+		}
+	}
+	// Each shared resource has an exclusive lease. This bounds staging and
+	// publication even if cooperating callers accidentally use different maps
+	// or staging directories. Crash leftovers are never automatically stolen.
+	leases := []string{filepath.Join(o.Root, ".project-install.lock"), filepath.Join(o.StagingRoot, ".project-install.lock"), o.VersionsFile + ".install.lock"}
+	owned := []string{}
+	defer func() {
+		for _, name := range owned {
+			_ = os.Remove(name)
+		}
+	}()
+	for _, lease := range leases {
+		lock, err := os.OpenFile(lease, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return result, errors.New("WORKER_PROJECT_INSTALL_BUSY")
+		}
+		owned = append(owned, lease)
+		if err = lock.Close(); err != nil {
+			return result, errors.New("WORKER_PROJECT_INSTALL_LOCK_FAILED")
+		}
+	}
+	version := o.ProjectID + "@" + o.Digest
+	bindings, err := ReadProjectVersions(o.VersionsFile)
+	if err != nil {
+		return result, err
+	}
+	if old, exists := bindings[version]; exists && old != o.Digest {
+		return result, errors.New("WORKER_PROJECT_MAP_CONFLICT")
+	}
+	versions := filepath.Join(o.Root, "versions")
+	if entries, err := os.ReadDir(versions); err == nil {
+		if len(entries) >= o.MaxVersions {
+			if _, err := os.Lstat(filepath.Join(versions, o.Digest)); err != nil {
+				return result, errors.New("WORKER_PROJECT_INSTALL_QUOTA")
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return result, errors.New("WORKER_PROJECT_INSTALL_STORAGE_FAILED")
+	}
+	manifest, err := (ProjectDownloader{BaseURL: o.BaseURL, Client: o.Client, Timeout: o.Timeout,
+		StagingRoot: o.StagingRoot}).FetchAndPublish(ctx, o.Root, o.ProjectID, version, o.Digest)
+	if err != nil {
+		return result, err
+	}
+	if err = ctx.Err(); err != nil {
+		return result, err
+	}
+	if o.ManifestSHA256 != "" && manifestDigest(manifest) != o.ManifestSHA256 {
+		return result, errors.New("WORKER_PROJECT_MANIFEST_MISMATCH")
+	}
+	updated, err := writeProjectVersions(ctx, o.VersionsFile, version, o.Digest)
+	if err != nil {
+		return result, err
+	}
+	filesJSON, err := json.Marshal(manifest.Files)
+	if err != nil {
+		return result, errors.New("WORKER_PROJECT_MANIFEST_INVALID")
+	}
+	sum := sha256.Sum256(filesJSON)
+	manifestSHA := hex.EncodeToString(sum[:])
+	result = ProjectInstallResult{ProjectVersionID: version, ArchiveSHA256: o.Digest,
+		ManifestSHA256: manifestSHA, Manifest: manifest, MappingUpdated: updated}
+	replayed, err := reportProjectReceipt(ctx, o, manifestSHA)
+	if err != nil {
+		return result, err
+	}
+	result.Status, result.ReceiptStatus, result.Replayed = "INSTALLED_AND_REPORTED", "WORKER_REPORTED_ARCHIVE", replayed
+	return result, nil
+}
+
+func reportProjectReceipt(ctx context.Context, o ProjectInstallOptions, manifest string) (bool, error) {
+	base, err := url.Parse(o.BaseURL)
+	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil ||
+		base.RawQuery != "" || base.Fragment != "" {
+		return false, errors.New("WORKER_PROJECT_RECEIPT_ENDPOINT_INVALID")
+	}
+	base.Path = path.Join(base.Path, "internal", "v1", "deployments", o.GrantID, "receipt")
+	base.RawPath = ""
+	raw, _ := json.Marshal(map[string]string{"archive_sha256": o.Digest, "manifest_sha256": manifest})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base.String(), bytes.NewReader(raw))
+	if err != nil {
+		return false, errors.New("WORKER_PROJECT_RECEIPT_REQUEST_FAILED")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := *o.Client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("WORKER_PROJECT_REDIRECT_REJECTED") }
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, errors.New("WORKER_PROJECT_RECEIPT_SEND_FAILED")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != "" || resp.Uncompressed ||
+		!strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") || resp.ContentLength < 0 || resp.ContentLength > 8192 || len(resp.TransferEncoding) != 0 {
+		return false, errors.New("WORKER_PROJECT_RECEIPT_RESPONSE_INVALID")
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8193))
+	if err != nil || int64(len(data)) != resp.ContentLength || len(data) > 8192 || !jsonUnique(data) {
+		return false, errors.New("WORKER_PROJECT_RECEIPT_RESPONSE_INVALID")
+	}
+	var receipt struct {
+		GrantID, WorkerID, ProjectID, Archive, Manifest, Certificate, Status string
+		Replayed                                                             bool
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return false, errors.New("WORKER_PROJECT_RECEIPT_RESPONSE_INVALID")
+	}
+	for key, target := range map[string]*string{"grant_id": &receipt.GrantID, "worker_id": &receipt.WorkerID,
+		"project_id": &receipt.ProjectID, "archive_sha256": &receipt.Archive, "manifest_sha256": &receipt.Manifest,
+		"certificate_sha256": &receipt.Certificate, "status": &receipt.Status} {
+		if json.Unmarshal(fields[key], target) != nil {
+			return false, errors.New("WORKER_PROJECT_RECEIPT_RESPONSE_INVALID")
+		}
+	}
+	if json.Unmarshal(fields["replayed"], &receipt.Replayed) != nil || receipt.GrantID != o.GrantID ||
+		receipt.WorkerID != o.WorkerID || receipt.ProjectID != o.ProjectID || receipt.Archive != o.Digest ||
+		receipt.Manifest != manifest || receipt.Certificate != o.CertificateSHA256 || receipt.Status != "WORKER_REPORTED_ARCHIVE" {
+		return false, errors.New("WORKER_PROJECT_RECEIPT_BINDING_MISMATCH")
+	}
+	return receipt.Replayed, nil
+}

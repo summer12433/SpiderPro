@@ -1,0 +1,4 @@
+# NOT usable as-is. Provision real verifier hashes outside the repository.
+user default off
+user gateway reset on #<GATEWAY_PASSWORD_SHA256> ~crawler:* +ping +xadd +xreadgroup +xack +xgroup +xpending +xautoclaim +xrange +xlen +xtrim +xdel +client|setname
+user health reset on #<HEALTH_PASSWORD_SHA256> +ping

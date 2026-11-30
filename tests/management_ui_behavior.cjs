@@ -1,0 +1,1839 @@
+/* Executes production JS with a small DOM/fetch fixture. Not browser E2E. */
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const vm = require("node:vm");
+const { webcrypto, createHash } = require("node:crypto");
+const UI = join(__dirname, "../src/crawler_management/spiderpro");
+
+class Element {
+  constructor(tag = "div") {
+    this.tagName = tag; this.children = []; this.dataset = {}; this.events = {};
+    this._text = ""; this._value = ""; this.hidden = false; this.disabled = false;
+    this.checked = true; this.files = []; this.className = ""; this.classList = {
+      add: (...names) => { this.className = [...new Set([...this.className.split(" ").filter(Boolean), ...names])].join(" "); },
+      remove: (...names) => { this.className = this.className.split(" ").filter((n) => !names.includes(n)).join(" "); },
+      toggle: (name, force) => { if (force) this.classList.add(name); else this.classList.remove(name); },
+    };
+  }
+  set textContent(value) { this._text = String(value); this.children = []; }
+  get textContent() { return this._text + this.children.map((n) => n.textContent).join(""); }
+  set value(value) { this._value = String(value); }
+  get value() { return this._value; }
+  appendChild(node) { this.children.push(node); return node; }
+  setAttribute(name, value) { this[name] = value; }
+  removeAttribute(name) { delete this[name]; }
+  addEventListener(name, fn) { (this.events[name] ||= []).push(fn); }
+  async click() { if (!this.disabled) for (const fn of this.events.click || []) await fn(); }
+  querySelector(selector) {
+    if (selector === "tbody") return this.tBodies?.[0] || null;
+    return null;
+  }
+}
+
+function setup(handler = () => ({})) {
+  const nodes = new Map();
+  for (const match of readFileSync(join(UI, "index.html"), "utf8").matchAll(/<(\w+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
+    const node = new Element(match[1]);
+    if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
+    if (match[2].includes("data-write")) node.dataset.write = "true";
+    const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
+    if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
+    node.hidden = /\shidden\b/.test(match[2]);
+    node.className = (match[2].match(/class="([^"]+)"/) || [, ""])[1];
+    nodes.set(match[3], node);
+  }
+  const sidebarStatus = nodes.get("sidebar-status");
+  const dot = new Element("span"); dot.classList.add("status-dot"); dot.className = "status-dot";
+  Object.defineProperty(sidebarStatus, "previousElementSibling", { value: dot, configurable: true });
+  const requests = []; const timers = new Map(); let timerId = 0;
+  const context = vm.createContext({
+    document: { querySelector: () => null, getElementById: (id) => {
+      assert.ok(nodes.has(id), "Missing DOM id: " + id); return nodes.get(id);
+    }, createElement: (tag) => new Element(tag), createTextNode: (t) => { const n = new Element("#text"); n.textContent = String(t); return n; }, querySelectorAll: (selector) =>
+      selector === "[data-write]" ? [...nodes.values()].filter((n) => n.dataset.write) :
+      selector === ".nav-item" ? [...nodes.values()].filter((n) => n.dataset.page) :
+      selector === "main > .page" ? [...nodes.values()].filter((n) => n.dataset.view || n.id === "detail-section") : [] },
+    Node: Element, TextDecoder, TextEncoder, Uint8Array, AbortController, crypto: webcrypto,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    setTimeout: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
+    clearTimeout: (id) => timers.delete(id),
+    setInterval: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
+    clearInterval: (id) => timers.delete(id),
+    window: { confirm: () => true },
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      const value = await handler(url, options);
+      return { ok: !value?.errorStatus, status: value?.errorStatus || 200,
+        json: async () => value?.errorStatus ? { code: value.code } : value };
+    },
+  });
+  vm.runInContext(readFileSync(join(UI, "app.js"), "utf8"), context);
+  const run = (script) => vm.runInContext(script, context);
+  run('bearer = "synthetic-memory-only-test"; role = "operator"; updatePermissions();');
+  return { nodes, requests, timers, context, run };
+}
+
+function childrenByLabel(node, label) {
+  return node.children.flatMap((n) => [n, ...childrenByLabel(n, label)]).filter((n) => n.tagName === "button" && n.textContent === label);
+}
+
+test("write request whitelist and operator boundary execute before fetch", async () => {
+  const s = setup();
+  for (const path of ["https://example.invalid/api/v1/runs", "/internal/v1/test", "/api/v1/templates", "/api/v1/deployments/not-a-grant/revoke/extra"]) {
+    await assert.rejects(s.run(`post(${JSON.stringify(path)}, {})`));
+  }
+  await assert.rejects(s.run('request("/healthz", {method: "POST"})'));
+  await assert.rejects(s.run('request("/api/v1/runs", {method: "DELETE"})'));
+  assert.equal(s.requests.length, 0);
+  s.run('role = "viewer"; updatePermissions()');
+  assert.equal(s.nodes.get("upload-version").disabled, true);
+  await assert.rejects(s.run('post("/api/v1/runs", {})'), /操作权限/);
+});
+
+test("ambiguous run creation retry keeps key, next successful run gets new key", async () => {
+  let calls = 0;
+  const s = setup(() => { if (++calls === 1) throw new TypeError("network"); return { run_id: "r1" }; });
+  await assert.rejects(s.run('post("/api/v1/runs", {template_id:"t", worker_id:"w"})'));
+  await s.run('post("/api/v1/runs", {template_id:"t", worker_id:"w"})');
+  await s.run('post("/api/v1/runs", {template_id:"t", worker_id:"w"})');
+  const keys = s.requests.map((r) => r.options.headers["Idempotency-Key"]);
+  assert.ok(keys[0]); assert.equal(keys[0], keys[1]); assert.notEqual(keys[1], keys[2]);
+  assert.equal(s.requests[0].options.redirect, "error");
+});
+
+test("HTTP code feedback is safe and text-only, 401 removes operator controls", async () => {
+  const s = setup(() => ({ errorStatus: 401, code: "MANAGEMENT_UNAUTHENTICATED" }));
+  await s.run('request("/api/v1/me").catch(fail)');
+  assert.match(s.nodes.get("error").textContent, /HTTP 401.*MANAGEMENT_UNAUTHENTICATED/);
+  assert.equal(s.nodes.get("upload-version").disabled, true);
+  assert.doesNotMatch(s.nodes.get("error").textContent, /synthetic-memory/);
+});
+
+test("versions loaded from API have deploy/run buttons and only exact-version compatible templates", async () => {
+  const digest = "a".repeat(64);
+  const s = setup((url) => {
+    if (url.includes("/versions")) return { versions: [{ project_version_id: "demo@" + digest, archive_sha256: digest }] };
+    if (url.endsWith("/workers")) return { workers: [{ worker_id: "linux-211", online: true, status: "ACTIVE" }] };
+    return { templates: [{ template_id: "right", project_version_id: "demo@" + digest, worker_ids: ["linux-211"] },
+      { template_id: "wrong", project_version_id: "other", worker_ids: ["linux-211"] },
+      { template_id: "wrong-worker", project_version_id: "demo@" + digest, worker_ids: ["windows-103"] }] };
+  });
+  s.nodes.get("project-id").value = "demo";
+  await s.run("loadVersions()");
+  const body = s.nodes.get("versions").tBodies[0];
+  assert.equal(body.children.length, 1);
+  assert.equal(body.children[0].children.length, 7);
+  assert.ok(childrenByLabel(body, "部署").length);
+  assert.ok(childrenByLabel(body, "运行").length);
+  const select = body.children[0].children[3].children[0];
+  assert.equal(select.value, "right"); assert.doesNotMatch(select.textContent, /wrong/);
+});
+
+test("deployment polls backend receipt without removing action buttons", async () => {
+  const s = setup((url, options) => options.method === "POST" ? { grant_id: "grant-1" } :
+    { status: "WORKER_REPORTED_ARCHIVE", worker_id: "linux-211" });
+  s.context.testStatus = new Element();
+  await s.run('deployVersion({projectId:"demo", digest:"' + "a".repeat(64) + '", worker:{value:"linux-211"}, status:testStatus, epoch:versionEpoch})');
+  assert.match(s.context.testStatus.textContent, /已部署到 linux-211/);
+  assert.equal(s.requests[0].options.method, "POST");
+  assert.ok(s.requests[0].options.headers["Idempotency-Key"]);
+});
+
+test("deployment polling timeout is unconfirmed, not invented failure or success", async () => {
+  const s = setup(() => ({ status: "GRANTED" }));
+  s.context.testStatus = new Element();
+  await s.run('pollDeployment({grant:"grant-1", epoch:versionEpoch, status:testStatus, polls:39}, true)');
+  assert.match(s.context.testStatus.textContent, /尚未确认成功/);
+  assert.doesNotMatch(s.context.testStatus.textContent, /部署成功$/);
+});
+
+test("log first page and pagination use backend cursor, preserve UTF8 spanning pages, no object string", async () => {
+  const raw = Buffer.from("中文日志"); let page = 0;
+  const s = setup(() => (++page === 1 ?
+    { records: [{ seq: 0, data_base64: raw.subarray(0, 2).toString("base64") }], next_after: 0 } :
+    page === 2 ? { records: [{ seq: 1, data_base64: raw.subarray(2).toString("base64") }], next_after: 1 } :
+    { records: [], next_after: 1 }));
+  s.run('selectedRun = {run_id:"r1", attempt_id:"a1", state:"RUNNING"}; resetLogs()');
+  await s.run('loadMore("STDOUT")'); await s.run('loadMore("STDOUT")'); await s.run('loadMore("STDOUT")');
+  assert.equal(s.nodes.get("log-stdout").textContent, "中文日志");
+  assert.equal(s.nodes.get("log-stdout").dataset.after, "1");
+  assert.match(s.requests[0].url, /after=-1&limit=16/);
+  assert.match(s.requests[1].url, /after=0&limit=16/);
+  assert.match(s.nodes.get("log-status-stdout").textContent, /暂无更多/);
+});
+
+test("bad log page leaves cursor unchanged and provides retryable error", async () => {
+  const s = setup(() => ({ records: [{ seq: 0, data_base64: "aGVsbG8=" }], next_after: 99 }));
+  s.run('selectedRun = {run_id:"r1", attempt_id:"a1"}; resetLogs()');
+  await s.run('loadMore("STDERR")');
+  assert.equal(s.nodes.get("log-stderr").textContent, "");
+  assert.equal(s.nodes.get("log-stderr").dataset.after, "-1");
+  assert.match(s.nodes.get("error").textContent, /游标不匹配/);
+});
+
+test("cancel receipt is only intent; polling later shows authoritative CANCELLED", async () => {
+  let state = "RUNNING";
+  const s = setup((url, options) => {
+    if (options.method === "POST") return { status: "CANCEL_REQUESTED" };
+    if (url.includes("/logs?")) return { records: [], next_after: -1 };
+    if (url.includes("?limit=")) return { runs: [] };
+    return { run_id: "r1", attempt_id: "a1", state, cancel_requested_at: "fixture-time" };
+  });
+  await s.run('cancelRun("r1")');
+  await s.run('$("cancel-confirm-yes").dataset.runId = "r1"; $("cancel-confirm-yes").click()');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.match(s.nodes.get("detail-status").textContent, /CANCEL_REQUESTED/);
+  assert.doesNotMatch(s.nodes.get("detail-status").textContent, /状态 CANCELLED/);
+  state = "CANCELLED";
+  const poll = [...s.timers.values()].find((timer) => timer.delay === 1000);
+  assert.ok(poll); await poll.fn();
+  assert.match(s.nodes.get("detail-status").textContent, /状态 CANCELLED/);
+  assert.equal(s.nodes.get("cancel-run").hidden, true);
+});
+
+test("declining stop never sends POST and terminal runs have no stop button", async () => {
+  const s = setup(() => ({ runs: [{ run_id: "r1", state: "SUCCEEDED" }, { run_id: "r2", state: "RUNNING" }] }));
+  await s.run('cancelRun("r1")');
+  assert.equal(s.requests.length, 0);
+  assert.equal(s.nodes.get("cancel-confirm").hidden, false);
+  assert.equal(s.nodes.get("cancel-target").textContent, "r1");
+  await s.run('$("cancel-confirm-no").click()');
+  assert.equal(s.nodes.get("cancel-confirm").hidden, true);
+  await s.run("loadRuns()");
+  const rows = s.nodes.get("runs").tBodies[0].children;
+  assert.equal(childrenByLabel(rows[0], "停止").length, 0);
+  assert.ok(childrenByLabel(rows[1], "停止").length);
+});
+
+test("stop confirmation posts cancel only after explicit confirm", async () => {
+  const s = setup(() => ({ status: "CANCEL_REQUESTED" }));
+  await s.run('cancelRun("r9")');
+  assert.equal(s.requests.filter((r) => r.url.includes("/cancel")).length, 0);
+  await s.run('$("cancel-confirm-yes").dataset.runId = "r9"; $("cancel-confirm-yes").click()');
+  await new Promise((r) => setTimeout(r, 60));
+  const cancels = s.requests.filter((r) => r.url.includes("/cancel"));
+  assert.equal(cancels.length, 1);
+  assert.equal(cancels[0].options.method, "POST");
+  assert.ok(cancels[0].options.headers["Idempotency-Key"]);
+});
+
+test("template details show only existing API fields and untrusted text is not HTML", async () => {
+  const s = setup();
+  s.run('showTemplate({template_id:"<img onerror=x>", project_version_id:"v", worker_ids:["w"]})');
+  assert.equal(s.nodes.get("template-detail").tBodies[0].children.length, 3);
+  const detailBody = s.nodes.get("template-detail").tBodies[0];
+  assert.equal(detailBody.children.length, 3);
+  assert.match(detailBody.textContent, /<img onerror=x>/);
+  assert.equal(s.requests.length, 0);
+});
+
+test("ZIP upload hashes actual bytes, only publishes master then refreshes existing version list", async () => {
+  const raw = Buffer.alloc(22, 1);
+  const s = setup((url, options) => {
+    if (options.method === "POST") return { status: "MASTER_PUBLISHED" };
+    if (url.endsWith("/projects")) return { projects: [] };
+    if (url.endsWith("/workers")) return { workers: [] };
+    if (url.endsWith("/templates")) return { templates: [] };
+    return { versions: [] };
+  });
+  s.nodes.get("project-id").value = "demo";
+  s.nodes.get("project-zip").files = [{ name: "demo.zip", size: raw.length, arrayBuffer: async () => raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) }];
+  await s.run("uploadVersion()");
+  const sent = s.requests.find((r) => r.options.method === "POST");
+  assert.match(sent.options.headers["x-archive-sha256"], /^[a-f0-9]{64}$/);
+  assert.equal(sent.options.headers["Content-Type"], "application/zip");
+  assert.match(s.nodes.get("upload-status").textContent, /MASTER_PUBLISHED.*尚未部署/);
+});
+
+test("health endpoint is public GET-only and dashboard reflects alive/degraded", async () => {
+  let alive = true;
+  const s = setup(() => alive ? { status: "alive" } : { errorStatus: 503, code: "UNAVAILABLE" });
+  s.run('bearer = ""; role = ""');
+  assert.equal(await s.run("loadHealth()"), true);
+  assert.equal(s.nodes.get("stat-health").textContent, "正常");
+  assert.match(s.requests[0].url, /^\/healthz$/);
+  assert.equal(s.requests[0].options.headers.Authorization, undefined);
+  alive = false;
+  assert.equal(await s.run("loadHealth()"), false);
+  assert.equal(s.nodes.get("stat-health").textContent, "异常");
+});
+
+test("version detail uses existing version endpoint and revoke uses operator POST only", async () => {
+  const digest = "b".repeat(64);
+  const s = setup((url, options) => {
+    if (url.includes("/versions/" + digest) && !options.method) return {
+      project_version_id: "demo@" + digest, archive_sha256: digest, archive_bytes: 2048,
+      file_count: 3, total_bytes: 1024, manifest_sha256: "c".repeat(64), created_by: "alice"};
+    if (url.includes("/revoke")) return { status: "REVOKED", grant_id: "g1" };
+    return {};
+  });
+  const row = {projectId: "demo", digest, grant: "00000000-0000-4000-8000-000000000004", status: new Element()};
+  s.context.testRow = row;
+  await s.run('showVersionDetail(testRow, {project_version_id:"demo@' + digest + '", archive_sha256:"' + digest + '"})');
+  const detail = s.nodes.get("version-detail");
+  assert.equal(detail.hidden, false);
+  assert.match(s.nodes.get("version-detail-table").tBodies[0].textContent, /manifest_sha256/);
+  s.context.window.confirm = () => true;
+  await s.run('revokeDeployment(testRow)');
+  const revoke = s.requests.find((r) => r.url.includes("/revoke"));
+  assert.equal(revoke.options.method, "POST");
+  assert.ok(revoke.options.headers["Idempotency-Key"]);
+  assert.match(testStatusText(row.status), /部署已撤销/);
+});
+
+test("EVENT log stream uses the same backend cursor as STDOUT and STDERR", async () => {
+  const s = setup(() => ({ records: [{ seq: 2, data_base64: "eyJ4IjoxfQ==" }], next_after: 2 }));
+  s.run('selectedRun = {run_id:"r1", attempt_id:"a1"}; resetLogs()');
+  await s.run('loadMore("EVENT")');
+  assert.match(s.requests[0].url, /stream=EVENT/);
+  assert.equal(s.nodes.get("log-event").dataset.after, "2");
+});
+
+test("all future pages are navigable and visibly marked pending without fake controls", async () => {
+  const s = setup();
+  const pending = ["schedules", "environments", "files", "metrics", "alerts", "access", "settings"];
+  for (const page of pending) {
+    s.run(`showPage(${JSON.stringify(page)})`);
+    assert.match(s.nodes.get("page-title").textContent, /调度|环境|文件|监控|告警|权限|系统/);
+  }
+  const html = readFileSync(join(UI, "index.html"), "utf8");
+  assert.ok((html.match(/class="pending-badge"/g) || []).length >= 4);
+  assert.doesNotMatch(html, /id="create-environment"|id="send-test-message"|id="run-backup"/);
+});
+
+function testStatusText(node) {
+  return node && node.textContent || "";
+}
+
+function filesResponse(project = "demo", digest = "a".repeat(64)) {
+  return {project_id: project, archive_sha256: digest, project_version_id: project + "@" + digest,
+    file_count: 2, total_bytes: 14, manifest_sha256: "b".repeat(64), files: [
+      {path: "main.py", size: 9, sha256: createHash("sha256").update("<x>中文").digest("hex")},
+      {path: "子目录/<img onerror=x>.txt", size: 5, sha256: "d".repeat(64)}]};
+}
+
+test("viewer browses verified version files as text and filters relative paths", async () => {
+  const s = setup(() => filesResponse());
+  s.run('role = "viewer"; updatePermissions()');
+  await s.run('showVersionFiles({projectId:"demo", digest:"' + "a".repeat(64) + '"})');
+  assert.match(s.requests[0].url, /\/versions\/[a-f0-9]{64}\/files$/);
+  assert.equal(s.requests[0].options.method, undefined);
+  assert.equal(s.nodes.get("version-files").hidden, false);
+  const body = s.nodes.get("version-files-table").tBodies[0];
+  assert.equal(body.children.length, 2);
+  assert.match(body.textContent, /<img onerror=x>/);
+  assert.equal(body.children[1].children[0].children.length, 1);
+  assert.equal(body.children[1].children[0].children[0].tagName, "button");
+  assert.equal(body.children[1].children[0].children[0].children.length, 0);
+  s.run('$("version-file-filter").value = "子目录"; renderVersionFiles()');
+  assert.equal(body.children.length, 1);
+  assert.match(s.nodes.get("version-files-status").textContent, /已校验 2.*显示 1/);
+});
+
+test("file-list errors stay unverified rather than pretending an empty success", async () => {
+  const s = setup(() => ({errorStatus: 409, code: "MANAGEMENT_PROJECT_VERIFICATION_FAILED"}));
+  await assert.rejects(s.run('showVersionFiles({projectId:"demo", digest:"' + "a".repeat(64) + '"})'));
+  assert.match(s.nodes.get("version-files-status").textContent, /校验未完成/);
+  assert.doesNotMatch(s.nodes.get("version-files-status").textContent, /已校验/);
+  assert.equal(s.nodes.get("version-files-table").tBodies[0].children.length, 0);
+});
+
+test("late file response cannot reopen a closed version or replace the next selection", async () => {
+  let release;
+  const s = setup(() => new Promise((resolve) => { release = resolve; }));
+  const pending = s.run('showVersionFiles({projectId:"demo", digest:"' + "a".repeat(64) + '"})');
+  await s.nodes.get("close-version-detail").click();
+  release(filesResponse());
+  await pending;
+  assert.equal(s.nodes.get("version-detail").hidden, true);
+  assert.equal(s.nodes.get("version-files-table").tBodies[0].children.length, 0);
+  assert.equal(s.run("versionFiles"), null);
+});
+
+test("a response from another version is rejected before rendering", async () => {
+  const s = setup(() => filesResponse("other"));
+  await assert.rejects(s.run('showVersionFiles({projectId:"demo", digest:"' + "a".repeat(64) + '"})'), /格式不正确/);
+  assert.equal(s.nodes.get("version-files-table").tBodies[0].children.length, 0);
+});
+
+function previewResponse() {
+  return {project_id:"demo", archive_sha256:"a".repeat(64), project_version_id:"demo@" + "a".repeat(64),
+    path:"main.py", size:9, sha256:createHash("sha256").update("<x>中文").digest("hex"), encoding:"utf-8", text:"<x>中文"};
+}
+
+test("source preview reads actual file endpoint as text and cannot execute markup", async () => {
+  const s = setup((url) => url.includes("/file?") ? previewResponse() : filesResponse());
+  await s.run('showVersionFiles({projectId:"demo", digest:"' + "a".repeat(64) + '"})');
+  s.run('role = "viewer"; updatePermissions()');
+  const fileButton = childrenByLabel(s.nodes.get("version-files-table").tBodies[0], "main.py")[0];
+  await fileButton.click();
+  assert.match(s.requests.at(-1).url, /\/file\?path=main.py$/);
+  assert.equal(s.nodes.get("source-preview").hidden, false);
+  assert.equal(s.nodes.get("source-preview-text").textContent, "<x>中文");
+  assert.equal(s.nodes.get("source-preview-text").children.length, 0);
+  assert.match(s.nodes.get("source-preview-status").textContent, /只读.*已校验/);
+});
+
+test("closing source preview discards late contents", async () => {
+  let release;
+  const s = setup((url) => url.includes("/file?") ? new Promise((resolve) => { release=resolve; }) : filesResponse());
+  await s.run('showVersionFiles({projectId:"demo", digest:"' + "a".repeat(64) + '"})');
+  const pending=s.run("showSourcePreview(versionFiles, versionFiles.files[0])");
+  await s.nodes.get("close-source-preview").click();
+  release(previewResponse());
+  await pending;
+  assert.equal(s.nodes.get("source-preview").hidden,true);
+  assert.equal(s.nodes.get("source-preview-text").textContent,"");
+});
+
+test("binary/oversized preview errors are explicit and never reuse previous text", async () => {
+  let fail=false;
+  const s=setup((url)=> url.includes("/file?") ? fail ? {errorStatus:415,code:"MANAGEMENT_PROJECT_FILE_NOT_TEXT"} : previewResponse() : filesResponse());
+  await s.run('showVersionFiles({projectId:"demo", digest:"' + "a".repeat(64) + '"})');
+  await s.run("showSourcePreview(versionFiles,versionFiles.files[0])");
+  fail=true;
+  await assert.rejects(s.run("showSourcePreview(versionFiles,versionFiles.files[0])"));
+  assert.equal(s.nodes.get("source-preview-text").textContent,"");
+  assert.match(s.nodes.get("source-preview-status").textContent,/预览失败.*415/);
+});
+
+test("preview must bind selected file path, digest and UTF8 byte size", async () => {
+  for (const change of [{path:"other.py"},{sha256:"d".repeat(64)},{size:8},{text:"different"}]) {
+    const s=setup((url)=>url.includes("/file?")? {...previewResponse(),...change}:filesResponse());
+    await s.run('showVersionFiles({projectId:"demo", digest:"' + "a".repeat(64) + '"})');
+    await assert.rejects(s.run("showSourcePreview(versionFiles,versionFiles.files[0])"),/不匹配/);
+    assert.equal(s.nodes.get("source-preview-text").textContent,"");
+  }
+});
+
+function scheduleFixture(overrides = {}) {
+  return {
+    schedule_id: "real-crawl-int",
+    template_id: "real-crawl-linux-211",
+    project_version_id: "real-crawl@" + "a".repeat(64),
+    worker_id: "linux-211",
+    trigger_kind: "INTERVAL",
+    cron_expr: null,
+    interval_seconds: 120,
+    once_at: null,
+    timezone: "Asia/Shanghai",
+    overlap_policy: "SKIP",
+    max_retries: 2,
+    enabled: true,
+    status: "ACTIVE",
+    next_run_at: "2026-11-04T08:02:00+00:00",
+    last_outcome: null,
+    last_run_id: null,
+    last_run_state: null,
+    trigger_count: 0,
+    created_by: "alice",
+    created_at: "2026-11-04T08:00:00+00:00",
+    ...overrides,
+  };
+}
+
+test("operator creates schedule and viewer is blocked before fetch", async () => {
+  const s = setup((url, options) => {
+    if (options?.method === "POST") return scheduleFixture();
+    return { schedules: [scheduleFixture()] };
+  });
+  s.nodes.get("schedule-id").value = "real-crawl-int";
+  s.nodes.get("schedule-template").value = "real-crawl-linux-211";
+  s.nodes.get("schedule-worker").value = "linux-211";
+  s.nodes.get("schedule-kind").value = "INTERVAL";
+  s.nodes.get("schedule-expr").value = "120";
+  s.nodes.get("schedule-timezone").value = "Asia/Shanghai";
+  s.nodes.get("schedule-overlap").value = "SKIP";
+  s.nodes.get("schedule-retries").value = "2";
+  await s.run("createSchedule()");
+  const postReq = s.requests.find((r) => r.options?.method === "POST");
+  assert.equal(postReq.url, "/api/v1/schedules");
+  assert.ok(postReq.options.headers["Idempotency-Key"]);
+  assert.match(s.nodes.get("schedule-status").textContent, /已保存计划 real-crawl-int/);
+  assert.equal(s.nodes.get("schedules").tBodies[0].children.length, 1);
+  const countBefore = s.requests.length;
+  s.run('role = "viewer"; updatePermissions()');
+  assert.equal(s.nodes.get("create-schedule").disabled, true);
+  await assert.rejects(s.run("createSchedule()"), /操作权限/);
+  assert.equal(s.requests.length, countBefore);
+});
+
+test("schedule trigger handles both TRIGGERED run and SKIPPED_OVERLAP feedback", async () => {
+  let skip = false;
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/trigger")) {
+      return skip
+        ? { trigger_id: "t2", schedule_id: "real-crawl-int", outcome: "SKIPPED_OVERLAP", active_run_id: "run-active-1" }
+        : { trigger_id: "t1", schedule_id: "real-crawl-int", outcome: "TRIGGERED", run_id: "run-new-1" };
+    }
+    if (options?.method === "POST" && url.endsWith("/state")) {
+      return scheduleFixture({ enabled: false, status: "PAUSED", next_run_at: null });
+    }
+    if (url.includes("/runs")) return { runs: [] };
+    return { schedules: [scheduleFixture({ last_run_id: "run-new-1", last_run_state: "RUNNING" })] };
+  });
+  await s.run('triggerScheduleNow("real-crawl-int")');
+  assert.match(s.nodes.get("schedule-status").textContent, /已触发 Run run-new-1/);
+  skip = true;
+  await s.run('triggerScheduleNow("real-crawl-int")');
+  assert.match(s.nodes.get("schedule-status").textContent, /SKIPPED_OVERLAP.*run-active-1/);
+  await s.run('toggleScheduleState("real-crawl-int", false)');
+  assert.match(s.nodes.get("schedule-status").textContent, /已切换为 PAUSED/);
+});
+
+test("schedule detail binds schedule_id, escapes untrusted text, and discards late response on close", async () => {
+  let release;
+  const s = setup((url) => {
+    if (url.includes("/schedules/slow")) return new Promise((resolve) => { release = resolve; });
+    if (url.includes("/schedules/mismatch")) return { ...scheduleFixture({ schedule_id: "other" }), triggers: [] };
+    return {
+      ...scheduleFixture({ cron_expr: "*/5 * * * * <img onerror=x>" }),
+      triggers: [{
+        trigger_id: "t1", trigger_source: "MANUAL", outcome: "TRIGGERED",
+        scheduled_for: "2026-11-04T08:00:00Z", triggered_at: "2026-11-04T08:00:01Z",
+        run_id: "run-123", run_state: "SUCCEEDED",
+      }],
+    };
+  });
+  await s.run('showScheduleDetail("real-crawl-int")');
+  assert.equal(s.nodes.get("schedule-detail").hidden, false);
+  assert.match(s.nodes.get("schedule-detail-table").tBodies[0].textContent, /<img onerror=x>/);
+  assert.equal(s.nodes.get("schedule-triggers-table").tBodies[0].children.length, 1);
+  await assert.rejects(s.run('showScheduleDetail("mismatch")'), /不匹配/);
+  const pending = s.run('showScheduleDetail("slow")');
+  await s.nodes.get("close-schedule-detail").click();
+  release({ ...scheduleFixture({ schedule_id: "slow" }), triggers: [] });
+  await pending;
+  assert.equal(s.nodes.get("schedule-detail").hidden, true);
+  assert.equal(s.nodes.get("schedule-detail-table").tBodies[0].children.length, 0);
+});
+
+function runtimeFixture(overrides = {}) {
+  return {
+    profile_id: "linux-211-py310",
+    worker_id: "linux-211",
+    os: "linux",
+    arch: "amd64",
+    python_version: "3.10.12",
+    python_path: "/usr/bin/python3",
+    requirements_hash: null,
+    node_version: null,
+    node_path: null,
+    lock_hash: null,
+    max_concurrency: 4,
+    browser_profiles: ["linux-211-chromium"],
+    labels: ["python", "headless"],
+    profile_sha256: "e".repeat(64),
+    enabled: true,
+    status: "ACTIVE",
+    last_probe_id: null,
+    last_template_id: null,
+    last_run_id: null,
+    last_run_state: null,
+    last_exit_code: null,
+    last_failure_kind: null,
+    probe_count: 0,
+    created_by: "alice",
+    created_at: "2026-11-04T09:00:00+00:00",
+    ...overrides,
+  };
+}
+
+function browserFixture(overrides = {}) {
+  return {
+    browser_id: "linux-211-chromium",
+    worker_id: "linux-211",
+    platform: "linux",
+    kind: "chromium",
+    protocol: "cdp",
+    binary_path: "/usr/bin/chromium",
+    version: "130.0",
+    driver_path: null,
+    driver_version: null,
+    headful: false,
+    labels: ["headless"],
+    profile_sha256: "f".repeat(64),
+    created_by: "alice",
+    created_at: "2026-11-04T09:00:00+00:00",
+    ...overrides,
+  };
+}
+
+test("operator creates browser and runtime profiles and viewer is blocked before fetch", async () => {
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/browsers")) return browserFixture();
+    if (options?.method === "POST" && url.endsWith("/runtimes")) return runtimeFixture();
+    return { runtimes: [runtimeFixture()], browsers: [browserFixture()] };
+  });
+  s.nodes.get("browser-id").value = "linux-211-chromium";
+  s.nodes.get("browser-worker").value = "linux-211";
+  s.nodes.get("browser-platform").value = "linux";
+  s.nodes.get("browser-kind").value = "chromium";
+  s.nodes.get("browser-protocol").value = "cdp";
+  s.nodes.get("browser-binary").value = "/usr/bin/chromium";
+  s.nodes.get("browser-version").value = "130.0";
+  s.nodes.get("browser-headful").value = "false";
+  s.nodes.get("browser-labels").value = "headless";
+  await s.run("createBrowserProfile()");
+  assert.match(s.nodes.get("browser-status").textContent, /已保存 Browser linux-211-chromium/);
+  s.nodes.get("runtime-id").value = "linux-211-py310";
+  s.nodes.get("runtime-worker").value = "linux-211";
+  s.nodes.get("runtime-os").value = "linux";
+  s.nodes.get("runtime-arch").value = "amd64";
+  s.nodes.get("runtime-py-ver").value = "3.10.12";
+  s.nodes.get("runtime-py-path").value = "/usr/bin/python3";
+  s.nodes.get("runtime-browsers").value = "linux-211-chromium";
+  s.nodes.get("runtime-labels").value = "python,headless";
+  s.nodes.get("runtime-concurrency").value = "4";
+  await s.run("createRuntimeProfile()");
+  assert.match(s.nodes.get("runtime-status").textContent, /已保存 Runtime linux-211-py310/);
+  assert.equal(s.nodes.get("runtimes").tBodies[0].children.length, 1);
+  assert.equal(s.nodes.get("browsers").tBodies[0].children.length, 1);
+  const beforeCount = s.requests.length;
+  s.run('role = "viewer"; updatePermissions()');
+  assert.equal(s.nodes.get("create-runtime").disabled, true);
+  assert.equal(s.nodes.get("create-browser").disabled, true);
+  await assert.rejects(s.run("createRuntimeProfile()"), /操作权限/);
+  assert.equal(s.requests.length, beforeCount);
+});
+
+test("runtime probe dispatches Run, state toggle disables, and detail discards late response on close", async () => {
+  let release;
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/probe")) {
+      return { probe_id: "p1", profile_id: "linux-211-py310", template_id: "ui7-acceptance-linux-211", run_id: "run-probe-1" };
+    }
+    if (options?.method === "POST" && url.endsWith("/state")) {
+      return runtimeFixture({ enabled: false, status: "DISABLED" });
+    }
+    if (url.includes("/runtimes/slow")) return new Promise((resolve) => { release = resolve; });
+    if (url.includes("/runtimes/mismatch")) return { ...runtimeFixture({ profile_id: "other" }), probes: [] };
+    if (url.includes("/runtimes/linux-211-py310")) {
+      return {
+        ...runtimeFixture({ python_path: "/usr/bin/python3 <img onerror=x>" }),
+        probes: [{
+          probe_id: "p1", probed_at: "2026-11-04T09:01:00Z", template_id: "ui7-acceptance-linux-211",
+          worker_id: "linux-211", run_id: "run-probe-1", run_state: "SUCCEEDED", exit_code: 0, failure_kind: null,
+        }],
+      };
+    }
+    if (url.includes("/runs")) return { runs: [] };
+    return { runtimes: [runtimeFixture({ last_run_id: "run-probe-1", last_run_state: "SUCCEEDED" })], browsers: [] };
+  });
+  await s.run('probeRuntimeNow("linux-211-py310")');
+  assert.match(s.nodes.get("runtime-status").textContent, /已派发探针 Run run-probe-1/);
+  await s.run('toggleRuntimeState("linux-211-py310", false)');
+  assert.match(s.nodes.get("runtime-status").textContent, /已切换为 DISABLED/);
+  await s.run('showRuntimeDetail("linux-211-py310")');
+  assert.equal(s.nodes.get("runtime-detail").hidden, false);
+  assert.match(s.nodes.get("runtime-detail-table").tBodies[0].textContent, /<img onerror=x>/);
+  assert.equal(s.nodes.get("runtime-probes-table").tBodies[0].children.length, 1);
+  await assert.rejects(s.run('showRuntimeDetail("mismatch")'), /不匹配/);
+  const pending = s.run('showRuntimeDetail("slow")');
+  await s.nodes.get("close-runtime-detail").click();
+  release({ ...runtimeFixture({ profile_id: "slow" }), probes: [] });
+  await pending;
+  assert.equal(s.nodes.get("runtime-detail").hidden, true);
+  assert.equal(s.nodes.get("runtime-detail-table").tBodies[0].children.length, 0);
+});
+
+test("metrics page loads aggregated summary, tables, and filters by project and worker", async () => {
+  const s = setup(() => ({
+    summary: {
+      total_runs: 5, succeeded_runs: 4, failed_runs: 1, cancelled_runs: 0, timed_out_runs: 0,
+      active_runs: 0, leased_backlog_runs: 2, success_rate_pct: 80.0, avg_duration_ms: 1250,
+      online_workers: 2, total_workers: 2,
+    },
+    telemetry: {
+      requests_total: 12, requests_succeeded: 10, requests_failed: 2, requests_retried: 1,
+      items_succeeded: 10, items_failed: 2, parse_errors: 0, pipeline_errors: 0,
+      bytes_crawled: 40960, structured_runs: 3,
+    },
+    by_project: [{
+      project_id: "real-crawl", total_runs: 3, succeeded_runs: 3, failed_runs: 0,
+      cancelled_runs: 0, leased_runs: 0, requests_succeeded: 10, items_succeeded: 10, bytes_crawled: 40960,
+    }],
+    by_worker: [{
+      worker_id: "linux-211", online: true, total_runs: 5, succeeded_runs: 4,
+      failed_runs: 1, cancelled_runs: 0, leased_runs: 0, items_succeeded: 10, bytes_crawled: 40960,
+    }],
+    recent_runs: [{
+      run_id: "run-crawl-1", project_id: "real-crawl", worker_id: "linux-211", state: "SUCCEEDED",
+      duration_ms: 1250, requests_succeeded: 4, requests_failed: 0, items_succeeded: 4,
+      items_failed: 0, bytes_crawled: 16384, created_at: "2026-11-04T09:10:00Z",
+    }],
+  }));
+  s.nodes.get("metrics-project").value = "real-crawl";
+  s.nodes.get("metrics-worker").value = "linux-211";
+  await s.run("loadMetrics()");
+  assert.match(s.requests[0].url, /\/api\/v1\/metrics\?limit=100&project_id=real-crawl&worker_id=linux-211$/);
+  assert.equal(s.nodes.get("metric-runs").textContent, "5");
+  assert.equal(s.nodes.get("metric-requests").textContent, "10 / 12");
+  assert.equal(s.nodes.get("metric-items").textContent, "10");
+  assert.equal(s.nodes.get("metric-bytes").textContent, "40.0 KB");
+  assert.equal(s.nodes.get("metric-backlog").textContent, "2");
+  assert.equal(s.nodes.get("metrics-projects").tBodies[0].children.length, 1);
+  assert.equal(s.nodes.get("metrics-workers").tBodies[0].children.length, 1);
+  assert.equal(s.nodes.get("metrics-runs").tBodies[0].children.length, 1);
+});
+
+test("alerts page creates rule, evaluates FIRING event, acknowledges alert, and blocks viewer", async () => {
+  const ruleObj = {
+    rule_id: "backlog-guard", name: "LEASED Backlog Guard", condition_kind: "LEASED_BACKLOG",
+    threshold: 5, window_minutes: 60, severity: "WARNING", worker_id: null, project_id: null,
+    enabled: true, status: "ACTIVE", last_alert_status: "FIRING", last_observed_value: 23, firing_count: 1,
+  };
+  const evObj = {
+    alert_id: "00000000-0000-4000-8000-000000000099", rule_id: "backlog-guard",
+    rule_name: "LEASED Backlog Guard", condition_kind: "LEASED_BACKLOG", status: "FIRING",
+    severity: "WARNING", observed_value: 23, threshold: 5, summary: "23 >= 5 -> FIRING",
+    sample_run_id: "00000000-0000-4000-8000-000000000001", sample_worker_id: "linux-211",
+    evaluated_at: "2026-11-04T09:15:00Z", acknowledged: false,
+  };
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/rules")) return ruleObj;
+    if (options?.method === "POST" && url.endsWith("/evaluate")) return evObj;
+    if (options?.method === "POST" && url.endsWith("/ack")) return { ...evObj, acknowledged: true, ack_note: "已排查", ack_actor_id: "alice" };
+    if (options?.method === "POST" && url.endsWith("/state")) return { ...ruleObj, enabled: false, status: "DISABLED" };
+    return { rules: [ruleObj], alerts: [evObj] };
+  });
+  s.nodes.get("alert-rule-id").value = "backlog-guard";
+  s.nodes.get("alert-rule-name").value = "LEASED Backlog Guard";
+  s.nodes.get("alert-condition").value = "LEASED_BACKLOG";
+  s.nodes.get("alert-threshold").value = "5";
+  s.nodes.get("alert-window").value = "60";
+  s.nodes.get("alert-severity").value = "WARNING";
+  await s.run("createAlertRule()");
+  assert.match(s.nodes.get("alert-status").textContent, /已保存告警规则 backlog-guard/);
+  await s.run('evaluateAlertRuleNow("backlog-guard")');
+  assert.match(s.nodes.get("alert-status").textContent, /FIRING.*观测值 23/);
+  s.nodes.get("alert-ack-note").value = "已排查";
+  await s.run('acknowledgeAlertNow("00000000-0000-4000-8000-000000000099")');
+  assert.match(s.nodes.get("alert-status").textContent, /已确认告警.*已排查/);
+  await s.run('toggleAlertRuleState("backlog-guard", false)');
+  assert.match(s.nodes.get("alert-status").textContent, /已切换为 DISABLED/);
+  const beforeCount = s.requests.length;
+  s.run('role = "viewer"; updatePermissions()');
+  assert.equal(s.nodes.get("create-alert-rule").disabled, true);
+  await assert.rejects(s.run("createAlertRule()"), /操作权限/);
+  assert.equal(s.requests.length, beforeCount);
+});
+
+test("managed files page creates data file, archives run output, and verifies SHA-256 on preview", async () => {
+  const fileId = "00000000-0000-4000-8000-000000000077";
+  const content = "<script>not-html</script>\nhttps://example.com\n";
+  const sha = createHash("sha256").update(content).digest("hex");
+  const fileRow = {
+    file_id: fileId, namespace: "PROJECT_DATA", project_id: "real-crawl", run_id: null,
+    relative_path: "data/seeds.txt", content_type: "text/plain", size_bytes: Buffer.byteLength(content),
+    content_sha256: sha, retention_days: 30, archived: false, status: "ACTIVE",
+  };
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/archive")) {
+      return { ...fileRow, namespace: "RUN_OUTPUT", relative_path: "runs/r1/report.json", size_bytes: 128 };
+    }
+    if (options?.method === "POST" && url === "/api/v1/files") return fileRow;
+    if (url.endsWith("/files/" + fileId)) return { ...fileRow, content_text: content };
+    return { files: [fileRow], quotas: [{ project_id: "real-crawl", active_files: 1, max_files: 64, used_bytes: fileRow.size_bytes, quota_bytes: 1048576 }] };
+  });
+  s.nodes.get("managed-file-project").value = "real-crawl";
+  s.nodes.get("managed-file-path").value = "data/seeds.txt";
+  s.nodes.get("managed-file-content").value = content;
+  await s.run("createManagedFile()");
+  assert.match(s.nodes.get("managed-file-status").textContent, /已保存受管文件 data\/seeds\.txt/);
+  s.nodes.get("managed-file-run").value = "00000000-0000-4000-8000-000000000001";
+  await s.run("archiveRunOutputNow()");
+  assert.match(s.nodes.get("managed-file-status").textContent, /已归档运行输出/);
+  s.context.testManagedFile = fileRow;
+  await s.run("showManagedFilePreview(testManagedFile)");
+  assert.equal(s.nodes.get("managed-file-preview").hidden, false);
+  assert.equal(s.nodes.get("managed-file-preview-text").textContent, content);
+  assert.match(s.nodes.get("managed-file-preview-status").textContent, /已校验 SHA-256/);
+});
+
+test("access page creates ACL policy, checks access, and system update checks GitHub release", async () => {
+  const polRow = {
+    policy_id: "viewer-read-crawl", subject_actor_id: "ops-viewer", subject_role: "viewer",
+    resource_kind: "project", resource_id: "real-crawl", permission: "read",
+    effect: "ALLOW", enabled: true, status: "ACTIVE", created_by: "alice",
+  };
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/policies")) return polRow;
+    if (options?.method === "POST" && url.endsWith("/check")) {
+      return { allowed: true, reason: "EXPLICIT_ALLOW", matched_policy_id: "viewer-read-crawl" };
+    }
+    if (options?.method === "POST" && url.endsWith("/settings/check-update")) {
+      return {
+        current_version: "v1.0.0",
+        latest_version: "v1.2.0",
+        github_repo: "demo-org/crawler-monitor",
+        has_update: true,
+        release_notes: "Non-destructive upgrade release",
+        upgrade_command: "sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo demo-org/crawler-monitor --version v1.2.0",
+      };
+    }
+    if (url.includes("/access")) return { principals: [{ actor_id: "alice", role: "operator" }], policies: [polRow] };
+    return {};
+  });
+  s.nodes.get("acl-policy-id").value = "viewer-read-crawl";
+  s.nodes.get("acl-actor-id").value = "ops-viewer";
+  s.nodes.get("acl-resource-id").value = "real-crawl";
+  await s.run("createAccessPolicy()");
+  assert.match(s.nodes.get("access-status").textContent, /已保存策略 viewer-read-crawl/);
+  await s.run("checkAccessPolicyNow()");
+  assert.match(s.nodes.get("access-status").textContent, /ALLOWED.*EXPLICIT_ALLOW/);
+  s.nodes.get("tp-update-repo-input").value = "demo-org/crawler-monitor";
+  await s.nodes.get("tp-check-update-btn").click();
+  assert.match(s.nodes.get("tp-check-update-status").textContent, /发现新版本 v1\.2\.0/);
+  assert.match(s.nodes.get("tp-update-cmd-preview").textContent, /upgrade-master\.sh --repo demo-org\/crawler-monitor --version v1\.2\.0/);
+});
+
+test("settings page loads health/capacity/certificates, creates checkpoint, registers release, and transitions stage", async () => {
+  const cpRow = {
+    checkpoint_id: "cp-20261104", checkpoint_kind: "BACKUP_MANIFEST", schema_version: 27,
+    rollback_ref: "/home/crawler-platform-master/deploy", retention_days: 30,
+    manifest_sha256: "b".repeat(64), created_at: "2026-11-04T10:15:00Z",
+  };
+  const relRow = {
+    release_id: "agent-211-r1", component: "worker-agent", os: "linux", worker_id: "linux-211",
+    version: "2026.11.03", binary_sha256: "c".repeat(64),
+    rollback_ref: "/home/crawler-platform-worker/deploy", stage: "STAGED", last_note: null,
+  };
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/checkpoints")) return cpRow;
+    if (options?.method === "POST" && url.endsWith("/releases")) return relRow;
+    if (options?.method === "POST" && url.endsWith("/stage")) {
+      return { ...relRow, stage: "ACTIVE", last_note: "线上已激活" };
+    }
+    return {
+      health: { postgres_major: 17, schema_version: 27, total_workers: 2, online_workers: 2, valid_certificates: 2, revoked_certificates: 0 },
+      capacity: { projects_count: 5, project_versions_count: 14, deployments_count: 8, runs_count: 49, schedules_count: 2, runtimes_count: 3, browsers_count: 2, alert_rules_count: 3, alert_events_count: 3, access_policies_count: 2, managed_files_count: 2, managed_files_bytes: 1677, notification_channels_count: 1 },
+      certificates: [{ worker_id: "linux-211", certificate_sha256: "a".repeat(64), not_before: "2026-10-31T00:00:00Z", not_after: "2027-10-31T00:00:00Z", revoked_at: null, status: "VALID" }],
+      checkpoints: [cpRow],
+      releases: [relRow],
+    };
+  });
+  s.nodes.get("checkpoint-id").value = "cp-20261104";
+  s.nodes.get("checkpoint-ref").value = "/home/crawler-platform-master/deploy";
+  await s.run("createSystemCheckpoint()");
+  assert.match(s.nodes.get("checkpoint-status").textContent, /已创建检查点 cp-20261104/);
+  s.nodes.get("release-id").value = "agent-211-r1";
+  s.nodes.get("release-version").value = "2026.11.03";
+  s.nodes.get("release-sha256").value = "c".repeat(64);
+  s.nodes.get("release-rollback-ref").value = "/home/crawler-platform-worker/deploy";
+  s.nodes.get("release-stage").value = "STAGED";
+  await s.run("createAgentRelease()");
+  assert.match(s.nodes.get("release-status").textContent, /已登记版本 agent-211-r1/);
+  s.nodes.get("release-note").value = "线上已激活";
+  await s.run('changeReleaseStageNow("agent-211-r1", "ACTIVE")');
+  assert.match(s.nodes.get("release-status").textContent, /已切换为 ACTIVE.*线上已激活/);
+  assert.equal(s.nodes.get("settings-certificates").tBodies[0].children.length, 1);
+  assert.equal(s.nodes.get("settings-checkpoints").tBodies[0].children.length, 1);
+  assert.equal(s.nodes.get("settings-releases").tBodies[0].children.length, 1);
+});
+
+test("trusted template catalog, due schedule sweep, expired lease reconcile, and unified audit work end-to-end", async () => {
+  const verSha = "e".repeat(64);
+  const tplRow = {
+    template_id: "real-crawl-207-dyn",
+    source: "TRUSTED_CATALOG",
+    project_version_id: "real-crawl@" + verSha,
+    runtime_profile_id: "linux-207-py310",
+    worker_id: "linux-207",
+    worker_ids: ["linux-207"],
+    interpreter_path: "/usr/bin/python3",
+    script_path: "main.py",
+    workdir: ".",
+    timeout_sec: 120,
+    enabled: true,
+    last_note: "初始登记",
+  };
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/templates/catalog")) return tplRow;
+    if (options?.method === "POST" && url.includes("/templates/catalog/") && url.endsWith("/state")) {
+      return { ...tplRow, enabled: false, last_note: "临时停用" };
+    }
+    if (options?.method === "POST" && url.endsWith("/schedules/due/run")) {
+      return { swept_count: 2, triggered_count: 1, skipped_overlap_count: 1, triggers: [] };
+    }
+    if (options?.method === "POST" && url.endsWith("/runs/reconcile-expired")) {
+      return { reconciled_count: 3, min_expired_seconds: 300, reconciled_runs: [] };
+    }
+    if (url.includes("/templates/catalog")) {
+      return { templates: [tplRow], catalog_count: 1, static_count: 1 };
+    }
+    if (url.endsWith("/templates")) {
+      return { templates: [{ template_id: tplRow.template_id, project_version_id: tplRow.project_version_id, worker_ids: ["linux-207"] }] };
+    }
+    if (url.includes("/workers/overview")) {
+      return { workers: [{ worker_id: "linux-207", status: "ACTIVE", online: true, trust_domain: "crawler.internal", heartbeat_age_seconds: 5, valid_certificates: 1, cert_not_after: "2027-02-02T00:00:00Z", runtime_profiles: ["linux-207-py310"], browser_profiles: ["linux-207-chromium"], deployed_versions_count: 3, succeeded_runs: 9, failed_runs: 2, cancelled_runs: 1, active_runs: 0 }] };
+    }
+    if (url.endsWith("/workers")) {
+      return { workers: [{ worker_id: "linux-207", status: "ACTIVE", online: true }] };
+    }
+    if (url.includes("/audit/unified")) {
+      return { events: [{ occurred_at: "2026-11-05T00:00:00Z", module: "OPERATIONS", actor_kind: "operator", actor_id: "alice", action: "template.catalog.created", resource_id: "real-crawl-207-dyn", outcome: "accepted", worker_id: null }] };
+    }
+    if (url.includes("/audit")) return { events: [] };
+    if (url.includes("/schedules")) return { schedules: [] };
+    return { runs: [] };
+  });
+  s.nodes.get("catalog-template-id").value = "real-crawl-207-dyn";
+  s.nodes.get("catalog-version-id").value = "real-crawl@" + verSha;
+  s.nodes.get("catalog-runtime-id").value = "linux-207-py310";
+  s.nodes.get("catalog-script-path").value = "main.py";
+  await s.run("createCatalogTemplate()");
+  assert.match(s.nodes.get("catalog-template-status").textContent, /已登记可信模板 real-crawl-207-dyn/);
+  assert.equal(s.nodes.get("template-catalog").tBodies[0].children.length, 1);
+  s.nodes.get("catalog-note").value = "临时停用";
+  await s.run('toggleCatalogTemplateState("real-crawl-207-dyn", false)');
+  assert.match(s.nodes.get("catalog-template-status").textContent, /已切换为 DISABLED/);
+  await s.run("runDueSchedulesNow()");
+  assert.match(s.nodes.get("schedule-status").textContent, /扫描 2 个.*触发 1 个.*跳过重叠 1 个/);
+  await s.run("reconcileExpiredRunsNow()");
+  assert.match(s.nodes.get("reconcile-runs-status").textContent, /已核证收敛 3 条过期 LEASED/);
+  await s.run("loadWorkers()");
+  assert.equal(s.nodes.get("workers-overview").tBodies[0].children.length, 1);
+  await s.run("loadAudit()");
+  assert.equal(s.nodes.get("audit-unified").tBodies[0].children.length, 1);
+});
+
+test("worker state toggle, project version pointers, multi-step workflows, automation tick, and log export work end-to-end", async () => {
+  const verSha = "f".repeat(64);
+  const wfRow = {
+    workflow_id: "wf-3nodes",
+    name: "三节点串联工作流",
+    steps_json: [
+      { step_index: 0, step_name: "step1", template_id: "dyn-crawl-207", worker_id: "linux-207" },
+      { step_index: 1, step_name: "step2", template_id: "dyn-crawl-211", worker_id: "linux-211" },
+    ],
+    enabled: true,
+    created_by: "alice",
+  };
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.includes("/workers/") && url.endsWith("/state")) {
+      return { worker_id: "linux-207", status: "DISABLED", note: "临时停用维护" };
+    }
+    if (options?.method === "POST" && url.includes("/pointers")) {
+      return { pointer_id: "p1", project_id: "real-crawl", pointer_tag: "production", project_version_id: "real-crawl@" + verSha, note: "升版生产", updated_by: "alice", pointed_at: "2026-11-05T05:00:00Z" };
+    }
+    if (options?.method === "POST" && url.endsWith("/workflows")) return wfRow;
+    if (options?.method === "POST" && url.includes("/workflows/") && url.endsWith("/trigger")) {
+      return { workflow_id: "wf-3nodes", workflow_run_id: "00000000-0000-4000-8000-000000000099", step_index: 0, total_steps: 2, step_name: "step1", run_id: "00000000-0000-4000-8000-000000000088", status: "DISPATCHED" };
+    }
+    if (options?.method === "POST" && url.endsWith("/schedules/automation/tick")) {
+      return { due_sweep: { triggered_count: 2 }, retried_count: 1, expired_reconcile: { reconciled_count: 0 } };
+    }
+    if (url.includes("/pointers")) {
+      return { project_id: "real-crawl", current_pointers: [{ pointer_tag: "production", project_version_id: "real-crawl@" + verSha, note: "升版生产", updated_by: "alice", pointed_at: "2026-11-05T05:00:00Z" }], history: [] };
+    }
+    if (url.includes("/workflows")) {
+      return { workflows: [wfRow], step_runs: [{ workflow_run_id: "00000000-0000-4000-8000-000000000099", workflow_id: "wf-3nodes", step_index: 0, step_name: "step1", template_id: "dyn-crawl-207", worker_id: "linux-207", run_id: "00000000-0000-4000-8000-000000000088", run_state: "SUCCEEDED", trigger_source: "MANUAL" }] };
+    }
+    if (url.includes("/workers/overview")) {
+      return { workers: [{ worker_id: "linux-207", status: "DISABLED", online: true }] };
+    }
+    if (url.endsWith("/workers")) return { workers: [{ worker_id: "linux-207", status: "DISABLED", online: true }] };
+    if (url.includes("/schedules")) return { schedules: [] };
+    return { runs: [] };
+  });
+  s.nodes.get("worker-state-note").value = "临时停用维护";
+  await s.run('toggleWorkerStateNow("linux-207", "DISABLED")');
+  assert.match(s.nodes.get("worker-state-status").textContent, /已切换为 DISABLED/);
+  s.nodes.get("pointer-version-id").value = "real-crawl@" + verSha;
+  s.nodes.get("pointer-tag").value = "production";
+  s.nodes.get("pointer-note").value = "升版生产";
+  await s.run("saveProjectPointerNow()");
+  assert.match(s.nodes.get("project-pointer-status").textContent, /已将 real-crawl \[production\] 指向/);
+  assert.equal(s.nodes.get("project-pointers").tBodies[0].children.length, 1);
+  s.nodes.get("workflow-id").value = "wf-3nodes";
+  s.nodes.get("workflow-name").value = "三节点串联工作流";
+  s.nodes.get("workflow-steps-spec").value = "step1:dyn-crawl-207:linux-207,step2:dyn-crawl-211:linux-211";
+  await s.run("createWorkflowNow()");
+  assert.match(s.nodes.get("workflow-status").textContent, /已保存工作流 wf-3nodes · 共 2 步/);
+  await s.run('triggerWorkflowNow("wf-3nodes", null)');
+  assert.match(s.nodes.get("workflow-status").textContent, /已派发 Step 1\/2/);
+  await s.run("runAutomationTickNow()");
+  assert.match(s.nodes.get("schedule-status").textContent, /到期触发 2 · 失败重试 1 · 过期回收 0/);
+  s.run('selectedRun = {run_id: "00000000-0000-4000-8000-000000000088"}; $("log-stdout").textContent = "hello-out"; exportRunLogsNow()');
+  assert.match(s.nodes.get("detail-status").textContent, /已生成导出日志摘要.*共 9 字符/);
+});
+
+test("online source edit publication, template env_vars, expired file purge, and signed audit export work end-to-end", async () => {
+  const baseSha = "a".repeat(64);
+  const newSha = "b".repeat(64);
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/versions/from-edits")) {
+      return { project_id: "real-crawl", project_version_id: "real-crawl@" + newSha, archive_sha256: newSha, file_count: 2, replayed: false };
+    }
+    if (options?.method === "POST" && url.endsWith("/files/purge-expired")) {
+      return { purged_count: 2, include_due_within_days: 0, purged_files: [] };
+    }
+    if (options?.method === "POST" && url.endsWith("/audit/export")) {
+      return { export_id: "e1", module: "ALL", event_count: 15, manifest_sha256: "c".repeat(64), events: [] };
+    }
+    if (options?.method === "POST" && url.endsWith("/templates/catalog")) {
+      const sent = JSON.parse(options.body);
+      return { template_id: sent.template_id, source: "TRUSTED_CATALOG", project_version_id: sent.project_version_id, runtime_profile_id: sent.runtime_profile_id, worker_id: "linux-207", worker_ids: ["linux-207"], interpreter_path: "/usr/bin/python3", script_path: sent.script_path, workdir: ".", timeout_sec: 120, env_vars: sent.env_vars, enabled: true };
+    }
+    if (url.endsWith("/projects")) return { projects: [] };
+    if (url.endsWith("/workers")) return { workers: [] };
+    if (url.endsWith("/templates")) return { templates: [] };
+    if (url.includes("/files")) return { files: [], quotas: [] };
+    return { versions: [] };
+  });
+  s.nodes.get("project-id").value = "real-crawl";
+  s.nodes.get("edit-base-sha").value = baseSha;
+  s.nodes.get("edit-file-path").value = "main.py";
+  s.nodes.get("edit-file-content").value = "print('edited-online')\n";
+  await s.run("publishEditedVersionNow()");
+  assert.match(s.nodes.get("edit-version-status").textContent, /已发布新不可变版本 real-crawl@/);
+  s.nodes.get("catalog-template-id").value = "env-tpl-207";
+  s.nodes.get("catalog-version-id").value = "real-crawl@" + newSha;
+  s.nodes.get("catalog-runtime-id").value = "linux-207-py310";
+  s.nodes.get("catalog-script-path").value = "main.py";
+  s.nodes.get("catalog-env-spec").value = "CRAWL_MODE=prod,BATCH_SIZE=20";
+  const createdTpl = await s.run("createCatalogTemplate()");
+  assert.deepEqual(createdTpl.env_vars, { CRAWL_MODE: "prod", BATCH_SIZE: "20" });
+  await s.run("purgeExpiredFilesNow()");
+  assert.match(s.nodes.get("managed-file-status").textContent, /已归档释放 2 个到期受管文件/);
+  await s.run("exportUnifiedAuditNow()");
+  assert.match(s.nodes.get("audit-export-status").textContent, /已导出 15 条审计 · Manifest SHA/);
+});
+test("runtime provisioning and credential rotation render controlled results", async () => {
+  const sha = "d".repeat(64);
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/provision")) {
+      const sent = JSON.parse(options.body);
+      return { profile_id: "linux-207-py310", worker_id: "linux-207", provision_kind: sent.provision_kind, spec_sha256: sha, template_id: "dyn-crawl-207", run_id: "00000000-0000-4000-8000-000000000031", replayed: false };
+    }
+    if (options?.method === "POST" && url.endsWith("/credentials/rotate")) {
+      const sent = JSON.parse(options.body);
+      return { subject_actor_id: sent.subject_actor_id, subject_role: sent.subject_role, tenant_scope: sent.tenant_scope, verifier_sha256: sent.verifier_sha256, ttl_days: sent.ttl_days, note: sent.note, replayed: false };
+    }
+    if (url.includes("/environments")) {
+      return { runtimes: [{ profile_id: "linux-207-py310", worker_id: "linux-207", os: "linux", arch: "amd64", python_version: "3.10", python_path: "/usr/bin/python3", enabled: true, status: "ACTIVE", max_concurrency: 4, browser_profiles: [], labels: [] }], browsers: [], provisions: [{ requested_at: "2026-11-05T06:00:00Z", profile_id: "linux-207-py310", worker_id: "linux-207", worker_id_display: "linux-207", provision_kind: "VENV_SYNC", spec_sha256: sha, template_id: "dyn-crawl-207", run_id: "00000000-0000-4000-8000-000000000031", run_state: "SUCCEEDED" }] };
+    }
+    if (url.includes("/access")) return { principals: [], policies: [], rotations: [{ rotated_at: "2026-11-05T06:01:00Z", subject_actor_id: "ops-viewer", subject_role: "viewer", tenant_scope: "tenant-a", verifier_sha256: sha, ttl_days: 90, note: "hash only", actor_id: "alice" }] };
+    if (url.endsWith("/workers")) return { workers: [] };
+    if (url.includes("/runs?limit=")) return { runs: [] };
+    return {};
+  });
+  await s.run("loadEnvironments()");
+  assert.equal(s.nodes.get("runtime-provisions").tBodies[0].children.length, 1);
+  s.nodes.get("provision-runtime").value = "linux-207-py310";
+  s.nodes.get("provision-kind").value = "VENV_SYNC";
+  s.nodes.get("provision-spec").value = "requests==2.32.3";
+  const built = await s.run("provisionRuntimeNow()");
+  assert.equal(built.provision_kind, "VENV_SYNC");
+  assert.match(s.nodes.get("provision-status").textContent, /已下发 VENV_SYNC/);
+  await s.run("loadAccess()");
+  assert.equal(s.nodes.get("credential-rotations").tBodies[0].children.length, 1);
+  s.nodes.get("cred-actor-id").value = "ops-viewer";
+  s.nodes.get("cred-role").value = "viewer";
+  s.nodes.get("cred-tenant").value = "tenant-a";
+  s.nodes.get("cred-sha256").value = sha;
+  s.nodes.get("cred-ttl").value = "90";
+  s.nodes.get("cred-note").value = "hash only";
+  const rotated = await s.run("rotateCredentialNow()");
+  assert.equal(rotated.verifier_sha256, sha);
+  assert.match(s.nodes.get("credential-status").textContent, /已登记轮换 ops-viewer@tenant-a/);
+});
+
+test("worker disk probing and runtime install options derive D drive or /home defaults and allow custom paths", async () => {
+  const diskRowWin = {
+    report_id: "dr-1",
+    worker_id: "windows-103",
+    os: "windows",
+    disks: [{ name: "C:", preferred: false }, { name: "D:", preferred: true }],
+    disks_json: [{ name: "C:", preferred: false }, { name: "D:", preferred: true }],
+    default_root: "D:\\CrawlerEnvs",
+    reported_at: "2026-11-05T09:00:00Z",
+  };
+  const optRow = {
+    option_id: "opt-1",
+    worker_id: "windows-103",
+    os: "windows",
+    source_mode: "MASTER_STAGE",
+    source_ref: "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda",
+    install_root: "D:\\CrawlerEnvs",
+    root_source: "DEFAULT",
+    download_status: "STAGED_PLAN_ONLY",
+    actor_id: "alice",
+    created_at: "2026-11-05T09:01:00Z",
+  };
+  const s = setup((url, options) => {
+    if (url.endsWith("/environments/workers/windows-103/disks")) return diskRowWin;
+    if (options?.method === "POST" && url.endsWith("/environments/install-options")) {
+      const sent = JSON.parse(options.body);
+      return { ...optRow, source_mode: sent.source_mode, source_ref: sent.source_ref, install_root: sent.install_root || "D:\\CrawlerEnvs" };
+    }
+    if (url.includes("/environments")) {
+      return { runtimes: [], browsers: [], provisions: [], disk_reports: [diskRowWin], install_options: [optRow] };
+    }
+    return {};
+  });
+  s.nodes.get("install-option-worker").value = "windows-103";
+  const probed = await s.run("queryWorkerDisksNow()");
+  assert.equal(probed.default_root, "D:\\CrawlerEnvs");
+  assert.equal(s.nodes.get("install-root-path").value, "D:\\CrawlerEnvs");
+  await s.run("reportWorkerDisksNow()");
+  assert.match(s.nodes.get("install-option-status").textContent, /默认安装地址 D:\\CrawlerEnvs/);
+  s.nodes.get("install-source-mode").value = "MASTER_STAGE";
+  s.nodes.get("install-source-ref").value = "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda";
+  s.nodes.get("install-root-path").value = "";
+  const saved = await s.run("saveRuntimeInstallOptionNow()");
+  assert.equal(saved.install_root, "D:\\CrawlerEnvs");
+  assert.equal(s.nodes.get("worker-disk-reports").tBodies[0].children.length, 1);
+  assert.equal(s.nodes.get("runtime-install-options").tBodies[0].children.length, 1);
+});
+
+test("Master server clock syncs from /healthz and formats ugly ISO timestamps into clean YYYY-MM-DD HH:MM:SS", async () => {
+  const s = setup((url) => {
+    if (url === "/healthz") {
+      return {
+        status: "alive",
+        server_time: "2026-11-05 18:10:00",
+        server_timezone: "CST",
+        server_utc_offset_seconds: 28800,
+      };
+    }
+    if (url.includes("/runs")) {
+      return {
+        runs: [{
+          run_id: "00000000-0000-4000-8000-000000000091",
+          state: "SUCCEEDED",
+          worker_id: "linux-207",
+          project_version_id: "real-crawl@" + "a".repeat(64),
+          created_at: "2026-11-05T08:40:51.907851+00:00",
+        }],
+      };
+    }
+    return {};
+  });
+  await s.run("loadHealth()");
+  assert.equal(s.nodes.get("server-clock").textContent, "Master 2026-11-05 18:10:00 (CST)");
+  await s.run("loadRuns()");
+  assert.equal(s.run('formatMasterTime("2026-11-05T08:40:51.907851+00:00")'), "2026-11-05 16:40:51");
+  assert.match(s.nodes.get("runs").tBodies[0].children[0].textContent, /2026-11-05 16:40:51/);
+  assert.doesNotMatch(s.nodes.get("runs").tBodies[0].children[0].textContent, /907851\+00:00/);
+});
+
+test("table pagination slices >20 rows into pages and navigates next/previous/last", async () => {
+  const manyRuns = Array.from({ length: 25 }, (_, i) => ({
+    run_id: "00000000-0000-4000-8000-" + String(i + 1).padStart(12, "0"),
+    state: "SUCCEEDED",
+    worker_id: "linux-207",
+    project_version_id: "real-crawl@" + "a".repeat(64),
+    created_at: "2026-11-05T08:00:00Z",
+  }));
+  const s = setup((url) => {
+    if (url.includes("/runs")) return { runs: manyRuns };
+    return {};
+  });
+  await s.run("loadRuns()");
+  assert.equal(s.nodes.get("runs").tBodies[0].children.length, 10);
+  assert.equal(s.nodes.get("log-runs").tBodies[0].children.length, 10);
+  assert.match(s.nodes.get("runs-pager").textContent, /显示第 1–10 条 \/ 共 25 条 · 第 1\/3 页/);
+  const nextBtn = childrenByLabel(s.nodes.get("runs-pager"), "下一页")[0];
+  await nextBtn.click();
+  assert.equal(s.nodes.get("runs").tBodies[0].children.length, 10);
+  assert.match(s.nodes.get("runs-pager").textContent, /显示第 11–20 条 \/ 共 25 条 · 第 2\/3 页/);
+  const lastBtn = childrenByLabel(s.nodes.get("runs-pager"), "尾页")[0];
+  await lastBtn.click();
+  assert.equal(s.nodes.get("runs").tBodies[0].children.length, 5);
+  assert.match(s.nodes.get("runs-pager").textContent, /显示第 21–25 条 \/ 共 25 条 · 第 3\/3 页/);
+});
+
+test("ephemeral runtime environment create/verify and cleanup lifecycle work end-to-end", async () => {
+  const optId = "00000000-0000-4000-8000-000000000081";
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/lifecycle")) {
+      const sent = JSON.parse(options.body);
+      return {
+        lifecycle_id: "lc-1",
+        option_id: optId,
+        worker_id: "windows-103",
+        os: "windows",
+        action_kind: sent.action_kind,
+        env_name: sent.env_name,
+        target_env_path: "D:\\CrawlerEnvs\\" + sent.env_name,
+        run_id: "00000000-0000-4000-8000-000000000099",
+      };
+    }
+    if (url.includes("/environments")) {
+      return {
+        runtimes: [],
+        browsers: [],
+        provisions: [],
+        disk_reports: [],
+        install_options: [{ option_id: optId, worker_id: "windows-103", os: "windows", source_mode: "MASTER_STAGE", source_ref: "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda", install_root: "D:\\CrawlerEnvs", root_source: "DEFAULT", download_status: "STAGED_PLAN_ONLY", actor_id: "alice", created_at: "2026-11-05T10:00:00Z" }],
+        lifecycle_runs: [{ lifecycle_id: "lc-1", option_id: optId, worker_id: "windows-103", os: "windows", action_kind: "CREATE_VERIFY", env_name: "ephemeral-verify-env", target_env_path: "D:\\CrawlerEnvs\\ephemeral-verify-env", run_id: "00000000-0000-4000-8000-000000000099", run_state: "SUCCEEDED", executed_at: "2026-11-05T10:01:00Z" }],
+      };
+    }
+    if (url.includes("/runs")) return { runs: [] };
+    return {};
+  });
+  await s.run("loadEnvironments()");
+  s.nodes.get("lifecycle-option-id").value = optId;
+  s.nodes.get("lifecycle-env-name").value = "ephemeral-verify-env";
+  const created = await s.run('executeRuntimeEnvLifecycleNow("CREATE_VERIFY")');
+  assert.equal(created.action_kind, "CREATE_VERIFY");
+  assert.match(s.nodes.get("env-lifecycle-status").textContent, /CREATE_VERIFY .* D:\\CrawlerEnvs\\ephemeral-verify-env/);
+  const cleaned = await s.run('executeRuntimeEnvLifecycleNow("CLEANUP_REMOVE")');
+  assert.equal(cleaned.action_kind, "CLEANUP_REMOVE");
+  assert.match(s.nodes.get("env-lifecycle-status").textContent, /CLEANUP_REMOVE .* D:\\CrawlerEnvs\\ephemeral-verify-env/);
+});
+
+test("unattended patrol daemon configuration and full-stack patrol execution work end-to-end", async () => {
+  const cfgRow = {
+    config_id: "cfg-1",
+    enabled: true,
+    interval_seconds: 30,
+    advance_workflows: true,
+    evaluate_alerts: true,
+    purge_expired_files: true,
+    note: "线上无人值守全栈自动巡检",
+  };
+  const runRow = {
+    patrol_id: "pt-1",
+    trigger_mode: "DAEMON_AUTO",
+    due_triggered_count: 2,
+    retried_count: 0,
+    workflows_advanced_count: 1,
+    alerts_evaluated_count: 3,
+    files_purged_count: 1,
+    expired_reconciled_count: 0,
+    actor_id: "alice",
+    patrolled_at: "2026-11-05T12:00:00Z",
+  };
+  const s = setup((url, options) => {
+    if (options?.method === "POST" && url.endsWith("/schedules/unattended/config")) return cfgRow;
+    if (options?.method === "POST" && url.endsWith("/schedules/unattended/patrol")) return runRow;
+    if (url.includes("/schedules/unattended")) return { config: cfgRow, patrol_runs: [runRow] };
+    if (url.includes("/workflows")) return { workflows: [], step_runs: [] };
+    if (url.includes("/schedules")) return { schedules: [] };
+    if (url.includes("/runs")) return { runs: [] };
+    return {};
+  });
+  s.nodes.get("unattended-enabled").value = "true";
+  s.nodes.get("unattended-interval").value = "30";
+  s.nodes.get("unattended-note").value = "线上无人值守全栈自动巡检";
+  await s.run("saveUnattendedConfigNow()");
+  assert.match(s.nodes.get("unattended-status").textContent, /已保存无人值守配置：ENABLED · 周期 30s/);
+  const pt = await s.run("executeUnattendedPatrolNow()");
+  assert.equal(pt.due_triggered_count, 2);
+  assert.equal(pt.workflows_advanced_count, 1);
+  assert.match(s.nodes.get("unattended-status").textContent, /到期触发 2 · 工作流推进 1 · 告警评估 3/);
+  assert.equal(s.nodes.get("unattended-patrol-runs").tBodies[0].children.length, 1);
+});
+
+test("dashboard governance sub-stats, 4D worker cards, run project filter/reset, numbered page buttons, and pointer quick-fill work end-to-end", async () => {
+  const vid = "live-site-spider@" + "8".repeat(64);
+  const manyRuns = Array.from({ length: 22 }, (_, i) => ({
+    run_id: "00000000-0000-4000-8000-" + String(i + 1).padStart(12, "0"),
+    state: i % 5 === 0 ? "FAILED" : "SUCCEEDED",
+    worker_id: "linux-207",
+    project_version_id: i < 15 ? vid : "other-proj@" + "a".repeat(64),
+    created_at: "2026-11-05T12:00:00Z",
+  }));
+  const s = setup((url) => {
+    if (url.includes("/settings")) {
+      return {
+        health: { schema_version: 34, postgres_major: 17, valid_certificates: 3 },
+        capacity: {},
+        certificates: [],
+        checkpoints: [],
+        releases: [],
+      };
+    }
+    if (url.includes("/schedules/unattended")) {
+      return {
+        config: { enabled: true, interval_seconds: 30 },
+        patrol_runs: [{ patrol_id: "pt-9", trigger_mode: "DAEMON_AUTO", patrolled_at: "2026-11-05T12:05:00Z" }],
+      };
+    }
+    if (url.includes("/templates/catalog")) {
+      return {
+        templates: [{ template_id: "live-site-spider-207", source: "TRUSTED_CATALOG", project_version_id: vid, enabled: true }],
+        catalog_count: 15,
+        static_count: 7,
+      };
+    }
+    if (url.endsWith("/templates")) {
+      return {
+        templates: [{ template_id: "live-site-spider-207", project_version_id: vid, worker_ids: ["linux-207"] }],
+      };
+    }
+    if (url.includes("/workflows")) {
+      return {
+        workflows: [{ workflow_id: "wf-1", name: "wf-live-spider-v3-3nodes", enabled: true, steps_json: [] }],
+        step_runs: [
+          { step_run_id: "sr-1", run_state: "SUCCEEDED" },
+        ],
+      };
+    }
+    if (url.includes("/alerts")) {
+      return {
+        rules: [{ rule_id: "r1", enabled: true }],
+        alerts: [{ event_id: "e1", status: "RESOLVED", acknowledged: true }],
+      };
+    }
+    if (url.includes("/workers/overview")) {
+      return {
+        workers: [
+          {
+            worker_id: "linux-207",
+            status: "ACTIVE",
+            online: true,
+            heartbeat_age_seconds: 2.4,
+            active_runs: 0,
+            succeeded_runs: 18,
+            failed_runs: 1,
+            deployed_versions_count: 5,
+            runtime_profiles: ["py310", "py311", "conda"],
+            browser_profiles: ["chrome-headless"],
+          },
+        ],
+      };
+    }
+    if (url.endsWith("/workers")) {
+      return { workers: [{ worker_id: "linux-207", status: "ACTIVE", online: true }] };
+    }
+    if (url.includes("/runs")) return { runs: manyRuns };
+    if (url.includes("/versions")) {
+      return {
+        versions: [{ project_version_id: vid, project_id: "live-site-spider", archive_sha256: "8".repeat(64) }],
+      };
+    }
+    return {};
+  });
+  await s.run("loadSettings()");
+  await s.run("loadUnattendedPatrol()");
+  await s.run("loadTemplates()");
+  await s.run("loadWorkflows()");
+  await s.run("loadAlerts()");
+  await s.run("loadWorkers()");
+  assert.equal(s.nodes.get("stat-schema").textContent, "v34");
+  assert.equal(s.nodes.get("stat-unattended").textContent, "守护中");
+  assert.equal(s.nodes.get("stat-templates").textContent, "1");
+  assert.match(s.nodes.get("stat-templates-note").textContent, /可信目录 15 · 预装 7/);
+  assert.equal(s.nodes.get("stat-workflows").textContent, "1");
+  assert.equal(s.nodes.get("stat-alerts").textContent, "1 / 0");
+  assert.match(s.nodes.get("worker-cards").children[0].textContent, /3 RT \/ 1 BP/);
+  assert.match(s.nodes.get("worker-cards").children[0].textContent, /5 版本 · 18 成 \/ 1 败/);
+
+  await s.run("loadRuns()");
+  const page2Btn = childrenByLabel(s.nodes.get("runs-pager"), "2")[0];
+  assert.ok(page2Btn);
+  await page2Btn.click();
+  assert.match(s.nodes.get("runs-pager").textContent, /第 2\/3 页/);
+
+  s.nodes.get("filter-project").value = "live-site-spider";
+  await s.run("loadRuns()");
+  assert.match(s.nodes.get("runs-count").textContent, /15 条/);
+  await s.nodes.get("reset-run-filters").click();
+  assert.equal(s.nodes.get("filter-project").value, "");
+  assert.match(s.nodes.get("runs-count").textContent, /22 条/);
+
+  s.nodes.get("project-id").value = "live-site-spider";
+  await s.run("loadVersions()");
+  const fillBtn = childrenByLabel(s.nodes.get("versions").tBodies[0], "填指针")[0];
+  assert.ok(fillBtn);
+  await fillBtn.click();
+  assert.equal(s.nodes.get("pointer-version-id").value, vid);
+
+  await s.nodes.get("theme-toggle").click();
+  assert.doesNotMatch(s.nodes.get("app-shell").className, /light-theme|cyber-theme/);
+  assert.equal(s.nodes.get("theme-toggle").textContent, "🌙");
+  await s.nodes.get("theme-toggle").click();
+  assert.match(s.nodes.get("app-shell").className, /light-theme/);
+  assert.doesNotMatch(s.nodes.get("app-shell").className, /cyber-theme/);
+  assert.equal(s.nodes.get("theme-toggle").textContent, "☀");
+  await s.nodes.get("card-nav-workers").click();
+  assert.equal(s.nodes.get("page-title").textContent, "节点管理");
+});
+
+test("native SVG telemetry charts and workflow DAG visual pipeline render end-to-end", async () => {
+  const s = setup((url) => {
+    if (url.includes("/runs")) {
+      return {
+        runs: [
+          { run_id: "00000000-0000-4000-8000-000000000001", state: "SUCCEEDED", worker_id: "linux-207", project_version_id: "live-site-spider@" + "8".repeat(64), created_at: "2026-11-05T12:00:00Z" },
+          { run_id: "00000000-0000-4000-8000-000000000002", state: "FAILED", worker_id: "linux-211", project_version_id: "live-site-spider@" + "8".repeat(64), created_at: "2026-11-05T12:01:00Z" },
+        ],
+      };
+    }
+    if (url.includes("/metrics")) {
+      return {
+        summary: { total_runs: 10, succeeded_runs: 8, failed_runs: 2, success_rate_pct: 80.0 },
+        telemetry: { requests_succeeded: 24, requests_total: 26, items_succeeded: 24, bytes_crawled: 1600 },
+        by_project: [{ project_id: "live-site-spider", total_runs: 8, succeeded_runs: 6, failed_runs: 2, items_succeeded: 12, bytes_crawled: 1600 }],
+        by_worker: [{ worker_id: "linux-207", online: true, total_runs: 5, succeeded_runs: 4, failed_runs: 1, items_succeeded: 12, bytes_crawled: 800 }],
+        hourly_series: [
+          { hour_bucket: "2026-11-05T13:00:00Z", total_runs: 6, succeeded_runs: 5, failed_runs: 1, cancelled_runs: 0, requests_succeeded: 15, items_succeeded: 15, bytes_crawled: 1200 },
+          { hour_bucket: "2026-11-05T12:00:00Z", total_runs: 4, succeeded_runs: 3, failed_runs: 1, cancelled_runs: 0, requests_succeeded: 9, items_succeeded: 9, bytes_crawled: 400 },
+        ],
+        recent_runs: [],
+      };
+    }
+    if (url.includes("/workflows")) {
+      return {
+        workflows: [{
+          workflow_id: "wf-live-spider-v3-3nodes",
+          name: "三节点真实爬虫流水线",
+          enabled: true,
+          created_by: "ops-operator",
+          steps_json: [
+            { step_index: 0, step_name: "crawl-207", template_id: "tpl-207", worker_id: "linux-207" },
+            { step_index: 1, step_name: "crawl-211", template_id: "tpl-211", worker_id: "linux-211" },
+            { step_index: 2, step_name: "crawl-103", template_id: "tpl-103", worker_id: "windows-103" },
+          ],
+        }],
+        step_runs: [
+          { workflow_run_id: "wfrun-1", workflow_id: "wf-live-spider-v3-3nodes", step_index: 0, step_name: "crawl-207", template_id: "tpl-207", worker_id: "linux-207", run_id: "00000000-0000-4000-8000-000000000001", run_state: "SUCCEEDED", trigger_source: "DAEMON_AUTO" },
+        ],
+      };
+    }
+    return {};
+  });
+  await s.run("loadRuns()");
+  assert.equal(s.nodes.get("dashboard-telemetry-chart").children[0].tagName, "svg");
+  assert.match(s.nodes.get("dashboard-telemetry-chart").textContent, /爬虫任务全域执行与项目监控环形图/);
+
+  await s.run("loadMetrics()");
+  assert.equal(s.nodes.get("metrics-trend-chart").children[0].tagName, "svg");
+  assert.equal(s.nodes.get("metrics-worker-chart").children[0].tagName, "svg");
+  assert.match(s.nodes.get("metrics-worker-chart").textContent, /各节点采集数据条数占比.*linux-207/);
+  assert.match(s.nodes.get("metrics-worker-chart").textContent, /各项目采集数据条数占比.*live-site-spider/);
+
+  await s.run("loadWorkflows()");
+  assert.equal(s.nodes.get("workflow-dag-canvas").children.length, 1);
+  assert.match(s.nodes.get("workflow-dag-canvas").textContent, /STEP 1.*crawl-207.*STEP 2.*crawl-211.*STEP 3.*crawl-103/);
+  for (const chartId of [
+    "projects-telemetry-chart",
+    "runs-telemetry-chart",
+    "schedules-telemetry-chart",
+    "environments-telemetry-chart",
+    "files-telemetry-chart",
+    "logs-telemetry-chart",
+    "workers-telemetry-chart",
+    "alerts-telemetry-chart",
+    "templates-telemetry-chart",
+    "access-telemetry-chart",
+    "audit-telemetry-chart",
+    "settings-telemetry-chart",
+  ]) {
+    assert.equal(s.nodes.get(chartId).children[0].tagName, "svg", "Expected SVG in " + chartId);
+  }
+
+  const matches = await s.run('runGlobalCommandSearch("监控指标")');
+  assert.ok(matches.length >= 1);
+  assert.equal(s.nodes.get("global-command-results").hidden, false);
+  await s.nodes.get("global-command-results").children[0].click();
+  assert.equal(s.nodes.get("page-title").textContent, "监控指标");
+  assert.equal(s.nodes.get("global-command-results").hidden, true);
+
+  s.nodes.get("metrics-project").value = "live-site-spider";
+  await s.nodes.get("reset-metrics-filters").click();
+  assert.equal(s.nodes.get("metrics-project").value, "");
+
+  s.run('cache.alertEvents = [{ alert_id: "00000000-0000-4000-8000-000000000077", status: "FIRING", acknowledged: false }]');
+  const ackRes = await s.run("ackAllFiringAlertsNow()");
+  assert.equal(ackRes.acked, 1);
+
+  s.nodes.get("runtime-os").value = "windows";
+  s.run('syncRuntimeFormByOsOrWorker("os")');
+  assert.equal(s.nodes.get("runtime-py-path").value, "C:/ProgramData/Miniconda3/python.exe");
+  s.nodes.get("runtime-os").value = "linux";
+  s.run('syncRuntimeFormByOsOrWorker("os")');
+  assert.equal(s.nodes.get("runtime-py-path").value, "/usr/bin/python3");
+
+  s.nodes.get("onboard-worker-os").value = "windows";
+  s.run('syncWorkerOnboardFormByOs("os")');
+  assert.equal(s.nodes.get("onboard-install-dir").value, "C:/ProgramData/CrawlerPlatform/worker");
+  assert.match(s.nodes.get("onboard-guide-preview").textContent, /CrawlerPlatformWorker/);
+
+  const csvReport = s.run('exportRunsTelemetryReport("csv")');
+  assert.equal(csvReport.format, "csv");
+  assert.ok(csvReport.rows_count >= 11);
+  assert.match(csvReport.content, /ALL_SPIDERS/);
+  assert.match(s.nodes.get("runs-window-active-label").textContent, /已导出 CSV 报表/);
+
+  const jsonReport = s.run('exportRunsTelemetryReport("json")');
+  assert.equal(jsonReport.format, "json");
+  assert.match(jsonReport.content, /"selected_spider_10_windows"/);
+
+  await s.nodes.get("tp-tab-perf").click();
+  assert.equal(s.nodes.get("tp-pane-perf").hidden, false);
+  assert.equal(s.nodes.get("tp-pane-tasks").hidden, true);
+  assert.equal(s.nodes.get("tp-cpu-core-grid").children.length, 8);
+  assert.match(s.nodes.get("tp-cpu-core-grid").textContent, /C0/);
+
+  await s.nodes.get("tp-tab-charts").click();
+  assert.equal(s.nodes.get("tp-pane-charts").hidden, false);
+  await s.nodes.get("tp-subtab-daily").click();
+  assert.equal(s.nodes.get("tp-chart-sub-daily").hidden, false);
+  await s.nodes.get("tp-subtab-gantt").click();
+  assert.equal(s.nodes.get("tp-chart-sub-gantt").hidden, false);
+
+  s.run('openTpDayModal("2026-11-10")');
+  assert.equal(s.nodes.get("tp-day-modal").hidden, false);
+  assert.match(s.nodes.get("tp-day-modal-title").textContent, /2026-11-10 任务执行详情/);
+  await s.nodes.get("tp-day-modal-close").click();
+  assert.equal(s.nodes.get("tp-day-modal").hidden, true);
+
+  s.run("openTpHourModal(10)");
+  assert.equal(s.nodes.get("tp-hour-modal").hidden, false);
+  assert.match(s.nodes.get("tp-hour-modal-title").textContent, /10:00 时 - 计划任务/);
+  await s.nodes.get("tp-hour-modal-close").click();
+  assert.equal(s.nodes.get("tp-hour-modal").hidden, true);
+
+  // Verify non-secure HTTP context fallback (no crypto.randomUUID / crypto.subtle)
+  const uuidFallback = s.run("(() => { const orig = crypto.randomUUID; try { delete crypto.randomUUID; return makeUuidV4(); } finally { crypto.randomUUID = orig; } })()");
+  assert.match(uuidFallback, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  const pureDigest = s.run("sha256PureJs(new TextEncoder().encode('abc'))");
+  assert.equal(pureDigest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+  // Verify auto-polling is OFF by default ("不要动态加载")
+  s.run("applyAutoRefresh()");
+  assert.equal([...s.timers.values()].filter((t) => t.delay >= 4000).length, 0);
+
+  // Verify real run duration & real host live metrics (zero hardcoded 0.032s / 2803 MHz)
+  const realDur = s.run('calcRunDurationSec({ created_at: "2026-11-10T11:20:50.164Z", finished_at: "2026-11-10T11:21:00.445Z" })');
+  assert.equal(realDur, "10.281");
+  s.run('cache.masterHostLive = { cpu_cores: 4, cpu_freq_mhz: 2594, cpu_percent: 7.4, peak_cpu_percent: 12.1, per_core_percent: [8, 6, 9, 7], load_1m: 0.35, mem_total_mb: 16000, mem_used_mb: 2400, mem_available_mb: 13600, mem_cached_mb: 1024, mem_percent: 15.0, swap_total_mb: 0, swap_used_mb: 0, swap_percent: 0, disk_total_gb: 50, disk_used_gb: 18, disk_percent: 36.0 }; renderTaskPyroDashboardPanes();');
+  assert.equal(s.nodes.get("tp-cpu-cores-label").textContent, "4 核心");
+  assert.equal(s.nodes.get("tp-cpu-freq").textContent, "2594 MHz");
+  assert.equal(s.nodes.get("tp-cpu-load").textContent, "0.35");
+  assert.equal(s.nodes.get("tp-cpu-core-grid").children.length, 4);
+
+  // Verify clickable status boxes, KPI cards, language toggle, and account card
+  await s.nodes.get("tp-status-box-completed").click();
+  assert.equal(s.nodes.get("page-title").textContent, "任务运行");
+  assert.equal(s.nodes.get("filter-state").value, "SUCCEEDED");
+  await s.nodes.get("tp-kpi-nodes-all").click();
+  assert.equal(s.nodes.get("page-title").textContent, "节点管理");
+  await s.nodes.get("tp-lang-toggle").click();
+  assert.equal(s.nodes.get("tp-tab-overview").textContent, "Overview");
+  await s.nodes.get("tp-lang-toggle").click();
+  assert.equal(s.nodes.get("tp-tab-overview").textContent, "集群概览");
+  const prevAuthHidden = s.nodes.get("auth-panel").hidden;
+  await s.nodes.get("tp-top-avatar-btn").click();
+  assert.equal(s.nodes.get("auth-panel").hidden, !prevAuthHidden);
+});
+
+test("log drawer loads tail first, windows >1500 lines cleanly, and supports earlier backtracking", async () => {
+  const runId = "00000000-0000-4000-8000-000000000777";
+  const attId = "00000000-0000-4000-8000-000000000888";
+  const bigLines = [];
+  for (let i = 1; i <= 1800; i += 1) bigLines.push("2026-11-26 07:57:00 | INFO | line-" + i);
+  bigLines.push("2026-11-26 07:57:13 | INFO | MainThread | 滚动采集完成 | 完成日期=1/1 | 成功任务=4779");
+  const tailB64 = Buffer.from(bigLines.join("\n"), "utf8").toString("base64");
+  const earlierB64 = Buffer.from("2026-11-26 07:51:16 | INFO | MainThread | 采集任务启动 | 航线数=12392\n", "utf8").toString("base64");
+  const seenLogUrls = [];
+  const s = setup((url) => {
+    if (url.includes("/runs/" + runId + "/logs")) {
+      seenLogUrls.push(url);
+      if (url.includes("stream=STDERR")) return { records: [], next_after: -1, has_earlier: false, has_more: false };
+      if (url.includes("before=210")) {
+        return {
+          records: [{ seq: 0, data_base64: earlierB64 }],
+          first_seq: 0, next_after: 0, has_earlier: false, has_more: false,
+        };
+      }
+      return {
+        records: [{ seq: 210, data_base64: tailB64 }],
+        first_seq: 210, next_after: 224, has_earlier: true, has_more: false,
+      };
+    }
+    if (url.endsWith("/runs/" + runId)) {
+      return {
+        run_id: runId, attempt_id: attId, worker_id: "linux-211", state: "SUCCEEDED",
+        project_version_id: "demo-spider-a@abc", created_at: "2026-11-26T07:51:10Z",
+        telemetry: { progress_current: 12392, progress_total: 12392, progress_pct: 100.0, requests_succeeded: 4779, requests_failed: 7613, no_nonstop_routes: 7611, technical_failures: 2, route_success_rate_pct: 38.6, items_succeeded: 16168, stored_succeeded: 16168 },
+      };
+    }
+    return { runs: [] };
+  });
+  await s.run(`openTpLogDrawer("${runId}", "demo-spider-a-worker")`);
+  assert.ok(seenLogUrls.some((u) => u.includes("tail=true")), "initial open should request tail=true");
+  const outEl = s.nodes.get("tp-log-drawer-output");
+  assert.equal(outEl.children.length, 1501, "windowed DOM should render 1 info banner + 1500 latest lines");
+  assert.match(outEl.children[0].textContent, /已折叠前/);
+  assert.match(outEl.children[outEl.children.length - 1].textContent, /滚动采集完成/);
+  assert.equal(s.nodes.get("tp-log-drawer-more").hidden, false);
+  assert.match(s.nodes.get("tp-log-drawer-more").textContent, /加载更早日志/);
+
+  // Clicking earlier loads before=210 and search finds the earliest line even beyond the 1500-line DOM window
+  await s.run("loadMoreTpLogDrawer()");
+  assert.ok(seenLogUrls.some((u) => u.includes("before=210")));
+  assert.equal(s.nodes.get("tp-log-drawer-more").hidden, true);
+  s.nodes.get("tp-log-filter-q").value = "采集任务启动";
+  s.run("renderTpFilteredLogDrawerLines()");
+  assert.equal(outEl.children.length, 1);
+  assert.match(outEl.children[0].textContent, /航线数=12392/);
+});
+
+test("run detail page supports jump-to-tail button and real .log download status", async () => {
+  const runId = "00000000-0000-4000-8000-000000000555";
+  const attId = "00000000-0000-4000-8000-000000000666";
+  const seenUrls = [];
+  const s = setup((url) => {
+    if (url.includes("/runs/" + runId + "/logs")) {
+      seenUrls.push(url);
+      if (url.includes("tail=true")) {
+        return {
+          records: [{ seq: 224, data_base64: Buffer.from("单日采集完成 | 成功航线=4779\n", "utf8").toString("base64") }],
+          first_seq: 224, next_after: 224, has_earlier: true, has_more: false,
+        };
+      }
+      return {
+        records: [{ seq: 0, data_base64: Buffer.from("采集任务启动\n", "utf8").toString("base64") }],
+        first_seq: 0, next_after: 0, has_earlier: false, has_more: true,
+      };
+    }
+    if (url.endsWith("/runs/" + runId)) {
+      return {
+        run_id: runId, attempt_id: attId, worker_id: "linux-211", state: "SUCCEEDED",
+        project_version_id: "demo-spider-a@abc", created_at: "2026-11-26T07:51:10Z",
+      };
+    }
+    return { runs: [] };
+  });
+  await s.run(`loadRun("${runId}")`);
+  assert.match(s.nodes.get("log-status-stdout").textContent, /还有更多/);
+  await s.nodes.get("tail-stdout").click();
+  assert.ok(seenUrls.some((u) => u.includes("tail=true")));
+  assert.match(s.nodes.get("log-stdout").textContent, /已定位至最新尾部日志/);
+  assert.match(s.nodes.get("log-stdout").textContent, /单日采集完成/);
+  assert.match(s.nodes.get("log-status-stdout").textContent, /最新尾部 1 块/);
+  s.run("exportRunLogsNow()");
+  assert.match(s.nodes.get("detail-status").textContent, /已生成导出日志摘要/);
+});
+
+test("metrics page shows live 2.5s auto-refresh indicator while runs are active and clears when idle", async () => {
+  let activeCount = 1;
+  const s = setup((url) => {
+    if (url.includes("/metrics")) {
+      return {
+        summary: {
+          total_runs: 44, succeeded_runs: 29, failed_runs: 12, cancelled_runs: 1,
+          timed_out_runs: 0, lost_runs: 1, active_runs: activeCount, leased_backlog_runs: 0,
+          success_rate_pct: 67.4, avg_duration_ms: 14500, online_workers: 2, total_workers: 2,
+        },
+        telemetry: {
+          requests_total: 15000, requests_succeeded: 6000, requests_failed: 9000, requests_retried: 40,
+          items_succeeded: 20000, items_failed: 9000, stored_succeeded: 20000, stored_failed: 0,
+          stored_duplicates: 0, parse_errors: 0, pipeline_errors: 0, bytes_crawled: 25000000, structured_runs: 5,
+        },
+        by_project: [], by_worker: [], hourly_series: [], recent_runs: [],
+      };
+    }
+    return { runs: [] };
+  });
+  await s.run("loadMetrics()");
+  assert.match(s.nodes.get("metrics-status").textContent, /运行中自动刷新 \(2\.5s/);
+  assert.match(s.nodes.get("metric-backlog-note").textContent, /⚡ 当前活动 Run 1/);
+  activeCount = 0;
+  await s.run("loadMetrics()");
+  assert.equal(s.nodes.get("metrics-status").textContent, "已聚合 44 条 Run 指标");
+  assert.equal(s.nodes.get("metric-backlog-note").textContent, "当前活动 Run 0");
+});
+
+test("alerts center renders noise-suppression and rule-bridge controls and color-codes history status pills", async () => {
+  let savedBody = null;
+  const s = setup((url, opts) => {
+    if ((url.includes("/spiderpro/alerts-action") || url.includes("/taskpyro/alerts-action")) && opts && opts.method === "POST") {
+      savedBody = JSON.parse(opts.body);
+      return { ok: true };
+    }
+    if (url.includes("/workers/schedule-check")) return { ok: true };
+    if (url.includes("/spiderpro/alerts-overview") || url.includes("/taskpyro/alerts-overview")) {
+      return {
+        monitoring_enabled: true,
+        online_workers: 2,
+        total_workers: 2,
+        node_check: { enabled: true, interval_hours: 1 },
+        notification: {
+          enabled: true,
+          notify_on_failure: true,
+          notify_on_stopped: true,
+          notify_on_node_offline: true,
+          notify_on_success: false,
+          notify_on_rule_firing: true,
+          suppress_high_health_failures: true,
+          failure_health_threshold_pct: 95,
+          rule_cooldown_minutes: 30,
+        },
+        channels: [{ id: "wecom", name: "企业微信群机器人", configured: true, enabled: true }],
+        events: [
+          { occurred_at: "2026-11-26T10:00:00Z", event_kind: "失败告警已降噪", target: "demo-spider-a", channels: "健康率降噪策略", status: "SUPPRESSED", summary: "健康率 99.99%" },
+          { occurred_at: "2026-11-26T10:01:00Z", event_kind: "偶发超时自动补采", target: "demo-spider-a", channels: "断点自动补采", status: "AUTO_BACKFILL", summary: "已派发补采" },
+          { occurred_at: "2026-11-26T10:02:00Z", event_kind: "规则告警", target: "prod-gf-high-tech-fail", channels: "企业微信群机器人", status: "DELIVERED", summary: "触发推送" },
+        ],
+      };
+    }
+    return {};
+  });
+  s.run(`renderTpCleanAlertsCenter({
+    monitoring_enabled: true, online_workers: 2, total_workers: 2,
+    node_check: { enabled: true, interval_hours: 2 },
+    notification: {
+      enabled: true, notify_on_failure: true, notify_on_stopped: true,
+      notify_on_node_offline: true, notify_on_success: false,
+      notify_on_rule_firing: true, suppress_high_health_failures: true,
+      failure_health_threshold_pct: 96, rule_cooldown_minutes: 45,
+    },
+    channels: [{ id: "wecom", name: "企业微信群机器人", configured: true, enabled: true }],
+    events: [
+      { occurred_at: "2026-11-26T10:00:00Z", event_kind: "失败告警已降噪", target: "demo-spider-a", channels: "健康率降噪策略", status: "SUPPRESSED", summary: "健康率 99.99%" },
+      { occurred_at: "2026-11-26T10:01:00Z", event_kind: "偶发超时自动补采", target: "demo-spider-a", channels: "断点自动补采", status: "AUTO_BACKFILL", summary: "已派发补采" },
+      { occurred_at: "2026-11-26T10:02:00Z", event_kind: "规则告警", target: "prod-gf-high-tech-fail", channels: "企业微信群机器人", status: "DELIVERED", summary: "触发推送" },
+    ],
+  })`);
+  assert.equal(s.nodes.get("tp-alt-suppress-high-health").checked, true);
+  assert.equal(s.nodes.get("tp-alt-health-thresh").value, "96");
+  assert.equal(s.nodes.get("tp-alt-on-rule").checked, true);
+  assert.equal(s.nodes.get("tp-alt-rule-cooldown").value, "45");
+  const rows = s.nodes.get("tp-alt-history-tbody").children;
+  assert.equal(rows.length, 3);
+  assert.match(rows[0].children[4].children[0].className, /tp-pill-amber/);
+  assert.match(rows[1].children[4].children[0].className, /tp-pill-blue/);
+  assert.match(rows[2].children[4].children[0].className, /tp-pill-green/);
+
+  await s.nodes.get("tp-alt-save-policy-btn").click();
+  assert.equal(savedBody.action, "SAVE_POLICY");
+  assert.equal(savedBody.suppress_high_health_failures, true);
+  assert.equal(savedBody.failure_health_threshold_pct, 96);
+  assert.equal(savedBody.notify_on_rule_firing, true);
+  assert.equal(savedBody.rule_cooldown_minutes, 45);
+});
+
+test("full-audit UI fixes: remote dashboard ring telemetry, native Linux subtitle, metric formatting, task backfill badge & high-health pill", async () => {
+  const s = setup(() => ({}));
+  // 1. Metric human formatters
+  assert.equal(s.run("formatMetricBytes(0)"), "0 B");
+  assert.equal(s.run("formatMetricBytes(33448988)"), "31.90 MB");
+  assert.equal(s.run("formatMetricDurationMs(850)"), "850 ms");
+  assert.equal(s.run("formatMetricDurationMs(22171)"), "22.2 s");
+  assert.equal(s.run("formatMetricDurationMs(125000)"), "2分5秒");
+
+  // 2. Dashboard bento rings read workersOverview real telemetry instead of bare cache.workers
+  s.run(`
+    cache.workers = [
+      { worker_id: "linux-207", online: true, status: "ACTIVE" },
+      { worker_id: "linux-211", online: true, status: "ACTIVE" },
+    ];
+    cache.workersOverview = [
+      { worker_id: "linux-207", online: true, status: "ACTIVE", is_local_master: true, os: "linux", host_label: "192.0.2.10", telemetry: { cpu_percent: 2.1, mem_percent: 10.6, disk_percent: 38.6 } },
+      { worker_id: "linux-211", online: true, status: "ACTIVE", is_local_master: false, os: "linux", host_label: "192.0.2.11", telemetry: { cpu_percent: 1.2, mem_percent: 6.2, disk_percent: 15.1 } },
+    ];
+    cache.masterHostLive = { cpu_percent: 2.0, mem_percent: 11.0, disk_percent: 38.6 };
+    renderTaskPyroDashboardPanes();
+  `);
+  const ringCards = s.nodes.get("sp-bento-nodes-rings").children;
+  assert.equal(ringCards.length, 2);
+  const sub211 = ringCards[1].children.find((c) => c.className === "sp-ring-node-sub");
+  assert.ok(sub211, "linux-211 ring subtitle exists");
+  assert.equal(sub211.textContent, "Linux · 内存 6%");
+
+  // 3. Workers cards accurately label native Linux vs Docker
+  s.run(`
+    cache.workersOverview = [
+      { worker_id: "linux-211", online: true, status: "ACTIVE", os: "linux", deploy_mode: null, host_label: "192.0.2.11", telemetry: { cpu_percent: 1, mem_percent: 6, disk_percent: 15 } },
+      { worker_id: "docker-node-1", online: true, status: "ACTIVE", os: "linux", deploy_mode: "docker", host_label: "10.0.0.9", telemetry: { cpu_percent: 3, mem_percent: 20, disk_percent: 30 } },
+    ];
+    renderTpDistributionNodes();
+  `);
+  const nodeCards = s.nodes.get("tp-dist-node-cards").children;
+  assert.equal(nodeCards.length, 2);
+  const textNative = JSON.stringify(nodeCards[0]);
+  const textDocker = JSON.stringify(nodeCards[1]);
+  assert.match(textNative, /Linux 原生节点/);
+  assert.doesNotMatch(textNative, /Docker 容器节点/);
+  assert.match(textDocker, /Linux \/ Docker 容器节点/);
+
+  // 4. Task card shows auto-backfill badge and distinguishes high-health non-zero exit
+  s.run(`
+    tpTasksApiCache = [
+      {
+        id: "demo-spider-b", schedule_id: "demo-spider-b", is_schedule: true, template_id: "tpl-demo-spider-b",
+        worker_id: "linux-207", project_id: "demo-spider-b", env_id: "demo-spider-b-py311", description: "EU",
+        command: "python main.py --fresh --very-long-arg", backfill_command: "python main.py --no-fresh",
+        trigger_kind: "CRON", cron_expr: "30 2 * * *", sched_rule: "Cron: 30 2 * * *",
+        active: true, is_running: false, has_error: true,
+        last_run: {
+          run_id: "r-1", state: "FAILED", created_at: "2026-11-26T10:00:00Z",
+          telemetry: { requests_succeeded: 17, requests_failed: 103, no_nonstop_routes: 103, technical_failures: 0, request_health_rate_pct: 100.0, progress_current: 120, progress_total: 120, progress_pct: 100 },
+        },
+      },
+    ];
+    renderTpTasksFromCache();
+  `);
+  const taskCards = s.nodes.get("tp-unified-tasks-list").children;
+  assert.equal(taskCards.length, 1);
+  const cardDump = JSON.stringify(taskCards[0]);
+  assert.match(cardDump, /局部无直达/);
+  assert.match(cardDump, /自动补采/);
+});
+
+test("SpiderPro rebrand, task edit concurrency/backfill restoration, 24h timeout, and one-click backfill trigger", async () => {
+  const postedCalls = [];
+  const s = setup((url, opts) => {
+    postedCalls.push({ url, method: (opts && opts.method) || "GET", headers: (opts && opts.headers) || {}, body: opts && opts.body ? JSON.parse(opts.body) : null });
+    if (url.includes("/api/v1/spiderpro/tasks") && opts && opts.method === "POST") {
+      return { task_id: "demo-spider-a-job", ok: true };
+    }
+    if (url.includes("/api/v1/runs") && opts && opts.method === "POST") {
+      return { run_id: "run-bf-999" };
+    }
+    return { tasks: [], schedules: [], runs: [] };
+  });
+
+  // 1. Task card renders one-click 🔄 补采 button when backfill_template_id is present
+  s.run(`
+    tpTasksApiCache = [
+      {
+        id: "demo-spider-a-job", schedule_id: "demo-spider-a-job", is_schedule: true, template_id: "tpl-demo-spider-a-job",
+        worker_id: "linux-211", project_id: "demo-spider-a", env_id: "demo-spider-a-py311", description: "NA Daily",
+        command: "python main.py --fresh", backfill_command: "python main.py --no-fresh",
+        backfill_template_id: "tpl-demo-spider-a-job-bf",
+        trigger_kind: "CRON", cron_expr: "0 2 * * *", sched_rule: "Cron: 0 2 * * *",
+        max_concurrency: 3, timeout_sec: 14400, active: true, is_running: false, has_error: false,
+      },
+    ];
+    renderTpTasksFromCache();
+  `);
+  const cardDump = JSON.stringify(s.nodes.get("tp-unified-tasks-list").children[0]);
+  assert.match(cardDump, /🔄 补采/);
+  assert.match(cardDump, /自动补采/);
+
+  // 2. Opening edit modal restores maxConcurrency, backfillCommand, and 24h timeout
+  s.run(`
+    cache.workersOverview = [{ worker_id: "linux-211", online: true, os: "linux" }];
+    cache.projects = [{ project_id: "demo-spider-a" }];
+    cache.environments = { runtimes: [{ profile_id: "demo-spider-a-py311", worker_id: "linux-211", enabled: true }] };
+    openTpCreateTaskModal({
+      id: "demo-spider-a-job", projectId: "demo-spider-a", workerId: "linux-211", envId: "demo-spider-a-py311",
+      description: "NA Daily", command: "python main.py --fresh", backfillCommand: "python main.py --no-fresh",
+      triggerKind: "CRON", cronExpr: "0 2 * * *", maxConcurrency: 3, timeoutSec: 14400,
+    });
+  `);
+  assert.equal(s.nodes.get("tp-ct-concurrency-chk").checked, true);
+  assert.equal(s.nodes.get("tp-ct-concurrency-val").value, "3");
+  assert.equal(s.nodes.get("tp-ct-backfill-command").value, "python main.py --no-fresh");
+  assert.equal(s.nodes.get("tp-ct-timeout").value, "14400");
+
+  // 3. Clearing backfill command on edit sends "__CLEAR__" to /api/v1/spiderpro/tasks with timeout up to 86400
+  s.nodes.get("tp-ct-backfill-command").value = "";
+  s.nodes.get("tp-ct-timeout").value = "43200";
+  await s.nodes.get("tp-ct-submit").click();
+  const taskPost = postedCalls.find((c) => c.method === "POST" && c.url.includes("/api/v1/spiderpro/tasks"));
+  assert.ok(taskPost, "must POST to /api/v1/spiderpro/tasks");
+  assert.equal(taskPost.body.backfill_command, "__CLEAR__");
+  assert.equal(taskPost.body.timeout_sec, 43200);
+  assert.equal(taskPost.body.max_concurrency, 3);
+});

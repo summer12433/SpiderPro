@@ -1,0 +1,392 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	v2 "crawler-platform/contracts/gen/agent/v2"
+	workerexec "crawler-platform/contracts/worker/exec"
+)
+
+type TaskPreparer func(context.Context, *v2.MasterTaskMessage) (*v2.MasterTaskMessage, error)
+type InteractiveExecutor interface {
+	Run(context.Context, workerexec.Request) (workerexec.Result, error)
+}
+type JSONProcessHandler struct {
+	Prepare            TaskPreparer
+	Interactive        InteractiveExecutor
+	AllowedExecutables []string
+	ManagedRuntimeDir  string
+}
+
+func isTrustedManagedInterpreter(managedDir, candidate string) bool {
+	if managedDir == "" || candidate == "" || !filepath.IsAbs(managedDir) || !filepath.IsAbs(candidate) {
+		return false
+	}
+	root := filepath.Clean(managedDir)
+	target := filepath.Clean(candidate)
+	if runtime.GOOS == "windows" {
+		root, target = strings.ToLower(root), strings.ToLower(target)
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(candidate))
+	switch base {
+	case "python", "python3", "python.exe", "node", "node.exe", "npm", "npm.cmd":
+		info, statErr := os.Stat(candidate)
+		return statErr == nil && info.Mode().IsRegular()
+	default:
+		return false
+	}
+}
+
+func (h JSONProcessHandler) SupportsInteractive() bool     { return !nilLike(h.Interactive) }
+func (h JSONProcessHandler) SupportsManagedProjects() bool { return h.Prepare != nil }
+
+func (h JSONProcessHandler) Handle(ctx context.Context, m *v2.MasterTaskMessage, started func() error) (RunResult, error) {
+	return h.handleProcess(ctx, m, started, nil)
+}
+
+// StreamingTaskHandler emits exact pipe bytes synchronously. Returning from
+// emit means durable admission to the local spool AND successful wire Send,
+// not a PG durable ACK. Failure must stop/reap the process before returning.
+type StreamingTaskHandler interface {
+	HandleStreaming(context.Context, *v2.MasterTaskMessage, func() error, func(context.Context, v2.StreamKind, []byte) error) (RunResult, error)
+}
+
+func (h JSONProcessHandler) HandleStreaming(ctx context.Context, m *v2.MasterTaskMessage, started func() error, emit func(context.Context, v2.StreamKind, []byte) error) (RunResult, error) {
+	if emit == nil {
+		return RunResult{}, errors.New("WORKER_LIVE_CALLBACK_REQUIRED")
+	}
+	return h.handleProcess(ctx, m, started, emit)
+}
+
+type liveCoalescer struct {
+	mu            sync.Mutex
+	emit          func(context.Context, v2.StreamKind, []byte) error
+	bufs          map[v2.StreamKind][]byte
+	lastFlush     map[v2.StreamKind]time.Time
+	seenFirst     map[v2.StreamKind]bool
+	emittedBytes  map[v2.StreamKind]int
+	emittedChunks map[v2.StreamKind]int
+	muted         map[v2.StreamKind]bool
+	flushBytes    int
+	flushWindow   time.Duration
+	maxBytes      int
+	maxChunks     int
+}
+
+var liveQuotaNotice = []byte("\n[SpiderPro] 实时日志输出达到单次流式上限，后续输出自动省略并继续执行直至任务正常结束\n")
+
+func newLiveCoalescer(emit func(context.Context, v2.StreamKind, []byte) error) *liveCoalescer {
+	return &liveCoalescer{
+		emit:          emit,
+		bufs:          map[v2.StreamKind][]byte{},
+		lastFlush:     map[v2.StreamKind]time.Time{},
+		seenFirst:     map[v2.StreamKind]bool{},
+		emittedBytes:  map[v2.StreamKind]int{},
+		emittedChunks: map[v2.StreamKind]int{},
+		muted:         map[v2.StreamKind]bool{},
+		flushBytes:    32 << 10,
+		flushWindow:   2000 * time.Millisecond,
+		maxBytes:      maxLiveStreamBytes - (128 << 10),
+		maxChunks:     maxLiveRecords/2 - 4,
+	}
+}
+
+func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKind) error {
+	if c.muted[kind] {
+		c.bufs[kind] = nil
+		return nil
+	}
+	buf := c.bufs[kind]
+	if len(buf) == 0 {
+		return nil
+	}
+	c.bufs[kind] = nil
+	for len(buf) > 0 {
+		if c.emittedChunks[kind] >= c.maxChunks || c.emittedBytes[kind] >= c.maxBytes {
+			c.muted[kind] = true
+			if c.emittedChunks[kind] < maxLiveRecords/2-1 && c.emittedBytes[kind]+len(liveQuotaNotice) <= maxLiveStreamBytes {
+				if err := c.emit(ctx, kind, liveQuotaNotice); err != nil {
+					return err
+				}
+				c.emittedChunks[kind]++
+				c.emittedBytes[kind] += len(liveQuotaNotice)
+			}
+			break
+		}
+		n := len(buf)
+		if n > maxSpoolChunkBytes {
+			n = maxSpoolChunkBytes
+		}
+		remain := c.maxBytes - c.emittedBytes[kind]
+		if n > remain {
+			n = remain
+		}
+		chunk := make([]byte, n)
+		copy(chunk, buf[:n])
+		buf = buf[n:]
+		if err := c.emit(ctx, kind, chunk); err != nil {
+			return err
+		}
+		c.emittedChunks[kind]++
+		c.emittedBytes[kind] += n
+	}
+	c.lastFlush[kind] = time.Now()
+	c.seenFirst[kind] = true
+	return nil
+}
+
+func (c *liveCoalescer) write(ctx context.Context, kind v2.StreamKind, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.muted[kind] {
+		return nil
+	}
+	c.bufs[kind] = append(c.bufs[kind], data...)
+	if !c.seenFirst[kind] || len(c.bufs[kind]) >= c.flushBytes || time.Since(c.lastFlush[kind]) >= c.flushWindow {
+		return c.emitChunkedLocked(ctx, kind)
+	}
+	return nil
+}
+
+func (c *liveCoalescer) flushAll(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, kind := range []v2.StreamKind{v2.StreamKind_STDOUT, v2.StreamKind_STDERR} {
+		if err := c.emitChunkedLocked(ctx, kind); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskMessage, started func() error, emit func(context.Context, v2.StreamKind, []byte) error) (RunResult, error) {
+	if h.Prepare != nil {
+		var err error
+		m, err = h.Prepare(ctx, m)
+		if err != nil {
+			// Preparation has no execution authority: no child has been
+			// spawned. A definite local rejection must become a durable FAILED
+			// result, not strand an EXECUTING reservation on reconnect. Never
+			// include the original path/payload-bearing error in the report.
+			return prestartFailure(ctx, v2.FailureKind_EXECUTION_FAILURE)
+		}
+	}
+	task, err := parseTaskWithCapabilities(m, h.SupportsInteractive(), false)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if started == nil {
+		return RunResult{}, errors.New("WORKER_AGENT_START_CALLBACK_REQUIRED")
+	}
+	if len(h.AllowedExecutables) > 0 || h.ManagedRuntimeDir != "" {
+		matched := false
+		for _, program := range h.AllowedExecutables {
+			left, right := filepath.Clean(program), filepath.Clean(task.Entrypoint.Argv[0])
+			if runtime.GOOS == "windows" {
+				left, right = strings.ToLower(left), strings.ToLower(right)
+			}
+			if left == right {
+				matched = true
+				break
+			}
+		}
+		if !matched && h.ManagedRuntimeDir != "" {
+			matched = isTrustedManagedInterpreter(h.ManagedRuntimeDir, task.Entrypoint.Argv[0])
+		}
+		if !matched {
+			return prestartFailure(ctx, v2.FailureKind_RUNTIME_UNAVAILABLE)
+		}
+	}
+	// Inherit only runtime essentials, never arbitrary service env secrets.
+	env := map[string]string{}
+	canonical := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "LC_ALL"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env[canonical(key)] = value
+		}
+	}
+	for k, v := range task.Env {
+		env[canonical(k)] = v
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	items := make([]string, 0, len(env))
+	for _, k := range keys {
+		items = append(items, k+"="+env[k])
+	}
+	maxOut := int64(1 << 20)
+	if emit != nil {
+		maxOut = int64(maxLiveStreamBytes)
+	}
+	req := workerexec.Request{
+		Argv:             task.Entrypoint.Argv,
+		Dir:              task.Entrypoint.Workdir,
+		Env:              items,
+		Timeout:          time.Duration(task.TimeoutSec) * time.Second,
+		MaxOutputBytes:   maxOut,
+		DropExcessOutput: emit != nil,
+		OnStarted:        func(int) error { return started() },
+	}
+	var coalescer *liveCoalescer
+	if emit != nil {
+		coalescer = newLiveCoalescer(emit)
+		req.OnOutput = func(outputCtx context.Context, stream workerexec.OutputStream, data []byte) error {
+			kind := v2.StreamKind_STDOUT
+			if stream == workerexec.OutputStderr {
+				kind = v2.StreamKind_STDERR
+			} else if stream != workerexec.OutputStdout {
+				return errors.New("WORKER_LIVE_STREAM_INVALID")
+			}
+			return coalescer.write(outputCtx, kind, data)
+		}
+	}
+	var r workerexec.Result
+	var runErr error
+	if task.headed {
+		r, runErr = h.Interactive.Run(ctx, req)
+	} else {
+		r, runErr = workerexec.Run(ctx, req)
+	}
+	if coalescer != nil && runErr == nil {
+		if flushErr := coalescer.flushAll(ctx); flushErr != nil {
+			runErr = workerexec.ErrOutputCallback
+		}
+	}
+	// A disconnected Runner can return a transport error before its cancel
+	// branch wins the select. That is not a confirmed task failure. A missing
+	// FinishedAt means no final Runner result was received and reaped; preserve
+	// the unknown/interrupted state rather than manufacturing a PG terminal.
+	if !r.Canceled && runErr != nil && r.FinishedAt.IsZero() &&
+		(ctx.Err() != nil || r.Pid != 0 || !r.StartedAt.IsZero()) {
+		return RunResult{}, errors.New("WORKER_AGENT_EXECUTION_INTERRUPTED")
+	}
+	if r.Canceled && ctx.Err() != nil {
+		if errors.Is(context.Cause(ctx), errAuthorizedCancel) {
+			return RunResult{Status: v2.TerminalStatus_CANCELLED, Failure: v2.FailureKind_TASK_CANCELLED}, nil
+		}
+		// Losing the session (or stopping the Agent) is not a durable operator
+		// cancel intent. Keep interrupted execution unknown, not a fabricated
+		// CANCELLED terminal that PostgreSQL cannot lawfully commit. A task's
+		// own deadline leaves this parent context live and still yields
+		// TIMED_OUT below. A result already completed before context loss is
+		// retained because Run did not classify it as canceled.
+		return RunResult{}, errors.New("WORKER_AGENT_EXECUTION_INTERRUPTED")
+	}
+	if errors.Is(runErr, workerexec.ErrOutputCallback) || errors.Is(runErr, workerexec.ErrOutputLimit) || errors.Is(runErr, workerexec.ErrStartedCallback) || errors.Is(runErr, workerexec.ErrContainment) {
+		return RunResult{}, errors.New("WORKER_AGENT_EXECUTION_INCOMPLETE")
+	}
+	out := RunResult{ExitCode: exitCode(r), Stdout: r.Stdout, Stderr: r.Stderr}
+	switch {
+	case r.TimedOut:
+		out.Status = v2.TerminalStatus_TIMED_OUT
+		out.Failure = v2.FailureKind_DEADLINE_EXCEEDED
+		out.ExitCode = nil
+	case r.Canceled:
+		out.Status = v2.TerminalStatus_CANCELLED
+		out.Failure = v2.FailureKind_TASK_CANCELLED
+		out.ExitCode = nil
+	case runErr != nil:
+		out.Status = v2.TerminalStatus_FAILED
+		out.Failure = v2.FailureKind_RUNTIME_UNAVAILABLE
+		if !r.StartedAt.IsZero() {
+			out.Failure = v2.FailureKind_EXECUTION_FAILURE
+		}
+	case r.Success():
+		out.Status = v2.TerminalStatus_SUCCEEDED
+	default:
+		out.Status = v2.TerminalStatus_FAILED
+		out.Failure = v2.FailureKind_EXECUTION_FAILURE
+	}
+	return out, nil
+}
+
+// Only callers that have definitively not spawned a process may use this.
+// Loss of network/lease authority is still unknown, never an operator cancel.
+func prestartFailure(ctx context.Context, failure v2.FailureKind) (RunResult, error) {
+	if ctx.Err() != nil {
+		if errors.Is(context.Cause(ctx), errAuthorizedCancel) {
+			return RunResult{Status: v2.TerminalStatus_CANCELLED, Failure: v2.FailureKind_TASK_CANCELLED}, nil
+		}
+		return RunResult{}, errors.New("WORKER_AGENT_EXECUTION_INTERRUPTED")
+	}
+	return RunResult{Status: v2.TerminalStatus_FAILED, Failure: failure}, nil
+}
+
+func exitCode(r workerexec.Result) *int64 {
+	if r.SignalNo > 0 {
+		n := -int64(r.SignalNo)
+		return &n
+	}
+	if !r.ExitCodeValid {
+		return nil
+	}
+	n := int64(r.ExitCode)
+	return &n
+}
+func streamRecord(kind v2.StreamKind, data []byte) *v2.DataBatch {
+	digest := sha256.Sum256(data)
+	seq := uint64(0)
+	return &v2.DataBatch{Stream: kind, Records: []*v2.StreamRecord{{Seq: &seq, Data: append([]byte(nil), data...), Sha256: hex.EncodeToString(digest[:])}}}
+}
+
+func streamEventRecord(data []byte, eventID string, seq uint64) *v2.DataBatch {
+	digest := sha256.Sum256(data)
+	id := eventID
+	return &v2.DataBatch{Stream: v2.StreamKind_EVENT, Records: []*v2.StreamRecord{{Seq: &seq, Data: append([]byte(nil), data...), Sha256: hex.EncodeToString(digest[:]), EventId: &id}}}
+}
+func validateRunResult(r RunResult) error {
+	bad := func() error { return errors.New("WORKER_AGENT_HANDLER_RESULT_INVALID") }
+	if r.ExitCode != nil && (*r.ExitCode < math.MinInt32 || *r.ExitCode > math.MaxUint32) {
+		return bad()
+	}
+	switch r.Status {
+	case v2.TerminalStatus_SUCCEEDED:
+		if r.ExitCode == nil || *r.ExitCode != 0 || r.Failure != v2.FailureKind_FAILURE_UNSPECIFIED {
+			return bad()
+		}
+	case v2.TerminalStatus_FAILED:
+		if r.Failure != v2.FailureKind_EXECUTION_FAILURE && r.Failure != v2.FailureKind_RUNTIME_UNAVAILABLE {
+			return bad()
+		}
+		if r.ExitCode != nil && *r.ExitCode == 0 {
+			return bad()
+		}
+	case v2.TerminalStatus_CANCELLED:
+		if r.Failure != v2.FailureKind_TASK_CANCELLED || r.ExitCode != nil {
+			return bad()
+		}
+	case v2.TerminalStatus_TIMED_OUT:
+		if r.Failure != v2.FailureKind_DEADLINE_EXCEEDED || r.ExitCode != nil {
+			return bad()
+		}
+	default:
+		return bad()
+	}
+	return nil
+}

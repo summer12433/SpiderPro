@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/infrastructure.v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "project_name", "master_root", "ipam"],
+  "properties": {
+    "schema": {"const": "crawler.infrastructure.v1"},
+    "project_name": {"type": "string", "maxLength": 63, "pattern": "^crawler-platform(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?$"},
+    "master_root": {"type": "string", "maxLength": 256},
+    "runtime": {
+      "type": "object", "additionalProperties": false,
+      "required": ["restart_policy", "ipv4_addresses"],
+      "properties": {
+        "restart_policy": {"enum": ["no", "unless-stopped"]},
+        "ipv4_addresses": {
+          "type": "object", "additionalProperties": false,
+          "required": ["postgres", "redis"],
+          "properties": {"postgres": {"type": "string"}, "redis": {"type": "string"}}
+        }
+      }
+    },
+    "ipam": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "subnet", "approval_reference", "known_subnets"],
+      "properties": {
+        "status": {"enum": ["pending", "approved"]},
+        "subnet": {"type": ["string", "null"]},
+        "approval_reference": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{2,127}$"},
+        "known_subnets": {"type": "array", "maxItems": 256, "uniqueItems": true, "items": {"type": "string"}}
+      }
+    }
+  }
+}

@@ -1,0 +1,72 @@
+name: SpiderPro CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Run full Python test suite
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -p "test_*.py"
+
+  go-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Go Gateway & Worker tests
+        run: go test ./gateway/... ./worker/...
+
+  ui-behavior-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run SpiderPro UI DOM behavior tests
+        run: node --test tests/management_ui_behavior.cjs
+
+  secret-leak-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan for accidental private keys, live WeCom keys, or internal addresses
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          dummy = {b"abcd1234-ef56-7890-aaaa-bbbbcccc9999"}
+          pats = [
+              ("WECOM_KEY", re.compile(rb"qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=([0-9a-fA-F-]{20,})")),
+              ("PRIVATE_KEY", re.compile(rb"-----BEGIN (?:EC |RSA |OPENSSH )?PRIVATE KEY-----")),
+              ("INTERNAL_PROD_IP", re.compile(rb"\b10\.178\.121\.\d+\b")),
+              ("INTERNAL_BASTION_IP", re.compile(rb"\b10\.(?:177\.9|181\.126)\.\d+\b")),
+          ]
+          bad = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file() or any(seg in {".git", "__pycache__"} for seg in p.parts):
+                  continue
+              raw = p.read_bytes()
+              for label, pat in pats:
+                  for m in pat.finditer(raw):
+                      if m.groups() and m.group(1) in dummy:
+                          continue
+                      bad.append(f"{label}:{p.as_posix()}")
+          if bad:
+              print("SECRET_LEAK_DETECTED:", sorted(set(bad)), file=sys.stderr)
+              sys.exit(1)
+          print("SECRET_SCAN_CLEAN")
+          PY

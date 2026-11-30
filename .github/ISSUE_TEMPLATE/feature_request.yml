@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest a new capability or enhancement for SpiderPro
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What crawler scheduling, deployment, telemetry, or operations pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the UI flow, API, CLI, or runtime behavior you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security / Boundary Considerations
+      description: Does this affect mTLS boundaries, DB least-privilege roles, Worker isolation, or RBAC?

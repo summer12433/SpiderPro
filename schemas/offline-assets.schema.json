@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/offline-assets.v1.schema.json",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema", "platform", "assets"],
+  "$defs": {
+    "asset": {
+      "type": "object", "additionalProperties": false,
+      "required": ["root", "metadata", "index", "manifest", "blobs"],
+      "properties": {
+        "root": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "metadata": {"type": "string", "minLength": 1, "maxLength": 256},
+        "index": {"type": "string", "minLength": 1, "maxLength": 256},
+        "manifest": {"type": "string", "minLength": 1, "maxLength": 256},
+        "blobs": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    }
+  },
+  "properties": {
+    "schema": {"const": "crawler.offline-assets.v1"},
+    "platform": {"const": "linux/amd64"},
+    "assets": {
+      "type": "object", "additionalProperties": false, "required": ["postgres", "redis"],
+      "properties": {"postgres": {"$ref": "#/$defs/asset"}, "redis": {"$ref": "#/$defs/asset"}}
+    }
+  }
+}

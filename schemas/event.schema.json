@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/event.schema.json",
+  "title": "Crawler business event",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "event_id", "run_id", "attempt_id", "seq", "type", "timestamp"],
+  "properties": {
+    "schema": { "const": "crawler.event.v1" },
+    "event_id": { "type": "string", "format": "uuid" },
+    "run_id": { "type": "string", "format": "uuid" },
+    "attempt_id": { "type": "string", "format": "uuid" },
+    "seq": { "type": "integer", "minimum": 0 },
+    "type": {
+      "type": "string",
+      "enum": [
+        "run_started",
+        "run_finished",
+        "item_succeeded",
+        "item_failed",
+        "request_succeeded",
+        "request_failed",
+        "request_retried",
+        "parse_error",
+        "pipeline_error",
+        "storage_error",
+        "browser_started",
+        "browser_crashed",
+        "custom_metric"
+      ]
+    },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "item_key": { "type": "string" },
+    "spider": { "type": "string" },
+    "url": { "type": "string", "format": "uri" },
+    "error": { "type": "string" },
+    "value": { "type": ["number", "string", "boolean", "null"] },
+    "meta": { "type": "object", "additionalProperties": true }
+  }
+}

@@ -1,0 +1,12 @@
+schema: crawler.project-config.v1
+name: s5-local-node
+version: "2026.10.29.1"
+type: node
+entrypoint:
+  mode: argv
+  # Replace with the target Worker's controlled absolute Node.js executable.
+  argv: [node, node_stdout_stderr.js]
+  workdir: .
+timeout_sec: 30
+max_retries: 0
+tags: [s5-local, node, no-network]

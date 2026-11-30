@@ -1,0 +1,23 @@
+{
+  "schema": "crawler.node-topology.v1",
+  "project_name": "crawler-platform",
+  "master_root": "/home/crawler-platform",
+  "edge": {
+    "mode": "direct",
+    "bind_address": "0.0.0.0",
+    "listen_port": 8443,
+    "public_host": "crawler.example.invalid",
+    "public_port": 8443
+  },
+  "internal_ports": {
+    "postgres": 55432,
+    "redis": 56379,
+    "publish_to_host": false
+  },
+  "local_worker": {
+    "enabled": true,
+    "max_parallel": 2,
+    "work_directory": "data/workers/local"
+  },
+  "known_host_ports": []
+}

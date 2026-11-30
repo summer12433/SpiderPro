@@ -1,0 +1,11 @@
+[
+  {
+    "profile_id": "fixture-win2016-python-node",
+    "os": "windows",
+    "arch": "amd64",
+    "python": {"version": "fixture-version", "path": "C:\\Runtimes\\python.exe"},
+    "browser_profiles": ["fixture-chrome"],
+    "max_concurrency": 2,
+    "labels": ["windows", "interactive"]
+  }
+]

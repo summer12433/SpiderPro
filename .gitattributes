@@ -1,0 +1,6 @@
+migrations/*.sql -text
+migrations/manifest.json -text
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+schemas/**/*.json text eol=lf

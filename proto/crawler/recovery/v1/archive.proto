@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package crawler.recovery.v1;
+import "crawler/agent/v2/task_protocol.proto";
+option go_package = "crawler-platform/contracts/gen/recovery/v1;recoveryv1";
+
+// ArchiveRecovery is the only bounded read path that lets an already
+// authenticated Worker reclaim the master->worker frames for a dispatch whose
+// terminal resolution is durably committed in PostgreSQL, but whose
+// DurableAck / TerminalCommitted receipt was lost with the stream.
+//
+// It grants NO execution authority. Rebind never returns a TaskOffer, never
+// re-emits the task payload, never creates or mutates a run/attempt/lease, and
+// never acknowledges a queue entry. The returned envelope only re-binds the
+// original admitted assignment so the Worker can replay its durable spool and
+// accept the stored receipts.
+service ArchiveRecovery {
+  rpc Rebind(RebindRequest) returns (RebindResponse);
+}
+
+// RebindRequest binds the recovery attempt to one terminal-committed dispatch.
+// worker_id must equal the verified mTLS principal, and token_sha256 is the
+// lowercase SHA-256 of the original lease token. The plaintext lease token is
+// never sent in the request nor written to a durable journal; the backend
+// re-reads it from the immutable Outbox row and returns it only in the
+// in-memory response envelope over the authenticated mTLS channel.
+message RebindRequest {
+  string worker_id = 1;
+  string run_id = 2;
+  string attempt_id = 3;
+  string dispatch_id = 4;
+  uint64 fencing_generation = 5;
+  string token_sha256 = 6;
+  // The Worker's durable TerminalReport message id: the same value it will
+  // replay. The backend must match it against the committed terminal report.
+  string terminal_message_id = 7;
+}
+
+// RebindResponse carries only the master->worker receipts for the original
+// assignment. Absence of a body means that receipt was never committed.
+message RebindResponse {
+  crawler.agent.v2.TaskEnvelope envelope = 1;
+  crawler.agent.v2.TerminalCommitted terminal_committed = 2;
+}

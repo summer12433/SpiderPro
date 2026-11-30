@@ -1,0 +1,9 @@
+# Incomplete operator input, NOT a deployable production configuration.
+schema: crawler.infrastructure.v1
+project_name: crawler-platform
+master_root: /home/crawler-platform
+ipam:
+  status: pending
+  subnet: null
+  approval_reference: null
+  known_subnets: []

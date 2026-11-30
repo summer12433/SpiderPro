@@ -1,0 +1,15 @@
+# Isolated pinned contract/protocol/storage dependencies; never system site-packages.
+-r schemas/requirements.txt
+PyYAML==6.0.3
+protobuf==7.36.2
+grpcio-tools==1.84.1
+grpcio==1.84.1
+setuptools==84.2.1
+typing-extensions==4.16.0
+psycopg[binary]==3.3.6
+fastapi==0.115.12
+starlette==0.46.2
+pydantic==2.11.4
+uvicorn==0.34.2
+httpx==0.28.1
+

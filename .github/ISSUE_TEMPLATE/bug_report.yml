@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in SpiderPro
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Please **never** include passwords, private keys, tokens, cookies, or live webhook URLs.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Quickstart / Docker Compose
+        - Management API / Scheduler / Web UI
+        - Go Gateway / Edge Router
+        - Go Worker Agent (Linux / Windows / Docker)
+        - PostgreSQL Migrations / Backup / DR Drill
+        - Telemetry SDK / Ops CLI
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - OS & Arch (e.g., Ubuntu 24.04 x86_64 / Windows 11):
+        - Deployment Mode (Docker Compose quickstart / native systemd):
+        - Python / Go / Docker version:
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. See error ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (Sanitized)
+      render: shell

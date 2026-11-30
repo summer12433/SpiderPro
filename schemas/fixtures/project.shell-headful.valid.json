@@ -1,0 +1,27 @@
+{
+  "name": "fixture-crawler",
+  "version": "2026.10.23.1",
+  "source": {
+    "kind": "zip",
+    "artifact_id": "fixture-artifact-001",
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "entrypoint": {
+    "mode": "shell",
+    "command": "Write-Output fixture",
+    "shell": "powershell"
+  },
+  "runtime_profile": "fixture-win2016-python-node",
+  "tags": [
+    "fixture"
+  ],
+  "worker_selector": {
+    "os": "windows",
+    "interactive": true
+  },
+  "browser": {
+    "required": true,
+    "mode": "headful",
+    "session": "interactive"
+  }
+}

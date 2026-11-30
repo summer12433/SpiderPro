@@ -1,0 +1,49 @@
+# Crawler monitoring platform Worker agent - systemd unit template.
+#
+# Every __PLACEHOLDER__ must be replaced with an explicit absolute value by
+# deploy/worker-service/linux/install-worker-service.sh in plan mode. The unit
+# never relies on a caller environment, a relative path, or root.
+#
+# Rendered output is a PLAN ARTIFACT. Nothing here creates, enables, starts,
+# stops, or removes a service by itself.
+
+[Unit]
+Description=__DESCRIPTION__
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Explicit identity and working directory: the Worker must not inherit the
+# launcher's cwd and must never run as root by default.
+User=__USER__
+Group=__GROUP__
+WorkingDirectory=__ROOT__
+# --config must be absolute; the Worker CLI rejects a relative path outright.
+ExecStart=__BINARY__ --config __CONFIG__
+# SIGTERM becomes a lifecycle STOP: the process cancels its agent runner and
+# waits Options.StopTimeout before reporting a bounded timeout failure.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStartSec=__TIMEOUT_START_SEC__
+TimeoutStopSec=__TIMEOUT_STOP_SEC__
+Restart=on-failure
+RestartPreventExitStatus=2
+SuccessExitStatus=0
+
+# Hardening baseline. The installation root is the only writable tree: journal,
+# spool, and LocalFS artifacts all live inside it.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=__ROOT__
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

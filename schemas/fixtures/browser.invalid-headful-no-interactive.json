@@ -1,0 +1,12 @@
+{
+  "browser_id": "fixture-chrome",
+  "kind": "chrome",
+  "binary_path": "C:\\Browsers\\Chrome\\chrome.exe",
+  "protocol": "cdp",
+  "version": "fixed-test-version",
+  "headful": true,
+  "platform": "windows",
+  "labels": [
+    "browser"
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "postgres": {"uid": null, "gid": null},
+  "redis": {"uid": null, "gid": null},
+  "storage": {"uid": null, "gid": null}
+}

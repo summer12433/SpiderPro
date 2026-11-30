@@ -1,0 +1,10 @@
+{
+  "config_contract": "crawler.project-config.v1",
+  "schemas": {
+    "browser.schema.json": "3646ff41baf84535833413bea3cb2d0ccc0a15f9c77b947e41eaf94b90c7a584",
+    "event.schema.json": "95208b38422a0a56cdba7e347eeab80e1ea4a416ff6d0157b65393f9bbcbdf3f",
+    "project.schema.json": "ae8f2b621f3c1db478fa4cb851f0ca5d5f26489a64347662748e15bb49eee624",
+    "runtime.schema.json": "ed91d94c4a5ee0f566e63be5f9fd0011c4051abfc1bd3bd049eb7f99c5403ba4",
+    "task.schema.json": "302b4951a72b5673182e6f078edcce733c1d2b5dd13e83d66e5e8815c0187964"
+  }
+}

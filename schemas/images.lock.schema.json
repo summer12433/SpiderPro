@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/images.v1.schema.json",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema", "platform", "images"],
+  "$defs": {
+    "image": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "reference", "archive_name", "archive_sha256", "evidence_reference"],
+      "properties": {
+        "status": {"enum": ["pending", "locked"]},
+        "reference": {"type": ["string", "null"], "maxLength": 512},
+        "archive_name": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.tar(?:\\.gz)?$"},
+        "archive_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "evidence_reference": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{2,127}$"}
+      }
+    }
+  },
+  "properties": {
+    "schema": {"const": "crawler.images.v1"},
+    "platform": {"enum": ["linux/amd64"]},
+    "images": {
+      "type": "object", "additionalProperties": false, "required": ["postgres", "redis"],
+      "properties": {"postgres": {"$ref": "#/$defs/image"}, "redis": {"$ref": "#/$defs/image"}}
+    }
+  }
+}

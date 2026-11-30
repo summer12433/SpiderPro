@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/runtime.schema.json",
+  "title": "Worker runtime profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["profile_id", "os", "arch", "max_concurrency", "labels"],
+  "properties": {
+    "profile_id": { "type": "string", "minLength": 1 },
+    "os": { "type": "string", "enum": ["linux", "windows"] },
+    "arch": { "type": "string", "enum": ["amd64", "arm64"] },
+    "python": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "path"],
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "venv": { "type": "string" },
+        "requirements_hash": { "type": "string", "pattern": "^sha256:[a-fA-F0-9]{64}$" }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "path"],
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "lock_hash": { "type": "string", "pattern": "^sha256:[a-fA-F0-9]{64}$" }
+      }
+    },
+    "browser_profiles": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "package_sources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "python_index": { "type": "string", "format": "uri" },
+        "node_registry": { "type": "string", "format": "uri" },
+        "offline_wheelhouse": { "type": "string" },
+        "offline_npm_cache": { "type": "string" }
+      }
+    },
+    "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 100 },
+    "labels": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+  }
+}

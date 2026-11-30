@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crawler-platform.internal/schemas/browser.schema.json",
+  "title": "Browser profile",
+  "type": "object",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "required": ["headful", "platform"],
+        "properties": { "headful": { "const": true }, "platform": { "const": "windows" } }
+      },
+      "then": { "properties": { "labels": { "contains": { "const": "interactive" } } } }
+    },
+    {
+      "if": { "required": ["protocol"], "properties": { "protocol": { "const": "webdriver" } } },
+      "then": {
+        "required": ["driver_path", "driver_version"],
+        "properties": { "driver_path": { "minLength": 1 }, "driver_version": { "minLength": 1 } }
+      }
+    }
+  ],
+  "required": ["browser_id", "kind", "binary_path", "protocol", "version", "headful", "platform", "labels"],
+  "properties": {
+    "browser_id": { "type": "string", "minLength": 1 },
+    "kind": { "type": "string", "enum": ["chrome", "chromium", "cloakbrowser", "custom"] },
+    "binary_path": { "type": "string", "minLength": 1 },
+    "driver_path": { "type": "string" },
+    "protocol": { "type": "string", "enum": ["cdp", "webdriver", "custom"] },
+    "version": { "type": "string", "minLength": 1 },
+    "driver_version": { "type": "string" },
+    "headful": { "type": "boolean" },
+    "platform": { "type": "string", "enum": ["linux", "windows"] },
+    "labels": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+  }
+}

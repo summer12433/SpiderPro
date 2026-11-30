@@ -1,0 +1,47 @@
+syntax = "proto3";
+package crawler.control.v1;
+import "google/protobuf/timestamp.proto";
+import "crawler/agent/v2/task_protocol.proto";
+option go_package = "crawler-platform/contracts/gen/control/v1;controlv1";
+
+// Forward-only extension. Frozen task v2 and Gateway v1 are not modified.
+// Bind reads existing PG authority; it NEVER creates/renews a lease or grants
+// a new attempt. Confirm is a control receipt, never a log ACK or queue XACK.
+service ExecutionControl {
+  rpc Bind(BindRequest) returns (BindResponse);
+  rpc Confirm(ControlReceipt) returns (ControlCommitted);
+}
+message BindRequest {
+  string worker_id = 1;
+  string run_id = 2;
+  string attempt_id = 3;
+  string dispatch_id = 4;
+  uint64 fencing_generation = 5;
+  string token_sha256 = 6;
+}
+message BindResponse {
+  crawler.agent.v2.TaskEnvelope envelope = 1;
+  google.protobuf.Timestamp server_time = 2;
+  google.protobuf.Timestamp lease_expires_at = 3;
+  // Stable outstanding commands only, no TaskOffer/payload/execution grant.
+  repeated crawler.agent.v2.MasterTaskMessage pending_controls = 4;
+}
+enum ControlKind { CONTROL_UNSPECIFIED = 0; CANCEL = 1; LEASE_RENEW = 2; }
+enum ControlStatus { STATUS_UNSPECIFIED = 0; APPLIED = 1; REJECTED = 2; }
+message ControlReceipt {
+  BindRequest binding = 1;
+  string control_message_id = 2;
+  string message_sha256 = 3;
+  ControlKind kind = 4;
+  ControlStatus status = 5;
+  string code = 6;
+  // Present only for an applied renewal; the PG authoritative deadline,
+  // not delivery time + lease_seconds. CANCEL/APPLIED means reaped OR no
+  // process was ever granted execution; socket Send is never sufficient.
+  google.protobuf.Timestamp lease_expires_at = 7;
+}
+message ControlCommitted {
+  string control_message_id = 1;
+  string commit_id = 2;
+  bool duplicate = 3;
+}

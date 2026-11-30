@@ -1,0 +1,16 @@
+services:
+  taskpyro-worker:
+    build: .
+    container_name: taskpyro-worker-${WORKER_ID:-node01}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Shanghai
+      - MASTER_URL=${MASTER_URL:?Set MASTER_URL in .env or the shell environment}
+      - WORKER_ID=${WORKER_ID:-docker-node-01}
+      - JOIN_TOKEN=${JOIN_TOKEN:?Set JOIN_TOKEN in .env or the shell environment}
+      - PIP_INDEX_URL=${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+      - NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY:-https://registry.npmmirror.com}
+    volumes:
+      - ./data:/data
