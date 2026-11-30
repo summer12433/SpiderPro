@@ -13775,23 +13775,125 @@ if __name__ == "__main__":
         nums = [int(x) for x in re.findall(r"\d+", (ver_str or "").lstrip("vV"))[:4]]
         return tuple(nums) if nums else (0,)
 
+    DEFAULT_GITHUB_REPO = "summer12433/SpiderPro"
+
+    @staticmethod
+    def _normalize_github_repo(raw: str) -> str:
+        val = (raw or "").strip()
+        if not val:
+            return ""
+        val = val.split("#", 1)[0].split("?", 1)[0].strip()
+        m = re.match(
+            r"^(?:(?:https?://)?(?:www\.)?github\.com/|git@github\.com:)([A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,100})(?:\.git)?(?:/.*)?$",
+            val,
+            re.IGNORECASE,
+        )
+        if m:
+            repo = m.group(1)
+        else:
+            repo = val.strip("/")
+        if repo.endswith(".git"):
+            repo = repo[:-4]
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,100}", repo):
+            return ""
+        return repo
+
+    @staticmethod
+    def _is_container_deployment() -> bool:
+        mode = os.environ.get("SPIDERPRO_DEPLOY_MODE", "").strip().lower()
+        if mode in {"docker", "container", "compose"}:
+            return True
+        if mode in {"systemd", "host", "native"}:
+            return False
+        return Path("/.dockerenv").exists() or Path("/app/deploy/quickstart/entrypoint.py").is_file()
+
+    @staticmethod
+    def _parse_github_releases_atom(xml_text: str, repo: str) -> dict | None:
+        import html as _html
+        import xml.etree.ElementTree as ET
+        if not xml_text or "<!DOCTYPE" in xml_text.upper() or "<!ENTITY" in xml_text.upper():
+            return None
+        try:
+            root = ET.fromstring(xml_text[:524288])
+        except Exception:
+            return None
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        entry = root.find("a:entry", ns)
+        if entry is None:
+            return None
+        title = (entry.findtext("a:title", "", ns) or "").strip()
+        updated = (entry.findtext("a:updated", "", ns) or "").strip() or None
+        link_el = entry.find("a:link", ns)
+        href = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
+        m = re.search(r"/releases/tag/([^/?#]+)", href)
+        tag = m.group(1).strip() if m else title
+        if not tag:
+            return None
+        raw_content = (entry.findtext("a:content", "", ns) or "").strip()
+        notes = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", raw_content))).strip()[:2000]
+        return {
+            "latest_version": tag,
+            "release_url": href or f"https://github.com/{repo}/releases/tag/{tag}",
+            "published_at": updated,
+            "release_notes": notes,
+            "source": "github_atom",
+        }
+
+    def _fetch_github_latest_release_fallback(self, repo: str, user_agent: str) -> dict | None:
+        import urllib.request
+        atom_headers = {"Accept": "application/atom+xml, application/xml, text/xml", "User-Agent": user_agent}
+        try:
+            req_atom = urllib.request.Request(f"https://github.com/{repo}/releases.atom", headers=atom_headers, method="GET")
+            with urllib.request.urlopen(req_atom, timeout=12) as resp_atom:
+                parsed = self._parse_github_releases_atom(resp_atom.read(524288).decode("utf-8", errors="replace"), repo)
+            if parsed is not None:
+                return parsed
+        except Exception:
+            pass
+        try:
+            req_web = urllib.request.Request(
+                f"https://github.com/{repo}/releases/latest",
+                headers={"User-Agent": user_agent},
+                method="GET",
+            )
+            with urllib.request.urlopen(req_web, timeout=12) as resp_web:
+                final_url = str(resp_web.geturl() or "")
+            m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+            if m:
+                tag = m.group(1).strip()
+                return {
+                    "latest_version": tag,
+                    "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+                    "published_at": None,
+                    "release_notes": "",
+                    "source": "github_redirect",
+                }
+        except Exception:
+            pass
+        return None
+
     def get_system_update_status(self) -> dict:
         cur_ver = self._current_platform_version()
-        env_repo = os.environ.get("SPIDERPRO_GITHUB_REPO", "").strip()
+        env_repo = self._normalize_github_repo(os.environ.get("SPIDERPRO_GITHUB_REPO", ""))
         rec = None
         try:
             rec = self._latest_entity_map("notification_config").get("system_update:config")
         except Exception:
             rec = None
         pl = (rec.get("payload") or {}) if (rec and rec.get("action") == "UPSERT") else {}
-        repo = str(pl.get("github_repo") or env_repo or "").strip()
+        repo = self._normalize_github_repo(str(pl.get("github_repo") or "")) or env_repo or self.DEFAULT_GITHUB_REPO
         latest_ver = str(pl.get("latest_version") or "").strip()
         has_upd = bool(latest_ver and self._parse_semver_tuple(latest_ver) > self._parse_semver_tuple(cur_ver))
-        cmd = (
-            f"sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo {repo}"
-            if repo else
-            "sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo <owner/repo>"
-        )
+        is_container = self._is_container_deployment()
+        if is_container:
+            cmd = "cd deploy/quickstart && git pull && docker compose up -d --build"
+        else:
+            ver_arg = f" --version {latest_ver}" if (has_upd and latest_ver) else ""
+            cmd = (
+                f"sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo {repo}{ver_arg}"
+                if repo else
+                "sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo summer12433/SpiderPro"
+            )
         return {
             "current_version": cur_ver,
             "github_repo": repo,
@@ -13801,6 +13903,8 @@ if __name__ == "__main__":
             "published_at": pl.get("published_at"),
             "release_notes": str(pl.get("release_notes") or ""),
             "checked_at": pl.get("checked_at"),
+            "deploy_mode": "docker" if is_container else "systemd",
+            "source": str(pl.get("source") or ""),
             "upgrade_command": cmd,
         }
 
@@ -13808,21 +13912,27 @@ if __name__ == "__main__":
         import urllib.error
         import urllib.request
         cur_status = self.get_system_update_status()
-        repo = (github_repo or cur_status.get("github_repo") or "").strip().strip("/")
-        if repo.startswith("https://github.com/"):
-            repo = repo[len("https://github.com/"):].strip("/")
-            if repo.endswith(".git"):
-                repo = repo[:-4]
-        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,100}", repo):
+        raw_input = (github_repo or "").strip()
+        if raw_input:
+            repo = self._normalize_github_repo(raw_input)
+        else:
+            repo = self._normalize_github_repo(str(cur_status.get("github_repo") or "")) or self.DEFAULT_GITHUB_REPO
+        if not repo:
             raise ManagementError("MANAGEMENT_UPDATE_REPO_NOT_CONFIGURED", 400)
+        user_agent = "SpiderPro-UpdateChecker/1.0"
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": "SpiderPro-UpdateChecker/1.0",
+            "User-Agent": user_agent,
         }
+        gh_token = (os.environ.get("SPIDERPRO_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        if gh_token:
+            headers["Authorization"] = f"Bearer {gh_token}"
         latest_ver = ""
         release_url = f"https://github.com/{repo}/releases"
         published_at = None
         release_notes = ""
+        source = "github_api"
+        api_failed = False
         try:
             req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest", headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=12) as resp:
@@ -13840,15 +13950,27 @@ if __name__ == "__main__":
                     if isinstance(tags, list) and tags:
                         latest_ver = str(tags[0].get("name") or "").strip()
                         release_url = f"https://github.com/{repo}/releases/tag/{latest_ver}"
+                        source = "github_tags"
                     else:
                         latest_ver = cur_status["current_version"]
                         release_notes = "该 GitHub 仓库暂未发布 Release / Tag。"
+                        source = "github_empty"
                 except Exception:
-                    raise ManagementError("MANAGEMENT_UPDATE_CHECK_FAILED", 502)
+                    api_failed = True
             else:
-                raise ManagementError("MANAGEMENT_UPDATE_CHECK_FAILED", 502)
+                api_failed = True
         except Exception:
-            raise ManagementError("MANAGEMENT_UPDATE_CHECK_FAILED", 502)
+            api_failed = True
+
+        if api_failed or not latest_ver:
+            fallback = self._fetch_github_latest_release_fallback(repo, user_agent)
+            if fallback is None:
+                raise ManagementError("MANAGEMENT_UPDATE_CHECK_FAILED", 502)
+            latest_ver = fallback["latest_version"]
+            release_url = fallback["release_url"]
+            published_at = fallback["published_at"]
+            release_notes = fallback["release_notes"]
+            source = fallback["source"]
 
         checked_at = datetime.now(timezone.utc).isoformat()
         self.record_entity_lifecycle(
@@ -13860,6 +13982,7 @@ if __name__ == "__main__":
                 "published_at": published_at,
                 "release_notes": release_notes,
                 "checked_at": checked_at,
+                "source": source,
             },
             key=f"sysupd:{key[:96]}"[:128],
         )

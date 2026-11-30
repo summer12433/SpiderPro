@@ -145,6 +145,22 @@ jobs:
           curl -skf -b "${COOKIE_JAR}" https://127.0.0.1:18446/api/v1/workers >/dev/null
           echo "CHECK_OK: authenticated /api/v1/{me,projects,workers} returned 200"
 
+          # 6b. Verify live GitHub update check API against https://github.com/summer12433/SpiderPro
+          UPD_BODY="$(curl -skf -b "${COOKIE_JAR}" \
+            -X POST https://127.0.0.1:18446/api/v1/settings/check-update \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: ci-github-update-check-1' \
+            -d '{"github_repo":"https://github.com/summer12433/SpiderPro"}')"
+          python3 -c '
+          import json, sys
+          d = json.loads(sys.argv[1])
+          assert d["github_repo"] == "summer12433/SpiderPro", d
+          assert d["current_version"].startswith("v"), d
+          assert d["latest_version"] and d["latest_version"].startswith("v"), d
+          assert d["deploy_mode"] == "docker", d
+          print("CHECK_OK: live GitHub update API verified:", d["github_repo"], d["current_version"], "->", d["latest_version"], "source=" + d.get("source", ""))
+          ' "${UPD_BODY}"
+
           # 7. Verify logout invalidates session token server-side immediately
           LOGOUT_CODE="$(curl -sk -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' \
             -X POST https://127.0.0.1:18446/api/v1/users/logout \
@@ -157,6 +173,29 @@ jobs:
 
           # 8. Verify edge-router mTLS listener accepts TCP connection on 18443
           python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 18443), timeout=5); s.close(); print("CHECK_OK: edge-router TCP 18443 reachable")'
+
+          # 9. Verify upgrade-master.sh dry-run & non-destructive sandbox upgrade from https://github.com/summer12433/SpiderPro
+          bash -n ../scripts/upgrade-master.sh
+          bash ../scripts/upgrade-master.sh --repo https://github.com/summer12433/SpiderPro --dry-run
+          SANDBOX="/tmp/spiderpro-upgrade-sandbox"
+          rm -rf "${SANDBOX}"
+          mkdir -p "${SANDBOX}/app/src/crawler_management" "${SANDBOX}/bin" "${SANDBOX}/var/projects" "${SANDBOX}/etc" "${SANDBOX}/secrets" "${SANDBOX}/deploy/scripts"
+          printf 'v0.9.0\n' > "${SANDBOX}/app/VERSION"
+          printf 'keep-project-data\n' > "${SANDBOX}/var/projects/sentinel.txt"
+          printf '{"keep":true}\n' > "${SANDBOX}/etc/management-https.json"
+          printf 'keep-secret\n' > "${SANDBOX}/secrets/ca.key"
+          printf '# old proxy\n' > "${SANDBOX}/bin/public-ui-proxy.py"
+          bash ../scripts/upgrade-master.sh --repo https://github.com/summer12433/SpiderPro --app-root "${SANDBOX}" --skip-restart
+          UPGRADED_VER="$(tr -d '\r\n' < "${SANDBOX}/app/VERSION")"
+          test "${UPGRADED_VER}" != "v0.9.0"
+          printf '%s\n' "${UPGRADED_VER}" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'
+          test "$(cat "${SANDBOX}/var/projects/sentinel.txt")" = "keep-project-data"
+          test "$(cat "${SANDBOX}/etc/management-https.json")" = '{"keep":true}'
+          test "$(cat "${SANDBOX}/secrets/ca.key")" = "keep-secret"
+          test -d "${SANDBOX}"/deploy/upgrade-backup-*/app
+          test "$(tr -d '\r\n' < "${SANDBOX}"/deploy/upgrade-backup-*/app/VERSION)" = "v0.9.0"
+          rm -rf "${SANDBOX}"
+          echo "CHECK_OK: upgrade-master.sh dry-run & non-destructive sandbox upgrade (v0.9.0 -> ${UPGRADED_VER}) passed"
           echo "QUICKSTART_DOCKER_SMOKE_PASSED"
       - name: Dump container logs on failure
         if: failure()

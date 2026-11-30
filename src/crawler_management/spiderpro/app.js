@@ -13765,10 +13765,9 @@ if ($("tp-nav-sub-update")) {
 }
 if ($("tp-check-update-btn")) {
   $("tp-check-update-btn").addEventListener("click", async () => {
-    const repo = $("tp-update-repo-input") ? $("tp-update-repo-input").value.trim() : "";
-    if (!repo) {
-      fail(new Error("请先输入 GitHub 仓库地址（如 owner/crawler-monitor）"), $("tp-check-update-status"));
-      return;
+    const repo = ($("tp-update-repo-input") ? $("tp-update-repo-input").value.trim() : "") || "summer12433/SpiderPro";
+    if ($("tp-update-repo-input") && !$("tp-update-repo-input").value.trim()) {
+      $("tp-update-repo-input").value = repo;
     }
     const btn = $("tp-check-update-btn");
     if (btn) btn.disabled = true;

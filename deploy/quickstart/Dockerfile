@@ -37,7 +37,7 @@ COPY migrations /app/migrations
 COPY sdk /app/sdk
 COPY deploy/scripts /app/deploy/scripts
 COPY deploy/quickstart/entrypoint.py /app/deploy/quickstart/entrypoint.py
-COPY management_api.py migrate_database.py /app/
+COPY management_api.py migrate_database.py VERSION /app/
 
 RUN chmod 0755 /app/bin/gateway-daemon /app/bin/edge-router /app/bin/project-cache /app/bin/project-install && \
     mkdir -p /data && \

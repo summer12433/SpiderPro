@@ -2642,16 +2642,16 @@ axios@1.7.7</textarea></label>
                 </div>
               </div>
               <label class="tp-field-block sp-hidden-ver-row"><span>当前运行版本</span><input id="tp-update-cur-ver" type="text" value="v1.0.0" readonly></label>
-              <label class="tp-field-block"><span>GitHub 开源仓库 (owner/repo 或仓库 URL)</span><input id="tp-update-repo-input" type="text" placeholder="例如 your-org/crawler-monitor 或 https://github.com/your-org/crawler-monitor"></label>
+              <label class="tp-field-block"><span>GitHub 开源仓库 (owner/repo 或仓库 URL)</span><input id="tp-update-repo-input" type="text" placeholder="默认 summer12433/SpiderPro（支持 owner/repo 或完整 GitHub URL）"></label>
               <div class="row-actions tp-row-wrap tp-aicfg-actions-row">
                 <button id="tp-check-update-btn" type="button" class="primary-button tp-dark-btn">🔍 检查 GitHub 更新</button>
                 <button id="tp-copy-update-cmd-btn" type="button" class="secondary-button">📋 复制升级命令</button>
               </div>
-              <span id="tp-check-update-status" class="inline-status" role="status">请配置 GitHub 仓库后点击「检查 GitHub 更新」。</span>
+              <span id="tp-check-update-status" class="inline-status" role="status">默认已指向 summer12433/SpiderPro，点击「检查 GitHub 更新」立即核验最新版本。</span>
             </div>
             <div id="tp-update-result-box" class="sp-glass-sub-island sp-update-right-island">
               <div class="sp-sub-island-head"><strong>无损覆盖升级命令（主控服务器执行）</strong><span class="sp-mini-badge">零数据丢失</span></div>
-              <pre id="tp-update-cmd-preview" class="tp-update-cmd-preview">sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo &lt;owner/repo&gt;</pre>
+              <pre id="tp-update-cmd-preview" class="tp-update-cmd-preview">sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo summer12433/SpiderPro</pre>
               <div class="sp-safeguard-3">
                 <div class="sp-safeguard-tile"><span class="sp-sg-ico">🗄</span><strong>PostgreSQL 数据无损保留</strong><small>升级前自动备份，仅前向执行新增迁移</small></div>
                 <div class="sp-safeguard-tile"><span class="sp-sg-ico">📦</span><strong>var/projects 与运行环境保留</strong><small>不覆盖已上传项目包、节点与密钥证书</small></div>
