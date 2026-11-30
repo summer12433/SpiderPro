@@ -2,9 +2,10 @@
 # SpiderPro — 无损覆盖升级脚本 (Non-Destructive In-Place Upgrade)
 # 保障边界：
 #   1. 绝不覆盖或清空 PostgreSQL / Redis 数据卷、已发布爬虫项目包(var/projects)、本地配置(etc/*.json)与密钥证书(secrets/)；
-#   2. 升级前先在临时目录校验发布包结构与全部 SQL 迁移 SHA-256 完整性，再完整备份当前 app/ 与 public-ui-proxy.py；
+#   2. 升级前先在临时目录校验发布包结构与全部 SQL 迁移 SHA-256 完整性，再完整备份当前 app/、public-ui-proxy.py、运行时清单与 preflight pin；
 #   3. 优先通过 github.com/releases/latest 重定向解析版本并走 codeload 下载，彻底免疫 api.github.com 60次/小时匿名限流；
-#   4. 重启后通过原生 HTTPS 轮询核验 /healthz（含 status 字段），若异常立即自动回滚至升级前备份。
+#   4. 自动适配加固型 systemd 主控（重建 etc/python-runtime-manifest.json + 轮换 preflight SHA-256 pin + 执行真实 preflight）与 PG17 容器增量前向迁移；
+#   5. 重启后通过原生 HTTPS 轮询核验 /healthz（含 status 字段），若异常立即自动回滚至升级前备份。
 set -euo pipefail
 
 APP_ROOT="${SPIDERPRO_MASTER_ROOT:-/home/crawler-platform-master}"
@@ -156,6 +157,20 @@ if [[ ! -d "${APP_ROOT}/app" ]]; then
   exit 1
 fi
 
+MANIFEST_FILE="${APP_ROOT}/etc/python-runtime-manifest.json"
+MANIFEST_BUILDER="${APP_ROOT}/app/tools/build_python_https_manifest.py"
+HAS_RUNTIME_MANIFEST=0
+OLD_MANIFEST_SHA=""
+if [[ -f "$MANIFEST_FILE" && -f "$MANIFEST_BUILDER" ]]; then
+  HAS_RUNTIME_MANIFEST=1
+  OLD_MANIFEST_SHA="$("$PYTHON_BIN" -I -B -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$MANIFEST_FILE")"
+fi
+
+APP_OWNER=""
+if [[ "$(id -u)" -eq 0 ]]; then
+  APP_OWNER="$(stat -c '%u:%g' "${APP_ROOT}/app" 2>/dev/null || echo '0:0')"
+fi
+
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP_DIR="${APP_ROOT}/deploy/upgrade-backup-${TS}"
 echo "[2/5] 正在备份当前代码至 ${BACKUP_DIR}（保留数据库、爬虫项目包与密钥配置不动）..."
@@ -163,6 +178,16 @@ mkdir -p "$BACKUP_DIR"
 cp -a "${APP_ROOT}/app" "$BACKUP_DIR/app"
 if [[ -f "${APP_ROOT}/bin/public-ui-proxy.py" ]]; then
   cp -a "${APP_ROOT}/bin/public-ui-proxy.py" "$BACKUP_DIR/public-ui-proxy.py"
+fi
+if [[ "$HAS_RUNTIME_MANIFEST" -eq 1 ]]; then
+  mkdir -p "$BACKUP_DIR/etc" "$BACKUP_DIR/deploy/preflight"
+  cp -a "$MANIFEST_FILE" "$BACKUP_DIR/etc/python-runtime-manifest.json"
+  for role in management-https worker-artifacts; do
+    pin_f="${APP_ROOT}/deploy/preflight/crawler-platform-master-${role}.sh"
+    if [[ -f "$pin_f" ]]; then
+      cp -a "$pin_f" "$BACKUP_DIR/deploy/preflight/crawler-platform-master-${role}.sh"
+    fi
+  done
 fi
 
 rollback() {
@@ -172,6 +197,15 @@ rollback() {
   if [[ -f "$BACKUP_DIR/public-ui-proxy.py" ]]; then
     cp -a "$BACKUP_DIR/public-ui-proxy.py" "${APP_ROOT}/bin/public-ui-proxy.py"
   fi
+  if [[ -f "$BACKUP_DIR/etc/python-runtime-manifest.json" ]]; then
+    cp -a "$BACKUP_DIR/etc/python-runtime-manifest.json" "$MANIFEST_FILE"
+  fi
+  for role in management-https worker-artifacts; do
+    bak_pin="$BACKUP_DIR/deploy/preflight/crawler-platform-master-${role}.sh"
+    if [[ -f "$bak_pin" ]]; then
+      cp -a "$bak_pin" "${APP_ROOT}/deploy/preflight/crawler-platform-master-${role}.sh"
+    fi
+  done
   if [[ "$SKIP_RESTART" -eq 0 ]]; then
     systemctl restart crawler-platform-master-management-https.service crawler-platform-master-public-ui.service || true
   fi
@@ -203,8 +237,64 @@ if [[ -f "$SRC_ROOT/deploy/scripts/upgrade-master.sh" && -d "${APP_ROOT}/deploy/
   chmod 0755 "${APP_ROOT}/deploy/scripts/upgrade-master.sh"
 fi
 find "${APP_ROOT}/app" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
+if [[ -n "$APP_OWNER" ]]; then
+  chown -R "$APP_OWNER" "${APP_ROOT}/app"
+fi
+chmod -R u+rwX,go+rX,go-w "${APP_ROOT}/app"
 
-echo "[4/5] 正在核验已安装 SQL 迁移清单（并在配置 SPIDERPRO_PG_DSN 时执行前向迁移）..."
+if [[ "$HAS_RUNTIME_MANIFEST" -eq 1 ]]; then
+  echo "[3b/5] 正在重建加固运行时清单并轮换 preflight SHA-256 Pin..."
+  "$PYTHON_BIN" -I -B - "${APP_ROOT}" "$MANIFEST_FILE" "$OLD_MANIFEST_SHA" <<'PY'
+import hashlib, importlib.util, json, os, pathlib, stat, sys, time
+
+app_root = pathlib.Path(sys.argv[1])
+manifest_path = pathlib.Path(sys.argv[2])
+old_sha = sys.argv[3]
+
+spec = importlib.util.spec_from_file_location("builder", app_root / "app/tools/build_python_https_manifest.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+payload = mod.manifest_bytes(mod.inventory(app_root))
+
+def atomic_write(target: pathlib.Path, data: bytes):
+    mode = stat.S_IMODE(target.stat().st_mode)
+    tmp = target.with_name(f"{target.name}.upg-{time.time_ns()}")
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, target)
+
+atomic_write(manifest_path, payload)
+new_sha = hashlib.sha256(payload).hexdigest()
+old_pin = f"checked {manifest_path} file {old_sha}".encode("utf-8")
+new_pin = f"checked {manifest_path} file {new_sha}".encode("utf-8")
+updated = 0
+for role in ("management-https", "worker-artifacts"):
+    pin_file = app_root / "deploy/preflight" / f"crawler-platform-master-{role}.sh"
+    if not pin_file.is_file():
+        continue
+    raw = pin_file.read_bytes()
+    if old_pin in raw:
+        if raw.count(old_pin) != 1:
+            raise RuntimeError(f"PREFLIGHT_PIN_BASELINE_INVALID:{pin_file.name}")
+        atomic_write(pin_file, raw.replace(old_pin, new_pin))
+        updated += 1
+print(f"[MANIFEST] sha256={new_sha[:12]} preflight_pins_updated={updated}")
+PY
+  if [[ "$SKIP_RESTART" -eq 0 ]]; then
+    for role in management-https worker-artifacts; do
+      pin_f="${APP_ROOT}/deploy/preflight/crawler-platform-master-${role}.sh"
+      if [[ -f "$pin_f" ]]; then
+        /bin/bash "$pin_f" >/dev/null
+      fi
+    done
+  fi
+fi
+
+echo "[4/5] 正在核验已安装 SQL 迁移清单并按需执行前向数据库迁移..."
 "$PYTHON_BIN" -I -B "${APP_ROOT}/app/migrate_database.py" --plan >/dev/null
 if [[ -n "${SPIDERPRO_PG_DSN:-}" ]]; then
   "$PYTHON_BIN" -I -B - "${APP_ROOT}/app" <<'PY'
@@ -229,8 +319,52 @@ class _Adapter:
 
 with psycopg.connect(os.environ["SPIDERPRO_PG_DSN"], autocommit=False) as conn:
     res = apply_migrations(_Adapter(conn), load_migrations(app_dir / "migrations"))
-    print(f"[MIGRATE] current_version={res.get('current_version')} applied={len(res.get('applied') or [])}")
+    print(f"[MIGRATE] dsn current_version={res.get('current_version')} applied={len(res.get('applied') or [])}")
 PY
+elif command -v docker >/dev/null 2>&1; then
+  PG_CTR="${SPIDERPRO_PG_CONTAINER:-crawler-platform-infra-postgres-1}"
+  PG_USR="${SPIDERPRO_PG_USER:-crawler_admin}"
+  PG_DB="${SPIDERPRO_PG_DB:-crawler_platform}"
+  if [[ "$(docker inspect -f '{{.State.Running}}' "$PG_CTR" 2>/dev/null || true)" == "true" ]]; then
+    "$PYTHON_BIN" -I -B - "${APP_ROOT}/app" "$PG_CTR" "$PG_USR" "$PG_DB" <<'PY'
+import hashlib, json, subprocess, sys
+from pathlib import Path
+
+app_dir, ctr, usr, db = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+mig_dir = app_dir / "migrations"
+manifest = json.loads((mig_dir / "manifest.json").read_text(encoding="utf-8"))
+revs = manifest.get("revisions") or []
+psql = ["docker", "exec", "-i", ctr, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", usr, "-d", db]
+cur_r = subprocess.run([*psql, "-Atc", "SELECT COALESCE(max(version), 0) FROM crawler_meta.schema_migrations"], capture_output=True, text=True, timeout=30)
+if cur_r.returncode != 0:
+    raise RuntimeError("PG_CONTAINER_SCHEMA_QUERY_FAILED")
+cur_ver = int(cur_r.stdout.strip() or "0")
+applied = 0
+for item in sorted(revs, key=lambda r: int(r["version"])):
+    ver = int(item["version"])
+    if ver <= cur_ver:
+        continue
+    if ver != cur_ver + 1:
+        raise RuntimeError(f"MIGRATION_GAP:{cur_ver}->{ver}")
+    sql_path = mig_dir / (item.get("file") or item["filename"])
+    raw = sql_path.read_bytes()
+    got_sha = hashlib.sha256(raw).hexdigest()
+    if got_sha != item["sha256"]:
+        raise RuntimeError(f"MIGRATION_SHA_MISMATCH:{ver}")
+    mig_name = item["name"]
+    script = (
+        "BEGIN;\n"
+        + raw.decode("utf-8")
+        + f"\nINSERT INTO crawler_meta.schema_migrations(version,name,sha256) VALUES ({ver},'{mig_name}','{got_sha}');\nCOMMIT;\n"
+    ).encode("utf-8")
+    ap = subprocess.run([*psql, "-f", "-"], input=script, capture_output=True, timeout=60)
+    if ap.returncode != 0:
+        raise RuntimeError(f"MIGRATION_{ver}_APPLY_FAILED")
+    cur_ver = ver
+    applied += 1
+print(f"[MIGRATE] container={ctr} current_version={cur_ver} applied={applied}")
+PY
+  fi
 fi
 
 if [[ "$SKIP_RESTART" -eq 0 ]]; then

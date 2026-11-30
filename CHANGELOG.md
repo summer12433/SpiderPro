@@ -2,6 +2,31 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.1] - 2026-11-30
+
+Hardened system-update pipeline, cloud Docker Compose E2E CI, and online VitePress documentation site.
+
+### Added
+- **Cloud Ubuntu Docker Compose E2E CI (`quickstart-docker-smoke`)**:
+  - Automatically runs `deploy/quickstart/install-master.sh` on every push, verifies zero PostgreSQL 17 / Redis 7 host port exposure, native HTTPS `/healthz` + `/spiderpro` Web UI, plain HTTP `308` redirect, mandatory login (`401` → `200` `HttpOnly; Secure` cookie → server-side logout revocation `401`), `edge-router` TCP `18443` reachability, live GitHub update API check, and non-destructive `upgrade-master.sh` sandbox upgrade with hardened runtime-manifest/pin rotation
+- **Online VitePress Documentation Site (`docs/`)**:
+  - Built and deployed all 17 chapters + onboarding/ops manual with full-text Chinese search and Mermaid diagram support to GitHub Pages (`https://summer12433.github.io/SpiderPro/`) via `.github/workflows/docs.yml`
+  - Added live CI and Online Docs badges to `README.md` and `README_ZH.md`
+- **System Update Test Suite (`tests/test_system_update.py`)**:
+  - Covers GitHub URL normalization, API rate-limit fallback, Atom XML XXE/DOCTYPE rejection, deploy-mode-aware upgrade commands, and `upgrade-master.sh` / `Dockerfile` contracts
+
+### Fixed
+- **Zero-Rate-Limit GitHub Update Check (`src/crawler_management/service.py`)**:
+  - Automatically falls back from `api.github.com` (60 req/hr anonymous limit) to `github.com/{repo}/releases.atom` and `releases/latest` redirect; defaults to `summer12433/SpiderPro` and accepts full GitHub HTTPS/SSH URLs
+  - Auto-detects Docker Compose vs native Linux systemd deployment mode when generating the recommended upgrade command
+- **Production-Safe In-Place Upgrader (`deploy/scripts/upgrade-master.sh`)**:
+  - Uses `releases/latest` redirect + `codeload.github.com` download to avoid `api.github.com` rate limits
+  - Replaces legacy plain HTTP `sleep 2` check with 30s native HTTPS `/healthz` polling (with loopback `manage.crawler.internal:18445` SNI fallback) and automatic rollback
+  - Replaces invalid `--check-or-apply` flag with strict `migrate_database.py --plan` SHA-256 verification plus automatic forward migration via `SPIDERPRO_PG_DSN` or PG17 Docker container
+  - Adds hardened systemd runtime-manifest (`etc/python-runtime-manifest.json`) rebuild, preflight SHA-256 pin rotation, ownership/permission hygiene, full rollback, and `--dry-run` / `--app-root` / `--skip-restart` flags
+- **Container Version Packaging (`deploy/quickstart/Dockerfile`)**:
+  - Copies `VERSION` into `/app/VERSION` so containerized upgrades accurately report the installed release version
+
 ## [v1.0.0] - 2026-11-27
 
 Initial open-source production release of **SpiderPro**.

@@ -174,28 +174,58 @@ jobs:
           # 8. Verify edge-router mTLS listener accepts TCP connection on 18443
           python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 18443), timeout=5); s.close(); print("CHECK_OK: edge-router TCP 18443 reachable")'
 
-          # 9. Verify upgrade-master.sh dry-run & non-destructive sandbox upgrade from https://github.com/summer12433/SpiderPro
+          # 9. Verify upgrade-master.sh dry-run & non-destructive hardened-systemd sandbox upgrade from https://github.com/summer12433/SpiderPro
           bash -n ../scripts/upgrade-master.sh
           bash ../scripts/upgrade-master.sh --repo https://github.com/summer12433/SpiderPro --dry-run
           SANDBOX="/tmp/spiderpro-upgrade-sandbox"
           rm -rf "${SANDBOX}"
-          mkdir -p "${SANDBOX}/app/src/crawler_management" "${SANDBOX}/bin" "${SANDBOX}/var/projects" "${SANDBOX}/etc" "${SANDBOX}/secrets" "${SANDBOX}/deploy/scripts"
+          mkdir -p "${SANDBOX}/app/src/crawler_management" "${SANDBOX}/app/tools" "${SANDBOX}/bin" "${SANDBOX}/var/projects" "${SANDBOX}/etc" "${SANDBOX}/secrets" "${SANDBOX}/deploy/scripts" "${SANDBOX}/deploy/preflight"
           printf 'v0.9.0\n' > "${SANDBOX}/app/VERSION"
           printf 'keep-project-data\n' > "${SANDBOX}/var/projects/sentinel.txt"
           printf '{"keep":true}\n' > "${SANDBOX}/etc/management-https.json"
           printf 'keep-secret\n' > "${SANDBOX}/secrets/ca.key"
           printf '# old proxy\n' > "${SANDBOX}/bin/public-ui-proxy.py"
+          cat > "${SANDBOX}/app/tools/build_python_https_manifest.py" <<'PY'
+          import hashlib, json, pathlib
+          def manifest_bytes(v): return (json.dumps(v, sort_keys=True, indent=2) + "\n").encode("utf-8")
+          def inventory(root):
+              root = pathlib.Path(root)
+              files = {}
+              for p in sorted((root / "app").rglob("*")):
+                  if p.is_file():
+                      files[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+              return {"schema": "crawler.python-https-runtime.v1", "files": files}
+          PY
+          python3 -c '
+          import hashlib, importlib.util, pathlib, sys
+          sb = pathlib.Path(sys.argv[1])
+          spec = importlib.util.spec_from_file_location("b", sb / "app/tools/build_python_https_manifest.py")
+          mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+          raw = mod.manifest_bytes(mod.inventory(sb))
+          mf = sb / "etc/python-runtime-manifest.json"
+          mf.write_bytes(raw)
+          sha = hashlib.sha256(raw).hexdigest()
+          for role in ("management-https", "worker-artifacts"):
+              p = sb / "deploy/preflight" / f"crawler-platform-master-{role}.sh"
+              p.write_text(f"#!/bin/bash\n# checked {mf} file {sha}\necho PYTHON_HTTPS_PREFLIGHT_OK\n", encoding="utf-8")
+          ' "${SANDBOX}"
+          OLD_MF_SHA="$(sha256sum "${SANDBOX}/etc/python-runtime-manifest.json" | awk '{print $1}')"
           bash ../scripts/upgrade-master.sh --repo https://github.com/summer12433/SpiderPro --app-root "${SANDBOX}" --skip-restart
           UPGRADED_VER="$(tr -d '\r\n' < "${SANDBOX}/app/VERSION")"
           test "${UPGRADED_VER}" != "v0.9.0"
           printf '%s\n' "${UPGRADED_VER}" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+'
+          NEW_MF_SHA="$(sha256sum "${SANDBOX}/etc/python-runtime-manifest.json" | awk '{print $1}')"
+          test "${NEW_MF_SHA}" != "${OLD_MF_SHA}"
+          grep -q "checked ${SANDBOX}/etc/python-runtime-manifest.json file ${NEW_MF_SHA}" "${SANDBOX}/deploy/preflight/crawler-platform-master-management-https.sh"
+          grep -q "checked ${SANDBOX}/etc/python-runtime-manifest.json file ${NEW_MF_SHA}" "${SANDBOX}/deploy/preflight/crawler-platform-master-worker-artifacts.sh"
           test "$(cat "${SANDBOX}/var/projects/sentinel.txt")" = "keep-project-data"
           test "$(cat "${SANDBOX}/etc/management-https.json")" = '{"keep":true}'
           test "$(cat "${SANDBOX}/secrets/ca.key")" = "keep-secret"
           test -d "${SANDBOX}"/deploy/upgrade-backup-*/app
           test "$(tr -d '\r\n' < "${SANDBOX}"/deploy/upgrade-backup-*/app/VERSION)" = "v0.9.0"
+          test -f "${SANDBOX}"/deploy/upgrade-backup-*/etc/python-runtime-manifest.json
           rm -rf "${SANDBOX}"
-          echo "CHECK_OK: upgrade-master.sh dry-run & non-destructive sandbox upgrade (v0.9.0 -> ${UPGRADED_VER}) passed"
+          echo "CHECK_OK: upgrade-master.sh dry-run, manifest/pin rotation & non-destructive sandbox upgrade (v0.9.0 -> ${UPGRADED_VER}) passed"
           echo "QUICKSTART_DOCKER_SMOKE_PASSED"
       - name: Dump container logs on failure
         if: failure()

@@ -161,6 +161,10 @@ class SystemUpdateTests(unittest.TestCase):
         self.assertIn("--dry-run", text)
         self.assertIn("src/crawler_contracts", text)
         self.assertIn("src/crawler_storage", text)
+        self.assertIn("python-runtime-manifest.json", text)
+        self.assertIn("preflight_pins_updated", text)
+        self.assertIn("crawler-platform-infra-postgres-1", text)
+        self.assertIn('item.get("file")', text)
 
         dockerfile = (CODE_ROOT / "deploy" / "quickstart" / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("VERSION /app/", dockerfile)
