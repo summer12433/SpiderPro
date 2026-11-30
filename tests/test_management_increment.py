@@ -2,11 +2,14 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+EXPECTED_UID = os.geteuid() if hasattr(os, "geteuid") else 0
 
 CODE = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("management_increment", CODE / "deploy/scripts/management_increment.py")
@@ -53,7 +56,7 @@ class ManagementIncrementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             root, control, ops, before, after, release = self.fixture(raw)
             originals = {p: p.read_bytes() for p in [*(root / name for name in increment.PAYLOAD), ops.MANIFEST, *ops.PINS]}
-            with patch.multiple(increment, APP=root, CONTROL=control), patch.object(increment, "service") as service, patch.object(increment.time, "sleep"):
+            with patch.multiple(increment, APP=root, CONTROL=control, EXPECTED_UID=EXPECTED_UID), patch.object(increment, "service") as service, patch.object(increment.time, "sleep"):
                 report = increment.deploy(ops)
             self.assertTrue(report["pass"])
             self.assertFalse(report["rollback"])
@@ -74,7 +77,7 @@ class ManagementIncrementTests(unittest.TestCase):
             originals = {p: p.read_bytes() for p in [*(root / name for name in increment.PAYLOAD), ops.MANIFEST, *ops.PINS]}
             ops.real_preflights.side_effect = [RuntimeError("REAL_PREFLIGHT_FAILED"), {"all": "ok"}]
             ops.snapshot.side_effect = [before, before]
-            with patch.multiple(increment, APP=root, CONTROL=control), patch.object(increment, "service") as service, patch.object(increment.time, "sleep"):
+            with patch.multiple(increment, APP=root, CONTROL=control, EXPECTED_UID=EXPECTED_UID), patch.object(increment, "service") as service, patch.object(increment.time, "sleep"):
                 report = increment.deploy(ops)
             self.assertFalse(report["pass"])
             self.assertTrue(report["rollback"])
@@ -93,7 +96,7 @@ class ManagementIncrementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             root, control, ops, *_ = self.fixture(raw)
             (control / "payload" / increment.PAYLOAD[0]).write_bytes(b"unexpected")
-            with patch.multiple(increment, APP=root, CONTROL=control), patch.object(increment, "service") as service:
+            with patch.multiple(increment, APP=root, CONTROL=control, EXPECTED_UID=EXPECTED_UID), patch.object(increment, "service") as service:
                 with self.assertRaisesRegex(RuntimeError, "PAYLOAD_HASH_INVALID"):
                     increment.deploy(ops)
                 service.assert_not_called()
@@ -104,7 +107,7 @@ class ManagementIncrementTests(unittest.TestCase):
             release = json.loads((control / "payload.json").read_bytes())
             release["etc/management-https.json"] = "a" * 64
             (control / "payload.json").write_text(json.dumps(release))
-            with patch.multiple(increment, APP=root, CONTROL=control), patch.object(increment, "service") as service:
+            with patch.multiple(increment, APP=root, CONTROL=control, EXPECTED_UID=EXPECTED_UID), patch.object(increment, "service") as service:
                 with self.assertRaisesRegex(RuntimeError, "PAYLOAD_SET_INVALID"):
                     increment.deploy(ops)
                 service.assert_not_called()
@@ -138,7 +141,7 @@ class ManagementIncrementTests(unittest.TestCase):
             ops.MANIFEST.write_text(json.dumps(ops.inventory()))
             for pin in ops.PINS:
                 pin.write_text("checked " + str(ops.MANIFEST) + " file " + sha(ops.MANIFEST) + "\nKEEP_ORIGINAL_CHECKER_CONFIG_PIN\n")
-            with patch.multiple(increment, APP=root, CONTROL=control), \
+            with patch.multiple(increment, APP=root, CONTROL=control, EXPECTED_UID=EXPECTED_UID), \
                     patch.object(increment, "service"), \
                     patch.object(increment, "apply_migration_23", return_value={"applied": True}) as mig23, \
                     patch.object(increment, "apply_forward_migration", return_value={"applied": True}) as mig_fwd, \
@@ -193,7 +196,7 @@ class ManagementIncrementTests(unittest.TestCase):
                 pin.write_text("checked " + str(ops.MANIFEST) + " file " + sha(ops.MANIFEST) + "\nKEEP_ORIGINAL_CHECKER_CONFIG_PIN\n")
             ops.snapshot = Mock(side_effect=[before, before])
             ops.real_preflights = Mock(side_effect=[RuntimeError("REAL_PREFLIGHT_FAILED"), {"all": "ok"}])
-            with patch.multiple(increment, APP=root, CONTROL=control), \
+            with patch.multiple(increment, APP=root, CONTROL=control, EXPECTED_UID=EXPECTED_UID), \
                     patch.object(increment, "service"), \
                     patch.object(increment, "apply_migration_23", return_value={"applied": False}), \
                     patch.object(increment, "apply_forward_migration", return_value={"applied": False}), \

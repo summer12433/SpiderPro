@@ -19,6 +19,7 @@ import time
 
 CONTROL = Path(__file__).resolve().parent
 APP = Path("/home/crawler-platform-master")
+EXPECTED_UID = 0
 PAYLOAD = (
     "app/src/crawler_management/api.py",
     "app/src/crawler_management/service.py",
@@ -169,11 +170,11 @@ def validate_payload(ops):
         for path in paths:
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
-                    info.st_uid != 0 or info.st_size > 1024**2 or path.is_symlink()):
+                    info.st_uid != EXPECTED_UID or info.st_size > 1024**2 or path.is_symlink()):
                 raise RuntimeError("PAYLOAD_MEMBER_INVALID")
         if not target.exists():
             parent = target.parent.lstat()
-            if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or target.parent.is_symlink():
+            if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != EXPECTED_UID or target.parent.is_symlink():
                 raise RuntimeError("PAYLOAD_MEMBER_INVALID")
         if not re.fullmatch(r"[a-f0-9]{64}", release[name]) or ops.sha(source) != release[name]:
             raise RuntimeError("PAYLOAD_HASH_INVALID")

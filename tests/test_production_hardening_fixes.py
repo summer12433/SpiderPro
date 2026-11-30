@@ -1422,6 +1422,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             cert, key = root / "cert.pem", root / "key.pem"
             cert.write_bytes(b"cert")
             key.write_bytes(b"key")
+            key.chmod(0o600)
             options = {
                 "host": "127.0.0.1", "port": 18445, "server_name": "admin.test.invalid",
                 "server_cert_file": str(cert), "server_key_file": str(key),

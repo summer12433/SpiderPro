@@ -53,7 +53,8 @@ class UI5AssetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             root, control, ui, manifest, pins, before, after, inventory, atomic = self.fixture(raw)
             old_files = {p: p.read_bytes() for p in [*(ui / name for name in ui5.ASSETS), manifest, *pins]}
-            with patch.multiple(ui5, APP=root, CONTROL=control, MANIFEST=manifest, PINS=pins), \
+            expected_uid = ui5.os.geteuid() if hasattr(ui5.os, 'geteuid') else 0
+            with patch.multiple(ui5, APP=root, CONTROL=control, MANIFEST=manifest, PINS=pins, EXPECTED_UID=expected_uid), \
                     patch.object(ui5, 'snapshot', side_effect=[before, after]), \
                     patch.object(ui5, 'inventory', side_effect=inventory), \
                     patch.object(ui5, 'atomic', side_effect=atomic), \
@@ -72,7 +73,8 @@ class UI5AssetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             root, control, ui, manifest, pins, before, after, inventory, atomic = self.fixture(raw)
             old_files = {p: p.read_bytes() for p in [*(ui / name for name in ui5.ASSETS), manifest, *pins]}
-            with patch.multiple(ui5, APP=root, CONTROL=control, MANIFEST=manifest, PINS=pins), \
+            expected_uid = ui5.os.geteuid() if hasattr(ui5.os, 'geteuid') else 0
+            with patch.multiple(ui5, APP=root, CONTROL=control, MANIFEST=manifest, PINS=pins, EXPECTED_UID=expected_uid), \
                     patch.object(ui5, 'snapshot', side_effect=[before, before]), \
                     patch.object(ui5, 'inventory', side_effect=inventory), \
                     patch.object(ui5, 'atomic', side_effect=atomic), \
@@ -99,7 +101,8 @@ class UI5AssetTests(unittest.TestCase):
             before['pass'] = False; before['operational_pass'] = True
             before['runtime_manifest'].update(extra=[item], missing=[], altered=[])
             (control / 'quarantine.json').write_text(json.dumps([item]))
-            with patch.multiple(ui5, APP=root, CONTROL=control, MANIFEST=manifest, PINS=pins), \
+            expected_uid = ui5.os.geteuid() if hasattr(ui5.os, 'geteuid') else 0
+            with patch.multiple(ui5, APP=root, CONTROL=control, MANIFEST=manifest, PINS=pins, EXPECTED_UID=expected_uid), \
                     patch.object(ui5, 'snapshot', side_effect=[before, after]), \
                     patch.object(ui5, 'inventory', side_effect=inventory), \
                     patch.object(ui5, 'atomic', side_effect=atomic), \

@@ -194,6 +194,9 @@ def real_preflights():
     return results
 
 
+EXPECTED_UID = 0
+
+
 def deploy():
     before = snapshot()
     quarantine = []
@@ -208,7 +211,7 @@ def deploy():
             meta = target.lstat()
             if (relative.is_absolute() or '..' in relative.parts or '__pycache__' not in relative.parts
                     or relative.suffix != '.pyc' or not item['path'].startswith(('app/', 'runtime/python/'))
-                    or not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != 0
+                    or not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != EXPECTED_UID
                     or sha(target) != item['sha256'] or meta.st_size != item['bytes']
                     or meta.st_mtime_ns != item['mtime_ns']):
                 raise RuntimeError('QUARANTINE_SCOPE_INVALID')

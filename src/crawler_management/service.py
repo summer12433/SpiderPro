@@ -6371,11 +6371,12 @@ class ManagementService:
                 resolved_inst_dir = "C:/CrawlerWorker"
             else:
                 resolved_inst_dir = raw_inst or ("/home/crawler-platform-worker" if inferred_os == "linux" else "C:/CrawlerWorker")
+            inst_base = resolved_inst_dir.rstrip("/\\")
             resolved_envs_dir = str(reported_dirs.get("envs_dir") or "").strip() or (
-                f"{resolved_inst_dir.rstrip('/\\\\')}/envs" if inferred_os == "windows" else "/opt/crawler-envs"
+                f"{inst_base}/envs" if inferred_os == "windows" else "/opt/crawler-envs"
             )
             resolved_proj_dir = str(reported_dirs.get("projects_dir") or "").strip() or (
-                f"{resolved_inst_dir.rstrip('/\\\\')}/projects"
+                f"{inst_base}/projects"
             )
             live_uptime = (
                 host_live["uptime_seconds"] if is_local_m
@@ -8943,13 +8944,13 @@ class ManagementService:
             "server_name": "worker.crawler.internal",
             "manage_server_name": "manage.crawler.internal",
             "install_dir": clean_dir,
-            "ca_file": f"{clean_dir.rstrip('/\\\\')}/tls/ca.crt",
-            "cert_file": f"{clean_dir.rstrip('/\\\\')}/tls/worker.crt",
-            "key_file": f"{clean_dir.rstrip('/\\\\')}/tls/worker.key",
-            "state_dir": f"{clean_dir.rstrip('/\\\\')}/state",
-            "projects_dir": f"{clean_dir.rstrip('/\\\\')}/projects",
-            "runs_dir": f"{clean_dir.rstrip('/\\\\')}/runs",
-            "staging_dir": f"{clean_dir.rstrip('/\\\\')}/data/staging",
+            "ca_file": clean_dir.rstrip("/\\") + "/tls/ca.crt",
+            "cert_file": clean_dir.rstrip("/\\") + "/tls/worker.crt",
+            "key_file": clean_dir.rstrip("/\\") + "/tls/worker.key",
+            "state_dir": clean_dir.rstrip("/\\") + "/state",
+            "projects_dir": clean_dir.rstrip("/\\") + "/projects",
+            "runs_dir": clean_dir.rstrip("/\\") + "/runs",
+            "staging_dir": clean_dir.rstrip("/\\") + "/data/staging",
             "expected_certificate_sha256": resolved_sha,
         }
         bootstrap_py = f'''#!/usr/bin/env python3
@@ -10973,10 +10974,11 @@ if __name__ == "__main__":
                     break
         if not inst:
             inst = "C:/CrawlerWorker" if is_win else "/opt/crawler-worker"
+        inst_clean = inst.rstrip("/\\")
         envs_dir = str(reported.get("envs_dir") or "").strip() or os.environ.get("SPIDERPRO_ENVS_DIR", "").strip() or (
-            f"{inst.rstrip('/\\\\')}/envs" if is_win else "/opt/crawler-envs"
+            f"{inst_clean}/envs" if is_win else "/opt/crawler-envs"
         )
-        projects_dir = str(reported.get("projects_dir") or "").strip() or f"{inst.rstrip('/\\\\')}/projects"
+        projects_dir = str(reported.get("projects_dir") or "").strip() or f"{inst_clean}/projects"
         return {"install_dir": inst, "envs_dir": envs_dir, "projects_dir": projects_dir}
 
     def create_distributed_environment(
