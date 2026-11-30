@@ -826,6 +826,61 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "MANAGEMENT_ENVIRONMENT_PROTECTED")
         self.assertEqual(inserted, [])
 
+    def test_discover_rescan_never_resurrects_deleted_env_or_duplicate_alias(self):
+        """Force rescanning must match active canonical profiles first and never resurrect deleted envs/aliases."""
+        from contextlib import contextmanager
+
+        admin_calls: list[tuple[str, str]] = []
+        created_calls: list[str] = []
+
+        class _FakeCur:
+            def execute(self, sql, params=None):
+                pass
+
+            def fetchall(self):
+                return [
+                    {"profile_id": "r62-dist-env", "action": "DELETE"},
+                    {"profile_id": "linux-211-default-env", "action": "DELETE"},
+                    {"profile_id": "linux-207-nodejs-v18", "action": "DELETE"},
+                ]
+
+        @contextmanager
+        def _fake_tx():
+            yield _FakeCur()
+
+        self.service.transaction = _fake_tx
+        self.service.list_workers = lambda: [{"worker_id": "linux-207"}, {"worker_id": "linux-211"}]
+        self.service._latest_entity_map = lambda et: {}
+        self.service._excluded_worker_paths = lambda wid: set()
+        self.service._is_local_master_worker = lambda wid: False
+        self.service.record_entity_lifecycle = lambda *a, **kw: {}
+        self.service.list_environments = lambda limit=100, include_deleted=False: {"runtimes": [
+            # Newer deleted duplicate alias appears BEFORE canonical active linux-207-py310
+            {"profile_id": "r62-dist-env", "worker_id": "linux-207", "python_path": "/usr/bin/python3", "node_path": None, "enabled": False},
+            {"profile_id": "linux-207-py310", "worker_id": "linux-207", "python_path": "/usr/bin/python3", "node_path": None, "enabled": True},
+            {"profile_id": "linux-207-nodejs-v18", "worker_id": "linux-207", "python_path": None, "node_path": "/root/.nvm/versions/node/v18.20.7/bin/node", "enabled": False},
+            {"profile_id": "linux-211-default-env", "worker_id": "linux-211", "python_path": "/usr/local/bin/python3", "node_path": None, "enabled": False},
+        ]}
+        self.service._run_remote_agent_env_discovery = lambda actor, wid, *, key: (
+            {
+                "os": "linux", "arch": "amd64", "hostname": wid,
+                "pythons": [{"path": "/usr/bin/python3", "version": "3.10.12", "tag": "system"}],
+                "nodes": [{"path": "/root/.nvm/versions/node/v18.20.7/bin/node", "version": "18.20.7"}],
+            } if wid == "linux-207" else {
+                "os": "linux", "arch": "amd64", "hostname": wid,
+                "pythons": [{"path": "/usr/local/bin/python3", "version": "3.11.12", "tag": "system"}],
+                "nodes": [],
+            }
+        )
+        self.service.manage_env_admin_or_offline = lambda actor, pid, action, **kw: admin_calls.append((pid, action))
+        self.service.create_runtime_profile = lambda actor, pid, *a, **kw: created_calls.append(pid) or {"profile_id": pid}
+        self.service.list_distributed_environments = lambda: {"environments": [], "node_scans": {}}
+
+        res = self.service.discover_worker_environments("alice", force_rescan=True, key="k-rescan-no-revive")
+        self.assertEqual(res["registered_profiles"], ["linux-207-py310"])
+        self.assertEqual(admin_calls, [])
+        self.assertEqual(created_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

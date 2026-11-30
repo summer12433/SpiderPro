@@ -12517,7 +12517,12 @@ if __name__ == "__main__":
         default_by_node = {it["worker_id"] for it in items if it["is_default"]}
         ordered_rts = sorted(
             (r for r in rts if r.get("profile_id") not in deleted_rt_ids and r.get("worker_id") not in deleted_wids),
-            key=lambda r: (0 if r.get("enabled") else 1),
+            key=lambda r: (
+                0 if r.get("enabled") else 1,
+                0 if str(r.get("profile_id") or "").startswith(f"{r.get('worker_id') or ''}-") else 1,
+                str(r.get("created_at") or ""),
+                str(r.get("profile_id") or ""),
+            ),
         )
         for rt in ordered_rts:
             if not rt.get("python_path"):
@@ -16414,8 +16419,22 @@ if __name__ == "__main__":
                 p_tag = re.sub(r"[^a-z0-9-]", "-", str(py_item.get("tag") or "py").lower()).strip("-") or "py"
                 if not p_path:
                     continue
-                matched_rt = next(
-                    (r for r in existing_rts if r["worker_id"] == wid and _norm_p(r.get("python_path")) == _norm_p(p_path)),
+                matched_active = next(
+                    (
+                        r for r in existing_rts
+                        if r["worker_id"] == wid
+                        and r["profile_id"] not in deleted_rt_ids
+                        and _norm_p(r.get("python_path")) == _norm_p(p_path)
+                    ),
+                    None,
+                )
+                matched_deleted = None if matched_active else next(
+                    (
+                        r for r in existing_rts
+                        if r["worker_id"] == wid
+                        and r["profile_id"] in deleted_rt_ids
+                        and _norm_p(r.get("python_path")) == _norm_p(p_path)
+                    ),
                     None,
                 )
                 ver_short = "".join(p_ver.split(".")[:2])
@@ -16424,17 +16443,11 @@ if __name__ == "__main__":
                     else f"{wid}-{p_tag}-py{ver_short}"
                 )[:64]
                 cand_pid = re.sub(r"[^A-Za-z0-9._-]", "-", cand_pid)
-                if matched_rt:
-                    target_pid = matched_rt["profile_id"]
-                    if target_pid in deleted_rt_ids and force_rescan:
-                        self.manage_env_admin_or_offline(
-                            actor, target_pid, "UPDATE",
-                            display_note=str(py_item.get("kind_label") or "自动识别 Python 环境"),
-                            key=f"{key[:76]}-rev-{idx_w}-{p_idx}",
-                        )
-                        self.set_runtime_profile_state(actor, target_pid, True, f"{key[:76]}-ren-{idx_w}-{p_idx}")
-                        deleted_rt_ids.discard(target_pid)
-                    registered_profiles.append(target_pid)
+                if matched_active:
+                    registered_profiles.append(matched_active["profile_id"])
+                elif matched_deleted:
+                    # Respect explicit operator deletion: never resurrect a deleted profile or alias on rescan.
+                    continue
                 else:
                     if any(r["profile_id"] == cand_pid for r in existing_rts):
                         cand_pid = f"{cand_pid}-{p_idx + 1}"[:64]
@@ -16472,24 +16485,34 @@ if __name__ == "__main__":
                 npm_ver = str(nd_item.get("npm_version") or "").strip()
                 if not n_path:
                     continue
-                matched_nd = next(
-                    (r for r in existing_rts if r["worker_id"] == wid and not r.get("python_path") and _norm_p(r.get("node_path")) == _norm_p(n_path)),
+                matched_nd_active = next(
+                    (
+                        r for r in existing_rts
+                        if r["worker_id"] == wid
+                        and r["profile_id"] not in deleted_rt_ids
+                        and not r.get("python_path")
+                        and _norm_p(r.get("node_path")) == _norm_p(n_path)
+                    ),
+                    None,
+                )
+                matched_nd_deleted = None if matched_nd_active else next(
+                    (
+                        r for r in existing_rts
+                        if r["worker_id"] == wid
+                        and r["profile_id"] in deleted_rt_ids
+                        and not r.get("python_path")
+                        and _norm_p(r.get("node_path")) == _norm_p(n_path)
+                    ),
                     None,
                 )
                 major_v = n_ver.split(".", 1)[0] or "20"
                 cand_npid = re.sub(r"[^A-Za-z0-9._-]", "-", f"{wid}-nodejs-v{major_v}")[:64]
                 note_str = f"自动识别 Node.js v{n_ver}" + (f" (npm {npm_ver})" if npm_ver else "")
-                if matched_nd:
-                    target_npid = matched_nd["profile_id"]
-                    if target_npid in deleted_rt_ids and force_rescan:
-                        self.manage_env_admin_or_offline(
-                            actor, target_npid, "UPDATE",
-                            display_note=note_str,
-                            key=f"{key[:76]}-nrev-{idx_w}-{n_idx}",
-                        )
-                        self.set_runtime_profile_state(actor, target_npid, True, f"{key[:76]}-nren-{idx_w}-{n_idx}")
-                        deleted_rt_ids.discard(target_npid)
-                    registered_profiles.append(target_npid)
+                if matched_nd_active:
+                    registered_profiles.append(matched_nd_active["profile_id"])
+                elif matched_nd_deleted:
+                    # Respect explicit operator deletion: never resurrect a deleted Node.js profile on rescan.
+                    continue
                 else:
                     if any(r["profile_id"] == cand_npid for r in existing_rts):
                         cand_npid = f"{cand_npid}-{n_idx + 1}"[:64]

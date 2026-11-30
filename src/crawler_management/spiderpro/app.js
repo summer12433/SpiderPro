@@ -12460,6 +12460,13 @@ function openTpEnvRowPopover(envObj, anchorBtn) {
   }
   tpEnvPopoverTarget = envObj;
   tpEnvPopoverAnchorBtn = anchorBtn;
+  const delBtn = $("tp-erm-delete");
+  if (delBtn) {
+    const isProt = Boolean(envObj && envObj.protected);
+    delBtn.textContent = isProt ? "🛡 受保护不可删除" : "🗑 删除环境";
+    delBtn.title = isProt ? (envObj.protect_reason || "系统或运行中环境受保护") : "从平台移除或卸载此环境";
+    delBtn.style.opacity = isProt ? "0.55" : "";
+  }
   pop.hidden = false;
   positionFixedPopover(pop, anchorBtn, 196, 268);
 }

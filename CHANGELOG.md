@@ -2,6 +2,18 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.8] - 2026-11-30
+
+Prevent environment discovery rescan from resurrecting deleted environments/duplicate aliases and prioritize canonical runtimes in Python version listings.
+
+### Fixed
+- **Environment Discovery Rescan Resurrection Guard (`src/crawler_management/service.py`)**:
+  - `discover_worker_environments(..., force_rescan=True)` now matches active (non-deleted) profiles before deleted profiles and skips paths belonging to explicitly deleted Python/Node.js profiles instead of reviving deleted duplicate aliases (such as stale aliases sharing `/usr/bin/python3`) or operator-deleted environments
+- **Canonical Runtime Priority in Python Version Manager (`src/crawler_management/service.py`)**:
+  - `list_managed_python_versions` prioritizes enabled canonical `{worker_id}-*` profiles (oldest `created_at` first) so duplicate aliases never shadow the canonical host runtime or appear falsely protected
+- **Clear Protected Row Indicator in Environment Action Popover (`src/crawler_management/spiderpro/app.js`)**:
+  - Visually labels `#tp-erm-delete` as `🛡 受保护不可删除` with the exact protection reason tooltip on protected system/master/in-use environments
+
 ## [v1.0.7] - 2026-11-30
 
 Environment deletion fix for project & host-shared runtimes, Windows headed browser task mode, deployment-receipt-gated schedule updates, Worker re-onboarding tombstone auto-clear, sanitized Worker pre-start rejection logs, and streamlined today-only/live task cards.
