@@ -158,6 +158,7 @@ type retryStore struct {
 	delivered  bool
 	staled     bool
 	lastTaskID string
+	lastDelay  time.Duration
 	bind       AssignmentBinding
 	downstream *fakeDownstream
 }
@@ -183,11 +184,12 @@ func (r *retryStore) ClaimNextControlIntent(_ context.Context, claim string, _ t
 	r.intent.AttemptCount++
 	return r.intent, true, nil
 }
-func (r *retryStore) ReleaseControlIntent(_ context.Context, intentID, claim string, _ time.Duration, _ string) (bool, error) {
+func (r *retryStore) ReleaseControlIntent(_ context.Context, intentID, claim string, delay time.Duration, _ string) (bool, error) {
 	if intentID != r.intent.IntentID || claim != r.intent.ClaimID {
 		return false, errors.New("claim mismatch")
 	}
 	r.released = true
+	r.lastDelay = delay
 	r.claimed = false
 	return true, nil
 }
@@ -244,5 +246,46 @@ func TestRetryOnceReleasesOnDownstreamFailure(t *testing.T) {
 	claimed, err := service.RetryOnce(context.Background(), 30*time.Second, time.Second)
 	if !claimed || err == nil || !store.released || store.delivered {
 		t.Fatalf("claimed=%v err=%v released=%v delivered=%v", claimed, err, store.released, store.delivered)
+	}
+	if store.lastDelay != time.Second {
+		t.Fatalf("first failure delay=%v want 1s", store.lastDelay)
+	}
+}
+
+func TestRetryOnceAppliesBoundedExponentialBackoffOnRepeatedFailure(t *testing.T) {
+	if got := controlRetryDelay(5*time.Second, 1); got != 5*time.Second {
+		t.Fatalf("attempt 1 delay=%v want 5s", got)
+	}
+	if got := controlRetryDelay(5*time.Second, 2); got != 10*time.Second {
+		t.Fatalf("attempt 2 delay=%v want 10s", got)
+	}
+	if got := controlRetryDelay(5*time.Second, 3); got != 20*time.Second {
+		t.Fatalf("attempt 3 delay=%v want 20s", got)
+	}
+	if got := controlRetryDelay(5*time.Second, 4); got != 40*time.Second {
+		t.Fatalf("attempt 4 delay=%v want 40s", got)
+	}
+	if got := controlRetryDelay(5*time.Second, 5); got != 60*time.Second {
+		t.Fatalf("attempt 5 delay=%v want 60s cap", got)
+	}
+	if got := controlRetryDelay(0, 5); got != 0 {
+		t.Fatalf("zero base delay=%v want 0", got)
+	}
+
+	store := &retryStore{
+		intent: ControlIntent{IntentID: "11111111-1111-4111-8111-111111111111", MessageID: "22222222-2222-4222-8222-222222222222", ReasonCode: "USER_CANCELLED"},
+		bind:   AssignmentBinding{RunID: "33333333-3333-4333-8333-333333333333", AttemptID: "44444444-4444-4444-8444-444444444444", DispatchID: "55555555-5555-4555-8555-555555555555", WorkerID: "worker-01", LeaseToken: "stable-control-lease-token", FencingGeneration: 1, CreatedAt: time.Unix(123, 0)},
+	}
+	downstream := &fakeDownstream{err: errors.New("send failed")}
+	service, err := NewWithDownstream(store, downstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDelays := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 60 * time.Second, 60 * time.Second}
+	for i, want := range wantDelays {
+		claimed, retryErr := service.RetryOnce(context.Background(), 30*time.Second, 5*time.Second)
+		if !claimed || retryErr == nil || store.lastDelay != want {
+			t.Fatalf("attempt %d: claimed=%v err=%v delay=%v want %v", i+1, claimed, retryErr, store.lastDelay, want)
+		}
 	}
 }

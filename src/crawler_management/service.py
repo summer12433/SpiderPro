@@ -1756,10 +1756,48 @@ class ManagementService:
     def cancel_run(self, actor: str, run_id: str):
         canonical_uuid(run_id)
         with self.transaction() as cur:
-            cur.execute("SELECT a.dispatch_id FROM crawler.runs r JOIN crawler.run_attempts a ON a.attempt_id=r.active_attempt_id WHERE r.run_id=%s", (run_id,))
+            cur.execute(
+                """SELECT a.dispatch_id, a.state AS attempt_state, a.accepted_at, r.state AS run_state
+                FROM crawler.runs r
+                JOIN crawler.run_attempts a ON a.attempt_id=r.active_attempt_id
+                WHERE r.run_id=%s""",
+                (run_id,),
+            )
             row = cur.fetchone()
             if not row:
                 raise ManagementError("MANAGEMENT_RUN_NOT_FOUND", 404)
+            # An unaccepted LEASED attempt has never been admitted by any Worker,
+            # so commit_execution_control could never accept a Worker CancelTask receipt
+            # and a control_intents row would retry until lease expiry. Resolve it
+            # atomically under lock_dispatch_assignment via migration 0046 when available.
+            if (
+                row.get("accepted_at") is None
+                and row.get("attempt_state") in {"LEASED", "CANCELLED"}
+                and row.get("run_state") in {"LEASED", "CANCELLED"}
+            ):
+                cancel_msg_id = uuid4()
+                cancel_commit_id = uuid4()
+                cur.execute("SAVEPOINT sp_cancel_unaccepted_leased")
+                try:
+                    cur.execute(
+                        "SELECT out_cancelled, out_message FROM crawler.cancel_unaccepted_leased_attempt(%s,%s,%s,%s,'OPERATOR_REQUEST')",
+                        (row["dispatch_id"], actor, cancel_msg_id, cancel_commit_id),
+                    )
+                    imm = cur.fetchone()
+                    cur.execute("RELEASE SAVEPOINT sp_cancel_unaccepted_leased")
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_cancel_unaccepted_leased")
+                    cur.execute("RELEASE SAVEPOINT sp_cancel_unaccepted_leased")
+                    imm = None
+                if imm and imm.get("out_cancelled"):
+                    self.audit(cur, actor, "run.cancel_requested", run_id, row["dispatch_id"])
+                    return dict(
+                        run_id=run_id,
+                        dispatch_id=row["dispatch_id"],
+                        intent_id=imm["out_message"],
+                        status="CANCEL_REQUESTED",
+                        immediate=True,
+                    )
             cur.execute("SELECT out_intent,out_message FROM crawler.enqueue_operator_cancel_intent(%s,%s,%s,%s,'OPERATOR_REQUEST')",
                         (row["dispatch_id"], actor, uuid4(), uuid4()))
             receipt = cur.fetchone()

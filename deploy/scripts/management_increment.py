@@ -55,6 +55,7 @@ MIGRATION_PAYLOAD = (
     "app/migrations/0043_alert_high_tech_fail_rate.sql",
     "app/migrations/0044_task_template_timeout_24h.sql",
     "app/migrations/0045_gateway_auto_lease_scan_fn.sql",
+    "app/migrations/0046_cancel_unaccepted_leased_attempt.sql",
 )
 FORWARD_MIGRATIONS = (
     (23, "schedules", "app/migrations/0023_schedules.sql"),
@@ -80,6 +81,7 @@ FORWARD_MIGRATIONS = (
     (43, "alert_high_tech_fail_rate", "app/migrations/0043_alert_high_tech_fail_rate.sql"),
     (44, "task_template_timeout_24h", "app/migrations/0044_task_template_timeout_24h.sql"),
     (45, "gateway_auto_lease_scan_fn", "app/migrations/0045_gateway_auto_lease_scan_fn.sql"),
+    (46, "cancel_unaccepted_leased_attempt", "app/migrations/0046_cancel_unaccepted_leased_attempt.sql"),
 )
 MANAGEMENT = "crawler-platform-master-management-https.service"
 

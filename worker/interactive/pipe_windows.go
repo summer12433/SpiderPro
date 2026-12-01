@@ -147,6 +147,7 @@ type pipeConn struct {
 	// wedged caller cannot block an output copier forever.
 	readTimeout  time.Duration
 	writeTimeout time.Duration
+	onClose      func()
 }
 
 func newPipeConn(handle windows.Handle, pid uint32) (*pipeConn, error) {
@@ -297,9 +298,16 @@ func (c *pipeConn) Close() error {
 	_ = windows.CloseHandle(c.readEv)
 	_ = windows.CloseHandle(c.writeEv)
 	if c.persistent {
+		if c.onClose != nil {
+			c.onClose()
+		}
 		return nil
 	}
-	return windows.CloseHandle(c.handle)
+	err := windows.CloseHandle(c.handle)
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return err
 }
 
 // abortIO cancels every pending overlapped operation on this connection so a

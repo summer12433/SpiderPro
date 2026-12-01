@@ -272,6 +272,12 @@
       "name": "gateway_auto_lease_scan_fn",
       "file": "0045_gateway_auto_lease_scan_fn.sql",
       "sha256": "fe8fc55ac423723a6ff9a566bb3877c997a25bd61167661ec43248c214845885"
+    },
+    {
+      "version": 46,
+      "name": "cancel_unaccepted_leased_attempt",
+      "file": "0046_cancel_unaccepted_leased_attempt.sql",
+      "sha256": "f0ef24496e31007dc553b909168a3656fc8fc2f6c07b4366a78f9e264becd043"
     }
   ]
 }

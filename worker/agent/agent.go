@@ -13,6 +13,7 @@ import (
 	"log"
 	"math"
 	"regexp"
+	"sort"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -239,7 +240,11 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 		}
 	}()
 	writer := newSender(ctx, s, a.cfg.SendTimeout)
-	controlQueue := make(chan controlWork, 8)
+	controlCap := 16
+	if a.cfg.MaxConcurrentTasks*4 > controlCap {
+		controlCap = a.cfg.MaxConcurrentTasks * 4
+	}
+	controlQueue := make(chan controlWork, controlCap)
 	controlFailed := make(chan error, 1)
 	controlDone := make(chan struct{})
 	var controlClient ControlSession
@@ -255,22 +260,40 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 	} else {
 		close(controlDone)
 	}
-	done := make(chan executionResult, 1)
+	maxConc := a.cfg.MaxConcurrentTasks
+	if maxConc < 1 {
+		maxConc = 1
+	}
+	done := make(chan executionResult, maxConc)
 	outputs := make(chan liveOutput) // rendezvous: at most stdout+stderr callbacks hold a chunk each
-	var active *attempt
+	active := map[string]*attempt{}
 	defer func() {
 		cancel()
 		_ = s.Close() // Must not wait for a Send mutex; Close unblocks I/O.
-		if active != nil && active.cancel != nil {
-			active.cancel()
-			if active.phase == "RUNNING" {
-				select {
-				case <-done:
-				case <-time.After(a.cfg.WriteTimeout):
+		runningCount := 0
+		for _, item := range active {
+			if item != nil && item.cancel != nil {
+				item.cancel()
+				if item.phase == "RUNNING" {
+					runningCount++
 				}
 			}
-			if active.phase != "COMMITTED" {
-				active.phase = "UNKNOWN"
+		}
+		if runningCount > 0 {
+			waitDeadline := time.NewTimer(a.cfg.WriteTimeout)
+			for runningCount > 0 {
+				select {
+				case <-done:
+					runningCount--
+				case <-waitDeadline.C:
+					runningCount = 0
+				}
+			}
+			waitDeadline.Stop()
+		}
+		for _, item := range active {
+			if item != nil && item.phase != "COMMITTED" {
+				item.phase = "UNKNOWN"
 			}
 		}
 		select {
@@ -331,7 +354,8 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 		case err := <-controlFailed:
 			return err
 		case output := <-outputs:
-			if active != output.item || active.phase != "RUNNING" || output.ctx.Err() != nil {
+			cur := active[output.item.offer.Envelope.DispatchId]
+			if cur != output.item || cur.phase != "RUNNING" || output.ctx.Err() != nil {
 				err := errors.New("WORKER_LIVE_STATE_INVALID")
 				output.done <- err
 				return err
@@ -366,8 +390,8 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 				if !sameAssignment(old.offer.Envelope, item.offer.Envelope) {
 					return errors.New("WORKER_ARCHIVE_ACTIVE_CONFLICT")
 				}
-				if active == old {
-					active = nil
+				if active[item.offer.Envelope.DispatchId] == old {
+					delete(active, item.offer.Envelope.DispatchId)
 				}
 			}
 			a.attempts[item.offer.Envelope.DispatchId] = item
@@ -381,8 +405,11 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 		case <-idle.C:
 			return errors.New("WORKER_AGENT_RECEIVE_TIMEOUT")
 		case <-watch.C:
-			if active != nil && active.phase == "ACCEPTING" && !time.Now().Before(active.deadline) {
-				return errors.New("WORKER_AGENT_ACCEPTED_TIMEOUT")
+			now := time.Now()
+			for _, item := range active {
+				if item != nil && item.phase == "ACCEPTING" && !now.Before(item.deadline) {
+					return errors.New("WORKER_AGENT_ACCEPTED_TIMEOUT")
+				}
 			}
 		case <-ticker.C:
 			if nextHeartbeat > math.MaxInt64 {
@@ -394,13 +421,14 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 				return err
 			}
 		case finished := <-done:
-			if active != finished.a {
+			item := active[finished.a.offer.Envelope.DispatchId]
+			if item != finished.a {
 				return errors.New("WORKER_AGENT_EXECUTION_BINDING_INVALID")
 			}
-			active.phase = "RESULT"
-			if active.cancel != nil {
-				active.cancel()
-				active.cancel = nil
+			item.phase = "RESULT"
+			if item.cancel != nil {
+				item.cancel()
+				item.cancel = nil
 			}
 			if finished.err != nil {
 				return errors.New("WORKER_AGENT_HANDLER_FAILED")
@@ -408,51 +436,51 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 			if err := validateRunResult(finished.result); err != nil {
 				return err
 			}
-			if finished.result.Status == v2.TerminalStatus_SUCCEEDED && !active.startedLocally.Load() {
+			if finished.result.Status == v2.TerminalStatus_SUCCEEDED && !item.startedLocally.Load() {
 				return errors.New("WORKER_AGENT_START_REQUIRED")
 			}
 			if finished.durable {
 				var err error
 				if a.cfg.StreamingEnabled {
-					err = writer.task(active.terminal)
+					err = writer.task(item.terminal)
 					if err == nil {
-						err = a.journal.recordSent(ctx, active.offer.Envelope.DispatchId, active.terminal.Envelope.MessageId)
+						err = a.journal.recordSent(ctx, item.offer.Envelope.DispatchId, item.terminal.Envelope.MessageId)
 					}
 				} else {
-					err = a.replay(ctx, writer, active)
+					err = a.replay(ctx, writer, item)
 				}
 				if err != nil {
 					return err
 				}
-				active.phase = "TERMINAL"
+				item.phase = "TERMINAL"
 				continue
 			}
 			if a.retained+len(finished.result.Stdout)+len(finished.result.Stderr) > maxRetainedOutput {
 				return errors.New("WORKER_AGENT_REPLAY_QUOTA")
 			}
 			a.retained += len(finished.result.Stdout) + len(finished.result.Stderr)
-			data, err := outputMessages(active.offer.Envelope, finished.result)
+			data, err := outputMessages(item.offer.Envelope, finished.result)
 			if err != nil {
 				return err
 			}
-			active.data = data
-			m, err := workerMessage(active.offer.Envelope, &v2.WorkerTaskMessage_TerminalReport{TerminalReport: &v2.TerminalReport{Status: finished.result.Status, ExitCode: finished.result.ExitCode, Failure: finished.result.Failure}})
+			item.data = data
+			m, err := workerMessage(item.offer.Envelope, &v2.WorkerTaskMessage_TerminalReport{TerminalReport: &v2.TerminalReport{Status: finished.result.Status, ExitCode: finished.result.ExitCode, Failure: finished.result.Failure}})
 			if err != nil {
 				return err
 			}
-			active.terminal = m
-			active.phase = "TERMINAL"
+			item.terminal = m
+			item.phase = "TERMINAL"
 			if a.journal != nil && !finished.durable {
-				if err = a.journal.result(ctx, active.offer.Envelope.DispatchId, active.data, m); err != nil {
+				if err = a.journal.result(ctx, item.offer.Envelope.DispatchId, item.data, m); err != nil {
 					return err
 				}
 			}
-			for _, data := range active.data {
+			for _, data := range item.data {
 				if err = writer.task(data); err != nil {
 					return err
 				}
 				if a.journal != nil {
-					if err = a.journal.recordSent(ctx, active.offer.Envelope.DispatchId, data.Envelope.MessageId); err != nil {
+					if err = a.journal.recordSent(ctx, item.offer.Envelope.DispatchId, data.Envelope.MessageId); err != nil {
 						return err
 					}
 				}
@@ -461,7 +489,7 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 				return err
 			}
 			if a.journal != nil {
-				if err = a.journal.recordSent(ctx, active.offer.Envelope.DispatchId, m.Envelope.MessageId); err != nil {
+				if err = a.journal.recordSent(ctx, item.offer.Envelope.DispatchId, m.Envelope.MessageId); err != nil {
 					return err
 				}
 			}
@@ -495,7 +523,7 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 				if old.phase != "ACCEPTING" {
 					continue
 				}
-				if old != active {
+				if active[receipt.DispatchId] != old {
 					return errors.New("WORKER_AGENT_ACCEPTED_RECEIPT_MISMATCH")
 				}
 				old.phase = "RUNNING"
@@ -610,7 +638,13 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 					// EXECUTING journal entry while its process is still alive in
 					// this session. Supersession is only considered after disconnect
 					// or a completed/reaped attempt.
-					if active != nil && active.offer.Envelope.DispatchId != m.Envelope.DispatchId {
+					for _, act := range active {
+						if act != nil && act.offer.Envelope.DispatchId != m.Envelope.DispatchId &&
+							act.offer.Envelope.RunId == m.Envelope.RunId {
+							return errors.New("WORKER_AGENT_BUSY")
+						}
+					}
+					if active[m.Envelope.DispatchId] == nil && a.attempts[m.Envelope.DispatchId] == nil && len(active) >= maxConc {
 						return errors.New("WORKER_AGENT_BUSY")
 					}
 					digest := offerDigest(m)
@@ -623,14 +657,17 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 							return err
 						}
 						if found {
-							if active != nil && active != restored {
-								return errors.New("WORKER_AGENT_BUSY")
+							if restored.phase != "COMMITTED" {
+								if cur := active[m.Envelope.DispatchId]; cur != nil && cur != restored {
+									return errors.New("WORKER_AGENT_BUSY")
+								}
+								if active[m.Envelope.DispatchId] == nil && len(active) >= maxConc {
+									return errors.New("WORKER_AGENT_BUSY")
+								}
+								active[m.Envelope.DispatchId] = restored
 							}
 							a.attempts[m.Envelope.DispatchId] = restored
 							a.generations[m.Envelope.RunId] = m.Envelope.GetFencingGeneration()
-							if restored.phase != "COMMITTED" {
-								active = restored
-							}
 						}
 						if a.journal != nil && a.attempts[m.Envelope.DispatchId] == nil {
 							if err := a.journal.supersedeOlder(ctx, m.Envelope.RunId, m.Envelope.GetFencingGeneration()); err != nil {
@@ -650,8 +687,11 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 						}
 						continue
 					}
-					if active != nil {
+					if len(active) >= maxConc {
 						return errors.New("WORKER_AGENT_BUSY")
+					}
+					if len(a.attempts) >= maxAttempts {
+						a.pruneCommittedAttempts(m.Envelope.RunId, active)
 					}
 					if len(a.attempts) >= maxAttempts {
 						return errors.New("WORKER_AGENT_REPLAY_QUOTA")
@@ -671,13 +711,25 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 					}
 					a.attempts[m.Envelope.DispatchId] = item
 					a.generations[m.Envelope.RunId] = m.Envelope.GetFencingGeneration()
-					active = item
+					active[m.Envelope.DispatchId] = item
 					if err = writer.task(accepted); err != nil {
 						return err
 					}
 				} else {
 					old := a.attempts[m.Envelope.DispatchId]
-					if old == nil || !sameAssignment(old.offer.Envelope, m.Envelope) {
+					if old == nil {
+						if m.GetCancelTask() != nil || m.GetLeaseRenew() != nil {
+							kind := "LEASE_RENEW"
+							if m.GetCancelTask() != nil {
+								kind = "CANCEL"
+							}
+							log.Printf("WORKER_AGENT_CONTROL_IGNORED dispatch=%s kind=%s reason=unknown_attempt",
+								sanitizeLogDispatchID(m), kind)
+							continue
+						}
+						return errors.New("WORKER_AGENT_RECEIPT_ASSIGNMENT_MISMATCH")
+					}
+					if !sameAssignment(old.offer.Envelope, m.Envelope) {
 						return errors.New("WORKER_AGENT_RECEIPT_ASSIGNMENT_MISMATCH")
 					}
 					switch {
@@ -692,8 +744,8 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 							}
 						}
 						old.phase = "COMMITTED"
-						if active == old {
-							active = nil
+						if active[m.Envelope.DispatchId] == old {
+							delete(active, m.Envelope.DispatchId)
 						}
 					case m.GetDurableAck() != nil:
 						if a.journal != nil {
@@ -827,6 +879,40 @@ func unknown(m proto.Message) bool {
 	})
 	return found
 }
+func (a *Agent) pruneCommittedAttempts(incomingRunID string, active map[string]*attempt) {
+	if len(a.attempts) < maxAttempts {
+		return
+	}
+	type candidate struct {
+		id        string
+		createdAt time.Time
+	}
+	var evictable []candidate
+	for id, old := range a.attempts {
+		if old == nil || active[id] == old || old.phase != "COMMITTED" {
+			continue
+		}
+		if old.offer == nil || old.offer.Envelope == nil || old.offer.Envelope.RunId == incomingRunID {
+			continue
+		}
+		var ts time.Time
+		if old.offer.Envelope.CreatedAt != nil && old.offer.Envelope.CreatedAt.IsValid() {
+			ts = old.offer.Envelope.CreatedAt.AsTime()
+		}
+		evictable = append(evictable, candidate{id: id, createdAt: ts})
+	}
+	sort.Slice(evictable, func(i, j int) bool {
+		if !evictable[i].createdAt.Equal(evictable[j].createdAt) {
+			return evictable[i].createdAt.Before(evictable[j].createdAt)
+		}
+		return evictable[i].id < evictable[j].id
+	})
+	for len(a.attempts) >= maxAttempts && len(evictable) > 0 {
+		delete(a.attempts, evictable[0].id)
+		evictable = evictable[1:]
+	}
+}
+
 func newMessageID() (string, error) {
 	var b [16]byte
 	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {

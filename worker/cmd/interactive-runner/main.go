@@ -26,6 +26,7 @@ type fileConfig struct {
 	AllowedUserSIDs   []string `json:"allowed_user_sids"`
 	AllowedCallerSIDs []string `json:"allowed_caller_sids"`
 	AllowDisconnected bool     `json:"allow_disconnected"`
+	MaxConcurrentRuns int      `json:"max_concurrent_runs"`
 }
 
 func load(path string) (interactive.RunnerConfig, error) {
@@ -46,7 +47,7 @@ func load(path string) (interactive.RunnerConfig, error) {
 	if interactive.DecodeBody(json.RawMessage(data), &cfg) != nil {
 		return interactive.RunnerConfig{}, errors.New("RUNNER_CONFIG_INVALID")
 	}
-	return interactive.RunnerConfig{PipeName: cfg.PipeName, RunnerID: cfg.RunnerID, AllowedCallerSIDs: cfg.AllowedCallerSIDs, Policy: interactive.SessionPolicy{AllowedSessionIDs: cfg.AllowedSessionIDs, AllowedUserSIDs: cfg.AllowedUserSIDs, AllowDisconnected: cfg.AllowDisconnected}}, nil
+	return interactive.RunnerConfig{PipeName: cfg.PipeName, RunnerID: cfg.RunnerID, AllowedCallerSIDs: cfg.AllowedCallerSIDs, MaxConcurrentRuns: cfg.MaxConcurrentRuns, Policy: interactive.SessionPolicy{AllowedSessionIDs: cfg.AllowedSessionIDs, AllowedUserSIDs: cfg.AllowedUserSIDs, AllowDisconnected: cfg.AllowDisconnected}}, nil
 }
 func run(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("interactive-runner", flag.ContinueOnError)

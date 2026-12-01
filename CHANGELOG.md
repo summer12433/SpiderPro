@@ -2,6 +2,30 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.9] - 2026-12-01
+
+3-layer configurable per-worker parallel execution (`1..16`, including Windows headed interactive runs), Worker journal auto-compaction beyond 64 attempts, unaccepted `LEASED` cancel loop fix (PostgreSQL migration `0046`), and Gateway reconnect recovery self-healing for orphaned/expired-terminal Redis PEL entries with handshake offline rollback.
+
+### Added
+- **3-Layer Multi-Task Parallel Execution (`1..16` per Worker)**:
+  - **Gateway (`gateway/server/server.go`, `gateway/daemon/config.go`, `gateway/daemon/runtime_config.go`)**: Added `max_concurrent_offers` (`1..16`, default `1`), replaced scalar `inFlightDispatch` with a multi-slot `inFlight` map + N-slot `offerReady` semaphore supporting out-of-order terminal completion, and raised `outboundQueueCapacity` from `64` to `256`
+  - **Worker Agent (`worker/agent/config.go`, `worker/agent/agent.go`, `worker/cmd/worker-agent/main.go`)**: Opened `max_concurrent_tasks` to `1..16`, converted single `active *attempt` to concurrent `active map[string]*attempt` with per-dispatch isolated streaming/termination/cancellation while still rejecting concurrent attempts for the same `RunId` and returning `WORKER_AGENT_BUSY` over capacity
+  - **Windows Headed InteractiveRunner (`worker/interactive/runner.go`, `worker/interactive/pipe_windows.go`, `worker/interactive/pipe_server_windows.go`, `worker/cmd/interactive-runner/main.go`)**: Opened `max_concurrent_runs` to `1..16` with a fixed N-slot persistent Named Pipe pool (slot 0 preserves `FILE_FLAG_FIRST_PIPE_INSTANCE` anti-squatting, per-slot DACL, `PIPE_REJECT_REMOTE_CLIENTS`, and kernel PID→SID verification) and semaphore-bounded concurrent desktop-session child execution
+- **Expanded Static Release Binaries (`.github/workflows/release-binaries.yml`)**:
+  - Release CI now cross-compiles and attaches `gateway-daemon-linux-amd64`, `gateway-daemon-linux-arm64`, and `interactive-runner-windows-amd64.exe` alongside `worker-agent-*` binaries and `.sha256` / `SHA256SUMS.txt` checksums
+
+### Fixed
+- **Worker Local Journal & Session 64-Attempt Quota Compaction (`worker/agent/journal.go`, `worker/agent/agent.go`)**:
+  - `Journal.admit` now compacts oldest fully committed records (`Phase=="RESULT"`, `TerminalAck==true`, all data chunks acked, and different `RunId`) when adding a new attempt would exceed `maxAttempts` (`64`) or `journalLimit` (`24 MiB`), while never evicting unacknowledged or same-`RunId` fencing records
+  - Added `pruneCommittedAttempts` in long-lived Worker sessions so the 65th task no longer triggers `WORKER_AGENT_REPLAY_QUOTA` disconnects
+- **Unaccepted `LEASED` Task Cancel Infinite Retry Loop (`migrations/0046_cancel_unaccepted_leased_attempt.sql`, `src/crawler_management/service.py`, `worker/agent/agent.go`, `gateway/controlplane/service.go`)**:
+  - Added forward-only migration `0046` (`crawler.cancel_unaccepted_leased_attempt`) to atomically cancel unaccepted `LEASED` runs/attempts immediately in PostgreSQL, record `dispatch_resolutions`, and mark pending `control_intents` stale (`CANCELLED_BEFORE_ACCEPT`), with `SAVEPOINT` fallback in `service.py` for pre-`0046` databases
+  - Hardened `worker/agent/agent.go` to log `WORKER_AGENT_CONTROL_IGNORED` instead of tearing down healthy gRPC sessions on `CancelTask`/`LeaseRenew` for unknown dispatches
+  - Added bounded exponential backoff (`5s → 10s → 20s → 40s → 60s` cap) in `gateway/controlplane/service.go` on repeated `CONTROL_DOWNSTREAM_SEND_FAILED` retries
+- **Gateway Reconnect Recovery Orphan/Terminal PEL Self-Healing & Handshake Offline Rollback (`gateway/postgres/backend.go`, `gateway/daemon/recovery.go`)**:
+  - `RecoverPendingDeliveries` now discards provably unrecoverable Redis PEL entries via `StaleDeliveryDiscarder.DiscardStale` when `crawler.outbox_messages` no longer contains the `dispatch_id` (post-purge orphan) or when the current attempt is already in a terminal state with an expired lease and no `dispatch_resolutions` row—preventing permanent reconnect head-of-line blocking while preserving strict fail-closed checks on cross-worker mismatches, tampered bindings, unresolved superseded generations, and `S4` post-commit resolution recovery
+  - `recoveryBackend.RecordHello` now rolls back worker presence via `MarkWorkerOffline` whenever `EnsureGroup` or `RecoverPendingDeliveries` fails after committing `ONLINE`, preventing workers from showing falsely online in the UI
+
 ## [v1.0.8] - 2026-11-30
 
 Prevent environment discovery rescan from resurrecting deleted environments/duplicate aliases and prioritize canonical runtimes in Python version listings.

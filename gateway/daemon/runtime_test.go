@@ -141,26 +141,54 @@ func TestRecoveryBackendDoesNotDropPresenceSurface(t *testing.T) {
 }
 
 func TestRecoveryBackendFailsClosedOnRecoveryError(t *testing.T) {
-	backend, err := newRecoveryBackend(&recordingBackend{}, &recordingGroup{}, &scriptedRecovery{err: fail("PG_RECOVERY_REJECTED")})
+	inner := &recordingBackend{}
+	backend, err := newRecoveryBackend(inner, &recordingGroup{}, &scriptedRecovery{err: fail("PG_RECOVERY_REJECTED")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := identity.Principal{WorkerID: "worker-01"}
-	err = backend.RecordHello(context.Background(), p, "11111111-1111-4111-8111-111111111111", server.ProtocolVersion)
+	connID := "11111111-1111-4111-8111-111111111111"
+	err = backend.RecordHello(context.Background(), p, connID, server.ProtocolVersion)
 	if err == nil || ErrorCode(err) != "GATEWAY_DAEMON_RECOVERY_FAILED" {
 		t.Fatalf("recovery error=%v code=%s", err, ErrorCode(err))
+	}
+	if inner.offlineCalls != 1 || inner.offlineWorker != "worker-01" || inner.offlineConn != connID {
+		t.Fatalf("expected offline rollback after recovery failure, got calls=%d worker=%s conn=%s",
+			inner.offlineCalls, inner.offlineWorker, inner.offlineConn)
+	}
+}
+
+func TestRecoveryBackendRollsBackOnlinePresenceWhenGroupEnsureFails(t *testing.T) {
+	inner := &recordingBackend{}
+	backend, err := newRecoveryBackend(inner, &recordingGroup{err: errors.New("redis down")}, &scriptedRecovery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connID := "22222222-2222-4222-8222-222222222222"
+	err = backend.RecordHello(context.Background(), identity.Principal{WorkerID: "worker-01"}, connID, server.ProtocolVersion)
+	if err == nil || ErrorCode(err) != "GATEWAY_DAEMON_RECOVERY_GROUP_FAILED" {
+		t.Fatalf("group error=%v code=%s", err, ErrorCode(err))
+	}
+	if inner.offlineCalls != 1 || inner.offlineWorker != "worker-01" || inner.offlineConn != connID {
+		t.Fatalf("expected offline rollback after EnsureGroup failure, got calls=%d worker=%s conn=%s",
+			inner.offlineCalls, inner.offlineWorker, inner.offlineConn)
 	}
 }
 
 func TestRecoveryBackendDoesNotLoopOnStalledCursor(t *testing.T) {
+	inner := &recordingBackend{}
 	recovery := &scriptedRecovery{cursors: []string{"2-0", "2-0"}}
-	backend, err := newRecoveryBackendWithLimit(&recordingBackend{}, &recordingGroup{}, recovery, 8)
+	backend, err := newRecoveryBackendWithLimit(inner, &recordingGroup{}, recovery, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = backend.RecordHello(context.Background(), identity.Principal{WorkerID: "worker-01"}, "11111111-1111-4111-8111-111111111111", server.ProtocolVersion)
+	connID := "11111111-1111-4111-8111-111111111111"
+	err = backend.RecordHello(context.Background(), identity.Principal{WorkerID: "worker-01"}, connID, server.ProtocolVersion)
 	if ErrorCode(err) != "GATEWAY_DAEMON_RECOVERY_CURSOR_STALLED" {
 		t.Fatalf("stalled cursor error=%v", err)
+	}
+	if inner.offlineCalls != 1 || inner.offlineWorker != "worker-01" || inner.offlineConn != connID {
+		t.Fatalf("expected offline rollback on stalled cursor, got calls=%d", inner.offlineCalls)
 	}
 }
 
@@ -173,8 +201,8 @@ func TestRecoveryBackendPropagatesHelloRejectionWithoutRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = backend.RecordHello(context.Background(), identity.Principal{WorkerID: "worker-01"}, "11111111-1111-4111-8111-111111111111", server.ProtocolVersion)
-	if err == nil || group.calls != 0 || len(recovery.seen) != 0 {
-		t.Fatalf("err=%v group=%d recovery=%v", err, group.calls, recovery.seen)
+	if err == nil || group.calls != 0 || len(recovery.seen) != 0 || inner.offlineCalls != 0 {
+		t.Fatalf("err=%v group=%d recovery=%v offline=%d", err, group.calls, recovery.seen, inner.offlineCalls)
 	}
 }
 
@@ -334,8 +362,11 @@ func TestOpenRuntimeFailsBeforeBindingWhenPostgresIsUnavailable(t *testing.T) {
 }
 
 type recordingBackend struct {
-	helloCalls int
-	helloErr   error
+	helloCalls    int
+	helloErr      error
+	offlineCalls  int
+	offlineWorker string
+	offlineConn   string
 }
 
 func (b *recordingBackend) RecordHello(context.Context, identity.Principal, string, string) error {
@@ -345,7 +376,12 @@ func (b *recordingBackend) RecordHello(context.Context, identity.Principal, stri
 func (*recordingBackend) MarkWorkerHeartbeat(context.Context, identity.Principal, string, uint64) error {
 	return nil
 }
-func (*recordingBackend) MarkWorkerOffline(context.Context, string, string) error { return nil }
+func (b *recordingBackend) MarkWorkerOffline(_ context.Context, worker, conn string) error {
+	b.offlineCalls++
+	b.offlineWorker = worker
+	b.offlineConn = conn
+	return nil
+}
 func (*recordingBackend) NextOffer(context.Context, identity.Principal) (*agentv2.MasterTaskMessage, error) {
 	return nil, redisstream.ErrEmptyRead
 }

@@ -117,7 +117,8 @@ type outboundItem struct {
 
 var errOutboundQueueFull = errors.New("GATEWAY_OUTBOUND_QUEUE_FULL")
 
-const outboundQueueCapacity = 64
+const outboundQueueCapacity = 256
+const maxAllowedConcurrentOffers = 16
 
 func newOutboundWriter(send func(*gw.MasterFrame) error) *outboundWriter {
 	return &outboundWriter{send: send, queue: make(chan outboundItem, outboundQueueCapacity)}
@@ -281,13 +282,14 @@ type DataCommit struct {
 }
 
 type Limits struct {
-	HelloTimeout time.Duration
-	IdleTimeout  time.Duration
-	MaxSessions  int
+	HelloTimeout        time.Duration
+	IdleTimeout         time.Duration
+	MaxSessions         int
+	MaxConcurrentOffers int
 }
 
 func DefaultLimits() Limits {
-	return Limits{HelloTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxSessions: 256}
+	return Limits{HelloTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxSessions: 256, MaxConcurrentOffers: 1}
 }
 
 type Gateway struct {
@@ -331,8 +333,12 @@ func NewServerWithControl(auth *identity.Authenticator, certificate tls.Certific
 func newServer(auth *identity.Authenticator, certificate tls.Certificate, roots *x509.CertPool,
 	backend Backend, limits Limits, control *ControlBus) (*grpc.Server, *Gateway, error) {
 	if auth == nil || backend == nil || isNil(backend) || limits.HelloTimeout <= 0 ||
-		limits.IdleTimeout <= 0 || limits.MaxSessions < 1 || limits.MaxSessions > 10000 {
+		limits.IdleTimeout <= 0 || limits.MaxSessions < 1 || limits.MaxSessions > 10000 ||
+		limits.MaxConcurrentOffers < 0 || limits.MaxConcurrentOffers > maxAllowedConcurrentOffers {
 		return nil, nil, &identity.Error{Code: "GATEWAY_CONFIG_INVALID"}
+	}
+	if limits.MaxConcurrentOffers == 0 {
+		limits.MaxConcurrentOffers = 1
 	}
 	tlsConfig, err := auth.ServerTLSConfig(certificate, roots)
 	if err != nil {
@@ -459,13 +465,19 @@ func (s *Gateway) Connect(stream grpc.BidiStreamingServer[gw.WorkerFrame, gw.Mas
 		unregisterControl := s.control.register(principal.WorkerID, connectionID, writer)
 		defer unregisterControl()
 	}
-	offerReady := make(chan struct{}, 1)
-	offerReady <- struct{}{}
+	maxOffers := s.limits.MaxConcurrentOffers
+	if maxOffers < 1 {
+		maxOffers = 1
+	}
+	offerReady := make(chan struct{}, maxOffers)
+	for i := 0; i < maxOffers; i++ {
+		offerReady <- struct{}{}
+	}
 	offers := pacedOfferLoop(ctx, s.backend, principal, offerReady)
 	idle := time.NewTimer(s.limits.IdleTimeout)
 	defer idle.Stop()
 	var nextSeq uint64
-	var inFlightDispatch string
+	inFlight := make(map[string]struct{}, maxOffers)
 	for {
 		select {
 		case <-s.sessionCtx.Done():
@@ -486,7 +498,14 @@ func (s *Gateway) Connect(stream grpc.BidiStreamingServer[gw.WorkerFrame, gw.Mas
 				ValidateEnvelope(message.Envelope, principal.WorkerID) != nil {
 				return rpcError(codes.Internal, "GATEWAY_BACKEND_OFFER_INVALID")
 			}
-			inFlightDispatch = message.Envelope.DispatchId
+			if _, dup := inFlight[message.Envelope.DispatchId]; dup {
+				select {
+				case offerReady <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			inFlight[message.Envelope.DispatchId] = struct{}{}
 			if err := writer.Send(&gw.MasterFrame{Body: &gw.MasterFrame_Task{Task: message}}); err != nil {
 				return rpcError(codes.Unavailable, "GATEWAY_SEND_FAILED")
 			}
@@ -610,8 +629,8 @@ func (s *Gateway) Connect(stream grpc.BidiStreamingServer[gw.WorkerFrame, gw.Mas
 					if err := writer.Send(&gw.MasterFrame{Body: &gw.MasterFrame_Task{Task: receipt}}); err != nil {
 						return rpcError(codes.Unavailable, "GATEWAY_SEND_FAILED")
 					}
-					if inFlightDispatch == e.DispatchId {
-						inFlightDispatch = ""
+					if _, ok := inFlight[e.DispatchId]; ok {
+						delete(inFlight, e.DispatchId)
 						select {
 						case offerReady <- struct{}{}:
 						default:

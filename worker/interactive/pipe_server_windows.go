@@ -15,7 +15,8 @@ import (
 // Low-level pipe create/connect flags not all exported by x/sys are pinned to
 // the exact kernel values here.
 const (
-	pipeOpenMode                   = uint32(windows.PIPE_ACCESS_DUPLEX) | 0x40000000 | pipeFirstPipeInstance
+	pipeBaseOpenMode               = uint32(windows.PIPE_ACCESS_DUPLEX) | 0x40000000
+	pipeOpenMode                   = pipeBaseOpenMode | pipeFirstPipeInstance
 	pipeMode                       = pipeTypeByte | pipeReadModeByte | pipeRejectRemoteClients
 	pipeRejectRemoteClients        = uint32(0x00000008)
 	pipeFirstPipeInstance          = uint32(0x00080000)
@@ -31,23 +32,29 @@ const (
 // canceled through CancelIoEx, treated as context cancellation.
 var errOperationAborted = windows.Errno(995)
 
-// pipeServer is the Windows named-pipe listener for the Runner. It owns exactly
-// one persistent pipe instance so the name is never absent between connections:
-// a hostile local process cannot delete and recreate the pipe to squat the
-// Worker's next connection. Every accepted caller is verified from the
-// kernel-reported client PID -> live process token SID, never from an
-// impersonated token or any environment-derived identity.
-type pipeServer struct {
-	cfg       RunnerConfig
+type pipeSlot struct {
 	handle    windows.Handle
 	connectEv windows.Handle
+}
+
+// pipeServer is the Windows named-pipe listener for the Runner. It owns a
+// fixed pool of persistent pipe instances (slot 0 created with
+// FILE_FLAG_FIRST_PIPE_INSTANCE) so the name is never absent between
+// connections and a hostile local process cannot squat it. Every accepted
+// caller is verified from the kernel-reported client PID -> live process token
+// SID, never from an impersonated token or any environment-derived identity.
+type pipeServer struct {
+	cfg       RunnerConfig
+	slots     []*pipeSlot
+	freeSlots chan *pipeSlot
 	runnerSID string
 
 	mu     sync.Mutex
 	closed bool
 }
 
-// newPipeServer builds the DACL and creates the single FIRST_PIPE_INSTANCE.
+// newPipeServer builds the DACL and creates the persistent instance pool
+// (1..MaxConcurrentRuns, slot 0 pinned with FILE_FLAG_FIRST_PIPE_INSTANCE).
 // Remote clients are rejected by the kernel at connect time, not by policy.
 func newPipeServer(cfg RunnerConfig) (*pipeServer, error) {
 	if err := validatePipeName(cfg.PipeName); err != nil {
@@ -56,6 +63,10 @@ func newPipeServer(cfg RunnerConfig) (*pipeServer, error) {
 	runnerSID, _, err := currentIdentity()
 	if err != nil {
 		return nil, err
+	}
+	maxInstances := cfg.MaxConcurrentRuns
+	if maxInstances < 1 {
+		maxInstances = pipeMaxInstances
 	}
 	// The DACL grants SYSTEM, the built-in admins, every explicit caller SID,
 	// and the runner's own SID (so a supervised local operator on the same
@@ -75,38 +86,91 @@ func newPipeServer(cfg RunnerConfig) (*pipeServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	handle, err := windows.CreateNamedPipe(name, pipeOpenMode, pipeMode,
-		pipeMaxInstances, pipeBufferBytes, pipeBufferBytes, 0, sd.attributes())
-	if err != nil {
-		return nil, fmt.Errorf("RUNNER_PIPE_CREATE_FAILED: %w", err)
+	slots := make([]*pipeSlot, 0, maxInstances)
+	cleanup := func() {
+		for _, s := range slots {
+			_ = windows.DisconnectNamedPipe(s.handle)
+			_ = windows.CloseHandle(s.connectEv)
+			_ = windows.CloseHandle(s.handle)
+		}
 	}
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		_ = windows.CloseHandle(handle)
-		return nil, err
+	for i := 0; i < maxInstances; i++ {
+		openMode := pipeBaseOpenMode
+		if i == 0 {
+			openMode = pipeOpenMode
+		}
+		handle, err := windows.CreateNamedPipe(name, openMode, pipeMode,
+			uint32(maxInstances), pipeBufferBytes, pipeBufferBytes, 0, sd.attributes())
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("RUNNER_PIPE_CREATE_FAILED: %w", err)
+		}
+		ev, err := windows.CreateEvent(nil, 1, 0, nil)
+		if err != nil {
+			_ = windows.CloseHandle(handle)
+			cleanup()
+			return nil, err
+		}
+		slots = append(slots, &pipeSlot{handle: handle, connectEv: ev})
 	}
-	return &pipeServer{cfg: cfg, handle: handle, connectEv: ev, runnerSID: runnerSID}, nil
+	freeSlots := make(chan *pipeSlot, maxInstances)
+	for _, s := range slots {
+		freeSlots <- s
+	}
+	return &pipeServer{cfg: cfg, slots: slots, freeSlots: freeSlots, runnerSID: runnerSID}, nil
 }
 
-// Accept blocks until one local caller connects and passes the kernel identity
-// check, or ctx is canceled. The returned conn is persistent: serve() closes it
-// with a disconnect, not a handle teardown, so the name stays reserved.
+func (p *pipeServer) releaseSlot(slot *pipeSlot) {
+	if slot == nil {
+		return
+	}
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return
+	}
+	select {
+	case p.freeSlots <- slot:
+	default:
+	}
+}
+
+// Accept blocks until a persistent pipe instance is available and one local
+// caller connects and passes the kernel identity check, or ctx is canceled.
+// The returned conn is persistent: serve() closes it with a disconnect and
+// returns the slot to the pool, so the name stays reserved.
 func (p *pipeServer) Accept(ctx context.Context) (transportConn, CallerIdentity, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, CallerIdentity{}, context.Canceled
 	}
-	handle, connectEv := p.handle, p.connectEv
 	p.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
 		return nil, CallerIdentity{}, err
 	}
 
+	var slot *pipeSlot
+	select {
+	case slot = <-p.freeSlots:
+	case <-ctx.Done():
+		return nil, CallerIdentity{}, ctx.Err()
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, CallerIdentity{}, context.Canceled
+	}
+	handle, connectEv := slot.handle, slot.connectEv
+	p.mu.Unlock()
+
 	// Put the instance into the listening state. DisconnectNamedPipe returns
 	// ERROR_PIPE_NOT_CONNECTED when there is no client, which is expected.
 	if err := windows.ResetEvent(connectEv); err != nil {
+		p.releaseSlot(slot)
 		return nil, CallerIdentity{}, err
 	}
 
@@ -118,9 +182,11 @@ func (p *pipeServer) Accept(ctx context.Context) (transportConn, CallerIdentity,
 		// A client already arrived before the connect completed.
 	case errors.Is(err, errorIoPending):
 		if waitErr := p.waitForConnect(ctx, handle, connectEv, &ov); waitErr != nil {
+			p.releaseSlot(slot)
 			return nil, CallerIdentity{}, waitErr
 		}
 	default:
+		p.releaseSlot(slot)
 		return nil, CallerIdentity{}, fmt.Errorf("RUNNER_CONNECT_FAILED: %w", err)
 	}
 
@@ -129,6 +195,7 @@ func (p *pipeServer) Accept(ctx context.Context) (transportConn, CallerIdentity,
 		// A rejected caller must not hold the instance: disconnect so the next
 		// legitimate caller can connect. The name remains reserved by us.
 		_ = windows.DisconnectNamedPipe(handle)
+		p.releaseSlot(slot)
 		return nil, CallerIdentity{}, err
 	}
 
@@ -137,12 +204,14 @@ func (p *pipeServer) Accept(ctx context.Context) (transportConn, CallerIdentity,
 	rev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		_ = windows.DisconnectNamedPipe(handle)
+		p.releaseSlot(slot)
 		return nil, CallerIdentity{}, err
 	}
 	wev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		_ = windows.CloseHandle(rev)
 		_ = windows.DisconnectNamedPipe(handle)
+		p.releaseSlot(slot)
 		return nil, CallerIdentity{}, err
 	}
 	conn := &pipeConn{
@@ -153,6 +222,7 @@ func (p *pipeServer) Accept(ctx context.Context) (transportConn, CallerIdentity,
 		persistent:   true,
 		readTimeout:  idlePipeReadTimeout,
 		writeTimeout: idlePipeWriteTimeout,
+		onClose:      func() { p.releaseSlot(slot) },
 	}
 	return conn, id, nil
 }
@@ -267,7 +337,7 @@ func processTokenSID(pid uint32) (string, error) {
 	return user.User.Sid.String(), nil
 }
 
-// Close tears down the single instance. CancelIoEx unblocks any pending Accept.
+// Close tears down all persistent instances. CancelIoEx unblocks any pending Accept.
 func (p *pipeServer) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -275,8 +345,14 @@ func (p *pipeServer) Close() error {
 		return nil
 	}
 	p.closed = true
-	_ = windows.CancelIoEx(p.handle, nil)
-	_ = windows.DisconnectNamedPipe(p.handle)
-	_ = windows.CloseHandle(p.connectEv)
-	return windows.CloseHandle(p.handle)
+	var firstErr error
+	for _, slot := range p.slots {
+		_ = windows.CancelIoEx(slot.handle, nil)
+		_ = windows.DisconnectNamedPipe(slot.handle)
+		_ = windows.CloseHandle(slot.connectEv)
+		if err := windows.CloseHandle(slot.handle); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

@@ -1,6 +1,6 @@
 """SpiderPro quickstart Master entrypoint and supervisor.
 
-Idempotently initializes PostgreSQL 17 migrations (0001..0045), least-privilege
+Idempotently initializes PostgreSQL 17 migrations (0001..0046), least-privilege
 non-superuser database login roles, self-signed TLS/mTLS PKI, strict private
 configurations, and supervises all five Master processes:
   1. management_api.py --management-https (127.0.0.1:18445)

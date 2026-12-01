@@ -165,8 +165,12 @@ func (c Config) Plan() (Plan, error) {
 	if limits == (server.Limits{}) {
 		limits = server.DefaultLimits()
 	}
-	if limits.HelloTimeout <= 0 || limits.IdleTimeout <= 0 || limits.MaxSessions < 1 || limits.MaxSessions > 10000 {
+	if limits.HelloTimeout <= 0 || limits.IdleTimeout <= 0 || limits.MaxSessions < 1 || limits.MaxSessions > 10000 ||
+		limits.MaxConcurrentOffers < 0 || limits.MaxConcurrentOffers > 16 {
 		return Plan{}, fail("GATEWAY_DAEMON_LIMITS_INVALID")
+	}
+	if limits.MaxConcurrentOffers == 0 {
+		limits.MaxConcurrentOffers = 1
 	}
 	if len(c.ServerCertPEM) == 0 || len(c.ServerKeyPEM) == 0 || len(c.ClientCAPEM) == 0 {
 		return Plan{}, fail("GATEWAY_DAEMON_TLS_MATERIAL_REQUIRED")

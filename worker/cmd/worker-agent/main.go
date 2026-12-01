@@ -51,6 +51,7 @@ type fileConfig struct {
 	BackoffMaxMs           int                    `json:"backoff_max_ms"`
 	DialSeconds            int                    `json:"dial_seconds"`
 	AcceptedSeconds        int                    `json:"accepted_seconds"`
+	MaxConcurrentTasks     int                    `json:"max_concurrent_tasks"`
 	MaxReconnects          int                    `json:"max_reconnects"`
 }
 
@@ -88,7 +89,7 @@ func load(path string) (agent.Config, error) {
 	if decoder.Decode(new(any)) != io.EOF {
 		return agent.Config{}, errors.New("WORKER_AGENT_CONFIG_INVALID")
 	}
-	if file.HeartbeatSeconds < 0 || file.BackoffInitialMs < 0 || file.BackoffMaxMs < 0 || file.DialSeconds < 0 || file.AcceptedSeconds < 0 || file.MaxReconnects < 0 {
+	if file.HeartbeatSeconds < 0 || file.BackoffInitialMs < 0 || file.BackoffMaxMs < 0 || file.DialSeconds < 0 || file.AcceptedSeconds < 0 || file.MaxConcurrentTasks < 0 || file.MaxReconnects < 0 {
 		return agent.Config{}, errors.New("WORKER_AGENT_CONFIG_INVALID")
 	}
 	cfg := agent.Config{
@@ -105,7 +106,7 @@ func load(path string) (agent.Config, error) {
 		CATLSCertFile: file.CACertFile, ClientCertFile: file.ClientCertFile, ClientKeyFile: file.ClientKeyFile,
 		HeartbeatInterval: seconds(file.HeartbeatSeconds), ReconnectBackoffInitial: milliseconds(file.BackoffInitialMs),
 		ReconnectBackoffMax: milliseconds(file.BackoffMaxMs), DialTimeout: seconds(file.DialSeconds),
-		AcceptedTimeout: seconds(file.AcceptedSeconds), MaxReconnects: file.MaxReconnects,
+		AcceptedTimeout: seconds(file.AcceptedSeconds), MaxConcurrentTasks: file.MaxConcurrentTasks, MaxReconnects: file.MaxReconnects,
 	}
 	for _, item := range []string{cfg.CATLSCertFile, cfg.ClientCertFile, cfg.ClientKeyFile} {
 		if !filepath.IsAbs(item) {

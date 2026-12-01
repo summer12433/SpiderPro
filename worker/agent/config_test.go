@@ -24,9 +24,16 @@ func TestConfigRequiresAddressAbsoluteFilesAndSerialCapacity(t *testing.T) {
 		}
 	}
 	c := base
-	c.MaxConcurrentTasks = 2
-	if c.Validate() == nil {
-		t.Fatal("unsupported concurrency accepted")
+	c.MaxConcurrentTasks = 4
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid concurrency rejected: %v", err)
+	}
+	for _, bad := range []int{-1, maxAllowedConcurrent + 1} {
+		c = base
+		c.MaxConcurrentTasks = bad
+		if c.Validate() == nil {
+			t.Fatalf("unsupported concurrency accepted: %d", bad)
+		}
 	}
 	c = base
 	c.ClientKeyFile = "relative.pem"

@@ -59,15 +59,16 @@ type StaleDeliveryDiscarder interface {
 }
 type Validator func(context.Context, []byte, *v2.TaskEnvelope) error
 type Backend struct {
-	pool             *pgxpool.Pool
-	source           DispatchSource
-	validate         Validator
-	refreshMu        sync.Mutex
-	identityHashMu   sync.Mutex
-	lastIdentityHash map[string]string
-	deliveryMu       sync.Mutex
-	ackMu            sync.Mutex
-	deliveries       map[string][]redisstream.Delivery
+	pool              *pgxpool.Pool
+	source            DispatchSource
+	validate          Validator
+	authorizeRecovery func(context.Context, identity.Principal, redisstream.Delivery) (bool, error)
+	refreshMu         sync.Mutex
+	identityHashMu    sync.Mutex
+	lastIdentityHash  map[string]string
+	deliveryMu        sync.Mutex
+	ackMu             sync.Mutex
+	deliveries        map[string][]redisstream.Delivery
 }
 type Error struct {
 	Code     string
@@ -1540,9 +1541,12 @@ func (b *Backend) AckResolvedDelivery(ctx context.Context, p identity.Principal,
 
 // RecoverPendingDeliveries rehydrates transport handles after a Gateway
 // reconnect. Every recovered entry is re-bound to the authoritative PG
-// Outbox assignment before it is retained. It never grants a new attempt or
-// ACKs anything; callers explicitly invoke AckResolvedDelivery after a
-// durable resolution check.
+// Outbox assignment before it is retained. Provably unrecoverable entries
+// (purged/deleted from PG outbox, or already terminal with an expired lease
+// and no committed resolution) are discarded from the Redis PEL via
+// StaleDeliveryDiscarder so they cannot permanently head-of-line-block
+// Worker reconnect handshakes. Security mismatches and unresolved stale
+// generations continue to fail closed without discarding.
 func (b *Backend) RecoverPendingDeliveries(ctx context.Context, p identity.Principal, start string) (string, int, error) {
 	source, ok := b.source.(PendingDeliverySource)
 	if !ok {
@@ -1552,10 +1556,21 @@ func (b *Backend) RecoverPendingDeliveries(ctx context.Context, p identity.Princ
 	if err != nil {
 		return start, 0, err
 	}
+	authorizer := b.authorizeRecovery
+	if authorizer == nil {
+		authorizer = b.authorizeRecoveredDelivery
+	}
 	count := 0
 	var firstErr error
 	for _, delivery := range deliveries {
-		if err := b.authorizeRecoveredDelivery(ctx, p, delivery); err != nil {
+		discard, err := authorizer(ctx, p, delivery)
+		if discard {
+			if discardErr := b.discardRecoveredDelivery(ctx, p.WorkerID, delivery); discardErr != nil && firstErr == nil {
+				firstErr = discardErr
+			}
+			continue
+		}
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -1575,49 +1590,94 @@ func (b *Backend) RecoverPendingDeliveries(ctx context.Context, p identity.Princ
 	return next, count, firstErr
 }
 
-func (b *Backend) authorizeRecoveredDelivery(ctx context.Context, p identity.Principal, delivery redisstream.Delivery) error {
+func (b *Backend) discardRecoveredDelivery(ctx context.Context, workerID string, delivery redisstream.Delivery) error {
+	if delivery.StreamEntryID == "" {
+		return nil
+	}
+	discarder, ok := b.source.(StaleDeliveryDiscarder)
+	if !ok {
+		return fail("PG_DISPATCH_NOT_ADMITTED")
+	}
+	return discarder.DiscardStale(ctx, workerID, delivery.StreamEntryID)
+}
+
+func isTerminalRunState(state string) bool {
+	switch state {
+	case "SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "LOST":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyRecoveredAuthorization(a authorization, delivery redisstream.Delivery, resolvedSuperseded bool) (bool, error) {
+	if a.admission != delivery.AdmissionID || a.run != delivery.RunID || a.attempt != delivery.AttemptID || a.worker != delivery.WorkerID ||
+		a.generation != delivery.FencingGeneration || a.payloadHash != delivery.PayloadSHA256 {
+		return false, fail("PG_DELIVERY_BINDING_INVALID")
+	}
+	current := a.activeAttempt == delivery.AttemptID && a.runGeneration == delivery.FencingGeneration
+	if !current {
+		if !resolvedSuperseded {
+			return false, fail("PG_DELIVERY_BINDING_STALE")
+		}
+		return false, nil
+	}
+	// An expired terminal attempt with no dispatch_resolutions row can never be
+	// re-executed or cleared through AckResolvedDelivery. Discard its PEL entry
+	// so reconnect recovery does not retain dead history forever.
+	if !a.live && a.unresolved && (isTerminalRunState(a.runState) || isTerminalRunState(a.attemptState)) {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (b *Backend) authorizeRecoveredDelivery(ctx context.Context, p identity.Principal, delivery redisstream.Delivery) (bool, error) {
 	if delivery.WorkerID != p.WorkerID {
-		return fail("PG_DELIVERY_WORKER_MISMATCH")
+		return false, fail("PG_DELIVERY_WORKER_MISMATCH")
 	}
 	tx, err := b.begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer rollback(tx)
 	if err = checkPrincipal(ctx, tx, p); err != nil {
-		return err
+		return false, err
 	}
 	a, err := load(ctx, tx, delivery.DispatchID)
 	if err != nil {
-		return err
+		var own *Error
+		if errors.As(err, &own) && own.Code == "PG_DISPATCH_NOT_ADMITTED" {
+			var outboxExists bool
+			if qErr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM crawler.outbox_messages WHERE dispatch_id=$1)`, delivery.DispatchID).Scan(&outboxExists); qErr != nil {
+				return false, safe(qErr)
+			}
+			if !outboxExists {
+				// Purged/deleted outbox row: this Redis PEL entry can never be
+				// admitted or resolved in PG again. Self-heal by discarding it.
+				return true, nil
+			}
+		}
+		return false, err
 	}
-	if a.admission != delivery.AdmissionID || a.run != delivery.RunID || a.attempt != delivery.AttemptID || a.worker != delivery.WorkerID ||
-		a.generation != delivery.FencingGeneration || a.payloadHash != delivery.PayloadSHA256 {
-		return fail("PG_DELIVERY_BINDING_INVALID")
-	}
-	// A recovered handle is usable for cleanup when it is still the current
-	// assignment, or when PostgreSQL already contains a committed resolution
-	// for that exact dispatch. An old generation without a resolution must not
-	// be re-registered: it cannot authorize a fresh offer and must stay in the
-	// PEL for an explicit superseding resolution.
 	current := a.activeAttempt == delivery.AttemptID && a.runGeneration == delivery.FencingGeneration
+	resolvedSuperseded := false
 	if !current {
-		var resolved bool
 		err = tx.QueryRow(ctx, `SELECT EXISTS(
  SELECT 1 FROM crawler.dispatch_resolutions
  WHERE dispatch_id=$1 AND run_id=$2 AND attempt_id=$3 AND fencing_generation=$4)`,
-			delivery.DispatchID, delivery.RunID, delivery.AttemptID, delivery.FencingGeneration).Scan(&resolved)
+			delivery.DispatchID, delivery.RunID, delivery.AttemptID, delivery.FencingGeneration).Scan(&resolvedSuperseded)
 		if err != nil {
-			return safe(err)
+			return false, safe(err)
 		}
-		if !resolved {
-			return fail("PG_DELIVERY_BINDING_STALE")
-		}
+	}
+	discard, err := classifyRecoveredAuthorization(a, delivery, resolvedSuperseded)
+	if err != nil {
+		return false, err
 	}
 	if err = tx.Commit(ctx); err != nil {
-		return safe(err)
+		return false, safe(err)
 	}
-	return nil
+	return discard, nil
 }
 
 // RecordHello persists authorized Hello admission. Rejections/COMMIT failures

@@ -2166,6 +2166,142 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         self.assertGreaterEqual(poll_counts["linux-207"], 2)
         self.assertGreaterEqual(poll_counts["linux-211"], 2)
 
+    def test_cancel_run_immediately_cancels_unaccepted_leased_attempt_without_control_intent(self):
+        import contextlib
+
+        run_id = "11111111-1111-4111-8111-111111111111"
+        dispatch_id = "22222222-2222-4222-8222-222222222222"
+        cancel_msg_id = "33333333-3333-4333-8333-333333333333"
+        executed_sql = []
+        audits = []
+
+        class _Cur:
+            def __init__(self):
+                self._last = None
+
+            def execute(self, sql, params=None):
+                executed_sql.append(sql.strip())
+                if "FROM crawler.runs r" in sql:
+                    self._last = {
+                        "dispatch_id": dispatch_id,
+                        "attempt_state": "LEASED",
+                        "accepted_at": None,
+                        "run_state": "LEASED",
+                    }
+                elif "cancel_unaccepted_leased_attempt" in sql:
+                    self._last = {"out_cancelled": True, "out_message": cancel_msg_id}
+                else:
+                    self._last = None
+
+            def fetchone(self):
+                return self._last
+
+        @contextlib.contextmanager
+        def _tx():
+            yield _Cur()
+
+        svc = object.__new__(ManagementService)
+        svc.transaction = _tx
+        svc.audit = lambda cur, actor, action, target, detail: audits.append((actor, action, target, detail))
+
+        res = svc.cancel_run("ops-operator", run_id)
+        self.assertEqual(res["status"], "CANCEL_REQUESTED")
+        self.assertTrue(res["immediate"])
+        self.assertEqual(res["intent_id"], cancel_msg_id)
+        self.assertEqual(res["dispatch_id"], dispatch_id)
+        self.assertTrue(any("cancel_unaccepted_leased_attempt" in s for s in executed_sql))
+        self.assertFalse(any("enqueue_operator_cancel_intent" in s for s in executed_sql))
+        self.assertEqual(audits, [("ops-operator", "run.cancel_requested", run_id, dispatch_id)])
+
+    def test_cancel_run_uses_control_intent_for_accepted_running_attempt(self):
+        import contextlib
+
+        run_id = "11111111-1111-4111-8111-111111111112"
+        dispatch_id = "22222222-2222-4222-8222-222222222223"
+        intent_id = "44444444-4444-4444-8444-444444444444"
+        executed_sql = []
+
+        class _Cur:
+            def __init__(self):
+                self._last = None
+
+            def execute(self, sql, params=None):
+                executed_sql.append(sql.strip())
+                if "FROM crawler.runs r" in sql:
+                    self._last = {
+                        "dispatch_id": dispatch_id,
+                        "attempt_state": "RUNNING",
+                        "accepted_at": "2026-12-01T03:00:00+00:00",
+                        "run_state": "RUNNING",
+                    }
+                elif "enqueue_operator_cancel_intent" in sql:
+                    self._last = {"out_intent": intent_id, "out_message": intent_id}
+                else:
+                    self._last = None
+
+            def fetchone(self):
+                return self._last
+
+        @contextlib.contextmanager
+        def _tx():
+            yield _Cur()
+
+        svc = object.__new__(ManagementService)
+        svc.transaction = _tx
+        svc.audit = lambda *a, **kw: None
+
+        res = svc.cancel_run("ops-operator", run_id)
+        self.assertEqual(res["status"], "CANCEL_REQUESTED")
+        self.assertNotIn("immediate", res)
+        self.assertEqual(res["intent_id"], intent_id)
+        self.assertFalse(any("cancel_unaccepted_leased_attempt" in s for s in executed_sql))
+        self.assertTrue(any("enqueue_operator_cancel_intent" in s for s in executed_sql))
+
+    def test_cancel_run_falls_back_to_control_intent_when_migration_0046_absent(self):
+        import contextlib
+
+        run_id = "11111111-1111-4111-8111-111111111113"
+        dispatch_id = "22222222-2222-4222-8222-222222222224"
+        intent_id = "55555555-5555-4555-8555-555555555555"
+        executed_sql = []
+
+        class _Cur:
+            def __init__(self):
+                self._last = None
+
+            def execute(self, sql, params=None):
+                executed_sql.append(sql.strip())
+                if "FROM crawler.runs r" in sql:
+                    self._last = {
+                        "dispatch_id": dispatch_id,
+                        "attempt_state": "LEASED",
+                        "accepted_at": None,
+                        "run_state": "LEASED",
+                    }
+                elif "cancel_unaccepted_leased_attempt" in sql:
+                    raise RuntimeError("function crawler.cancel_unaccepted_leased_attempt does not exist")
+                elif "enqueue_operator_cancel_intent" in sql:
+                    self._last = {"out_intent": intent_id, "out_message": intent_id}
+                else:
+                    self._last = None
+
+            def fetchone(self):
+                return self._last
+
+        @contextlib.contextmanager
+        def _tx():
+            yield _Cur()
+
+        svc = object.__new__(ManagementService)
+        svc.transaction = _tx
+        svc.audit = lambda *a, **kw: None
+
+        res = svc.cancel_run("ops-operator", run_id)
+        self.assertEqual(res["status"], "CANCEL_REQUESTED")
+        self.assertEqual(res["intent_id"], intent_id)
+        self.assertTrue(any("ROLLBACK TO SAVEPOINT sp_cancel_unaccepted_leased" in s for s in executed_sql))
+        self.assertTrue(any("enqueue_operator_cancel_intent" in s for s in executed_sql))
+
 
 if __name__ == "__main__":
     unittest.main()

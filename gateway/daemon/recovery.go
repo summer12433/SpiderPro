@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"time"
 
 	"crawler-platform/contracts/gateway/identity"
 	redisstream "crawler-platform/contracts/gateway/redis"
@@ -9,7 +10,10 @@ import (
 	recoveryv1 "crawler-platform/contracts/gen/recovery/v1"
 )
 
-const maxRecoveryPages = 4096
+const (
+	maxRecoveryPages        = 4096
+	recoveryOfflineTimeout  = 5 * time.Second
+)
 
 type groupEnsurer interface {
 	EnsureGroup(context.Context, ...string) error
@@ -68,23 +72,32 @@ func (b *recoveryBackend) RecordHello(ctx context.Context, p identity.Principal,
 	if err := b.Backend.RecordHello(ctx, p, connectionID, protocol); err != nil {
 		return err
 	}
+	rollbackOffline := func() {
+		offlineCtx, cancel := context.WithTimeout(context.Background(), recoveryOfflineTimeout)
+		defer cancel()
+		_ = b.presence.MarkWorkerOffline(offlineCtx, p.WorkerID, connectionID)
+	}
 	if err := b.group.EnsureGroup(ctx, p.WorkerID); err != nil {
+		rollbackOffline()
 		return fail(stableOr("GATEWAY_DAEMON_RECOVERY_GROUP_FAILED", err))
 	}
 	cursor := redisstream.PendingStart
 	for page := 0; page < b.maxPages; page++ {
 		next, _, err := b.recovery.RecoverPendingDeliveries(ctx, p, cursor)
 		if err != nil {
+			rollbackOffline()
 			return fail("GATEWAY_DAEMON_RECOVERY_FAILED")
 		}
 		if next == "" || next == redisstream.PendingStart {
 			return nil
 		}
 		if next == cursor {
+			rollbackOffline()
 			return fail("GATEWAY_DAEMON_RECOVERY_CURSOR_STALLED")
 		}
 		cursor = next
 	}
+	rollbackOffline()
 	return fail("GATEWAY_DAEMON_RECOVERY_PAGE_LIMIT")
 }
 

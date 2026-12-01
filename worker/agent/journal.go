@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -226,6 +227,50 @@ func cloneRecord(r journalRecord) journalRecord {
 	return c
 }
 func (j *Journal) change(ctx context.Context, id string, apply func(*journalRecord) error) error {
+	return j.changeWithCompaction(ctx, id, "", apply)
+}
+
+type journalEvictCandidate struct {
+	id        string
+	createdAt time.Time
+}
+
+func evictableCommittedCandidates(records map[string]journalRecord, excludeDispatchID, excludeRunID string) []journalEvictCandidate {
+	var candidates []journalEvictCandidate
+	for key, rec := range records {
+		if key == excludeDispatchID || rec.Phase != "RESULT" || !rec.TerminalAck {
+			continue
+		}
+		allAcked := true
+		for _, d := range rec.Data {
+			if !d.Acked {
+				allAcked = false
+				break
+			}
+		}
+		if !allAcked {
+			continue
+		}
+		m, err := decodeJournalFrame(rec.Accepted)
+		if err != nil || m.Envelope == nil || m.Envelope.RunId == excludeRunID {
+			continue
+		}
+		var ts time.Time
+		if m.Envelope.CreatedAt != nil && m.Envelope.CreatedAt.IsValid() {
+			ts = m.Envelope.CreatedAt.AsTime()
+		}
+		candidates = append(candidates, journalEvictCandidate{id: key, createdAt: ts})
+	}
+	sort.Slice(candidates, func(i, k int) bool {
+		if !candidates[i].createdAt.Equal(candidates[k].createdAt) {
+			return candidates[i].createdAt.Before(candidates[k].createdAt)
+		}
+		return candidates[i].id < candidates[k].id
+	})
+	return candidates
+}
+
+func (j *Journal) changeWithCompaction(ctx context.Context, id, compactForRunID string, apply func(*journalRecord) error) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.usable(ctx); err != nil {
@@ -240,6 +285,14 @@ func (j *Journal) change(ctx context.Context, id string, apply func(*journalReco
 		return err
 	}
 	next.Records[id] = r
+	var candidates []journalEvictCandidate
+	if compactForRunID != "" && len(next.Records) > maxAttempts {
+		candidates = evictableCommittedCandidates(next.Records, id, compactForRunID)
+		for len(next.Records) > maxAttempts && len(candidates) > 0 {
+			delete(next.Records, candidates[0].id)
+			candidates = candidates[1:]
+		}
+	}
 	if len(next.Records) > maxAttempts {
 		return errors.New("WORKER_JOURNAL_QUOTA")
 	}
@@ -247,6 +300,19 @@ func (j *Journal) change(ctx context.Context, id string, apply func(*journalReco
 		return errors.New("WORKER_JOURNAL_TRANSITION_INVALID")
 	}
 	raw, err := json.Marshal(next)
+	if err == nil && !journalFits(next, len(raw)) && compactForRunID != "" {
+		if candidates == nil {
+			candidates = evictableCommittedCandidates(next.Records, id, compactForRunID)
+		}
+		for !journalFits(next, len(raw)) && len(candidates) > 0 {
+			delete(next.Records, candidates[0].id)
+			candidates = candidates[1:]
+			raw, err = json.Marshal(next)
+			if err != nil {
+				break
+			}
+		}
+	}
 	if err != nil || !journalFits(next, len(raw)) {
 		return errors.New("WORKER_JOURNAL_QUOTA")
 	}
@@ -294,15 +360,15 @@ func recordBinding(r journalRecord, e *v2.TaskEnvelope) bool {
 
 func (j *Journal) admit(ctx context.Context, o *v2.MasterTaskMessage, accepted *v2.WorkerTaskMessage) error {
 	digest := offerDigest(o)
-	return j.change(ctx, o.Envelope.DispatchId, func(r *journalRecord) error {
+	return j.changeWithCompaction(ctx, o.Envelope.DispatchId, o.Envelope.RunId, func(r *journalRecord) error {
 		if r.Phase != "" {
 			return errors.New("WORKER_JOURNAL_ALREADY_ADMITTED")
 		}
 		if len(redactedWire(accepted)) > 4096 {
 			return errors.New("WORKER_JOURNAL_ENVELOPE_LIMIT")
 		}
-		// Fencing is checked against the whole durable ledger, not only this
-		// process's memory. No tombstones are silently evicted on quota.
+		// Fencing is checked against the whole durable ledger before any
+		// committed-record compaction; uncommitted or same-run entries are never evicted.
 		for _, old := range j.image.Records {
 			m, err := decodeJournalFrame(old.Accepted)
 			if err != nil {

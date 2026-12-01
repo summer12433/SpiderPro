@@ -34,6 +34,7 @@ const (
 	defaultBackoffMax      = 60 * time.Second
 	defaultAcceptedTimeout = 60 * time.Second
 	defaultMaxConcurrent   = 1
+	maxAllowedConcurrent   = 16
 	maxSendBytes           = 2 * 1024 * 1024
 	maxTaskJSONBytes       = 1024 * 1024
 )
@@ -171,7 +172,7 @@ func (c Config) Validate() error {
 			return errors.New("WORKER_AGENT_TIMEOUT_INVALID")
 		}
 	}
-	if c.MaxConcurrentTasks != 1 {
+	if c.MaxConcurrentTasks < 1 || c.MaxConcurrentTasks > maxAllowedConcurrent {
 		return errors.New("WORKER_AGENT_CONCURRENCY_INVALID")
 	}
 	if c.MaxReconnects < 0 {

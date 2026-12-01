@@ -38,6 +38,15 @@ type Runner struct {
 	runMu   sync.Mutex
 }
 
+const maxAllowedConcurrentRuns = 16
+
+func (r *Runner) maxConcurrentRuns() int {
+	if r.cfg.MaxConcurrentRuns <= 0 {
+		return 1
+	}
+	return r.cfg.MaxConcurrentRuns
+}
+
 func New(cfg RunnerConfig) (*Runner, error) {
 	if err := validateClientPipeName(cfg.PipeName); err != nil {
 		return nil, err
@@ -50,7 +59,7 @@ func New(cfg RunnerConfig) (*Runner, error) {
 			return nil, ErrCallerDenied
 		}
 	}
-	if cfg.MaxConcurrentRuns < 0 || cfg.MaxConcurrentRuns > 1 {
+	if cfg.MaxConcurrentRuns < 0 || cfg.MaxConcurrentRuns > maxAllowedConcurrentRuns {
 		return nil, ErrRequestDenied
 	}
 	if cfg.HandshakeTimeout < 0 || cfg.HandshakeTimeout > time.Minute || cfg.IdleWriteTimeout < 0 || cfg.IdleWriteTimeout > time.Minute {
@@ -90,9 +99,57 @@ func (r *Runner) Run(ctx context.Context) error {
 		defer server.Close()
 		listen = server.Accept
 	}
+	maxRuns := r.maxConcurrentRuns()
+	if maxRuns == 1 {
+		for {
+			conn, id, err := listen(ctx)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if errors.Is(err, ErrCallerDenied) {
+					continue
+				}
+				return ErrDeliveryFailed
+			}
+			err = r.serve(ctx, conn, id)
+			if errors.Is(err, errRunnerReapTimeout) {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+	}
+	runCtx, cancelRuns := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancelRuns()
+		wg.Wait()
+	}()
+	sem := make(chan struct{}, maxRuns)
+	fatal := make(chan error, 1)
 	for {
-		conn, id, err := listen(ctx)
+		select {
+		case err := <-fatal:
+			return err
+		case sem <- struct{}{}:
+		case <-runCtx.Done():
+			select {
+			case err := <-fatal:
+				return err
+			default:
+				return ctx.Err()
+			}
+		}
+		conn, id, err := listen(runCtx)
 		if err != nil {
+			<-sem
+			select {
+			case ferr := <-fatal:
+				return ferr
+			default:
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -101,13 +158,20 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 			return ErrDeliveryFailed
 		}
-		err = r.serve(ctx, conn, id)
-		if errors.Is(err, errRunnerReapTimeout) {
-			return err
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+		wg.Add(1)
+		go func(c transportConn, cid CallerIdentity) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			if err := r.serve(runCtx, c, cid); errors.Is(err, errRunnerReapTimeout) {
+				select {
+				case fatal <- err:
+				default:
+				}
+				cancelRuns()
+			}
+		}(conn, id)
 	}
 }
 
@@ -184,7 +248,7 @@ func (r *Runner) serve(ctx context.Context, conn transportConn, id CallerIdentit
 	if DecodeBody(first.body, &hello) != nil || hello.ProtocolVersion != ProtocolVersion || !validNonce(hello.Nonce) {
 		return ErrProtocol
 	}
-	ready := ReadyFrame{ProtocolVersion: ProtocolVersion, Nonce: hello.Nonce, SessionID: r.current.SessionID, RunnerPID: currentPID(), SessionInteractive: true, MaxMessageBytes: MaxMessageBytes, MaxConcurrentRuns: 1, AcceptedInteractive: true}
+	ready := ReadyFrame{ProtocolVersion: ProtocolVersion, Nonce: hello.Nonce, SessionID: r.current.SessionID, RunnerPID: currentPID(), SessionInteractive: true, MaxMessageBytes: MaxMessageBytes, MaxConcurrentRuns: uint32(r.maxConcurrentRuns()), AcceptedInteractive: true}
 	if err = writeFrame(conn, KindReady, ready); err != nil {
 		return err
 	}

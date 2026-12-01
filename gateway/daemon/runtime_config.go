@@ -69,9 +69,10 @@ type RuntimeFile struct {
 	SourceMinIdleMS    int           `json:"source_min_idle_milliseconds"`
 	RefreshInterval    int           `json:"refresh_interval_seconds"`
 	RefreshFailLimit   int           `json:"refresh_fail_limit"`
-	HelloTimeoutSec    int           `json:"hello_timeout_seconds"`
-	IdleTimeoutSec     int           `json:"idle_timeout_seconds"`
-	MaxSessions        int           `json:"max_sessions"`
+	HelloTimeoutSec     int           `json:"hello_timeout_seconds"`
+	IdleTimeoutSec      int           `json:"idle_timeout_seconds"`
+	MaxSessions         int           `json:"max_sessions"`
+	MaxConcurrentOffers int           `json:"max_concurrent_offers"`
 	RuntimeProfiles    string        `json:"runtime_profiles_file"`
 	BrowserProfiles    string        `json:"browser_profiles_file"`
 	ConnectTimeoutSec  int           `json:"connect_timeout_seconds"`
@@ -219,9 +220,10 @@ func loadRuntimeMaterial(path string) (runtimeMaterial, error) {
 		RefreshInterval:  time.Duration(file.RefreshInterval) * time.Second,
 		RefreshFailLimit: file.RefreshFailLimit,
 		Limits: server.Limits{
-			HelloTimeout: time.Duration(file.HelloTimeoutSec) * time.Second,
-			IdleTimeout:  time.Duration(file.IdleTimeoutSec) * time.Second,
-			MaxSessions:  file.MaxSessions,
+			HelloTimeout:        time.Duration(file.HelloTimeoutSec) * time.Second,
+			IdleTimeout:         time.Duration(file.IdleTimeoutSec) * time.Second,
+			MaxSessions:         file.MaxSessions,
+			MaxConcurrentOffers: file.MaxConcurrentOffers,
 		},
 	}
 	plan, err := cfg.Plan()

@@ -204,7 +204,8 @@ func (s *Service) RetryOnce(ctx context.Context, lease, retryDelay time.Duration
 		return true, err
 	}
 	if err := s.downstream.SendTask(ctx, binding.WorkerID, task); err != nil {
-		_, releaseErr := store.ReleaseControlIntent(ctx, intent.IntentID, intent.ClaimID, retryDelay, "CONTROL_DOWNSTREAM_SEND_FAILED")
+		delay := controlRetryDelay(retryDelay, intent.AttemptCount)
+		_, releaseErr := store.ReleaseControlIntent(ctx, intent.IntentID, intent.ClaimID, delay, "CONTROL_DOWNSTREAM_SEND_FAILED")
 		if releaseErr != nil {
 			return true, releaseErr
 		}
@@ -214,6 +215,28 @@ func (s *Service) RetryOnce(ctx context.Context, lease, retryDelay time.Duration
 		return true, err
 	}
 	return true, nil
+}
+
+// controlRetryDelay applies bounded exponential backoff on repeated downstream
+// control send failures while preserving exact base retryDelay on the first
+// attempt (or when retryDelay <= 0).
+func controlRetryDelay(base time.Duration, attemptCount int64) time.Duration {
+	if base <= 0 || attemptCount <= 1 {
+		return base
+	}
+	maxDelay := 60 * time.Second
+	if base > maxDelay {
+		maxDelay = base
+	}
+	delay := base
+	for step := int64(1); step < attemptCount && delay < maxDelay; step++ {
+		if delay > maxDelay/2 {
+			delay = maxDelay
+			break
+		}
+		delay *= 2
+	}
+	return delay
 }
 
 func (s *Service) RenewLease(ctx context.Context, principal identity.Principal, dispatchID, tokenSHA256 string, generation int64, seconds int) (time.Time, error) {

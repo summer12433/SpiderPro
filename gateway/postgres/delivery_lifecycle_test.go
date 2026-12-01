@@ -532,3 +532,134 @@ func lifecycleDelivery(entry string) redisstream.Delivery {
 	return redisstream.Delivery{StreamEntryID: entry, AdmissionID: lifecycleAdmission, DispatchID: lifecycleDispatch, RunID: lifecycleRun,
 		AttemptID: lifecycleAttempt, WorkerID: "worker-01", FencingGeneration: 1, PayloadSHA256: lifecycleDigest}
 }
+
+type discardingRecoverySource struct {
+	*pendingRecoverySource
+	discardErr error
+	discarded  []string
+}
+
+func (s *discardingRecoverySource) DiscardStale(_ context.Context, worker, entryID string) error {
+	if s.discardErr != nil {
+		return s.discardErr
+	}
+	s.discarded = append(s.discarded, worker+":"+entryID)
+	return nil
+}
+
+func TestRecoveryDiscardsOrphanedAndExpiredTerminalDeliveriesWhileRetainingActive(t *testing.T) {
+	orphan := lifecycleDelivery("10-0")
+	orphan.DispatchID = "00000000-0000-4000-8000-000000000099"
+	active := lifecycleDelivery("10-1")
+
+	src := &discardingRecoverySource{
+		pendingRecoverySource: &pendingRecoverySource{
+			lifecycleSource: &lifecycleSource{},
+			next:            "0-0",
+			deliveries:      []redisstream.Delivery{orphan, active},
+		},
+	}
+	backend := lifecycleBackend(src.lifecycleSource)
+	backend.source = src
+	backend.authorizeRecovery = func(_ context.Context, _ identity.Principal, d redisstream.Delivery) (bool, error) {
+		if d.StreamEntryID == orphan.StreamEntryID {
+			return true, nil
+		}
+		return false, nil
+	}
+
+	next, count, err := backend.RecoverPendingDeliveries(context.Background(), identity.Principal{WorkerID: "worker-01"}, "0-0")
+	if err != nil || next != "0-0" || count != 1 {
+		t.Fatalf("next=%s count=%d err=%v", next, count, err)
+	}
+	if len(src.discarded) != 1 || src.discarded[0] != "worker-01:10-0" {
+		t.Fatalf("expected orphan discarded, got %+v", src.discarded)
+	}
+	if len(backend.PendingDeliveries(orphan.DispatchID)) != 0 {
+		t.Fatalf("orphan handle should not be retained: %+v", backend.PendingDeliveries(orphan.DispatchID))
+	}
+	if got := backend.PendingDeliveries(active.DispatchID); len(got) != 1 || got[0] != active {
+		t.Fatalf("active handle missing: %+v", got)
+	}
+
+	// Transport failure during DiscardStale must fail closed.
+	src.discardErr = errors.New("REDIS_XACK_FAILED")
+	_, _, err = backend.RecoverPendingDeliveries(context.Background(), identity.Principal{WorkerID: "worker-01"}, "0-0")
+	if err == nil || err.Error() != "REDIS_XACK_FAILED" {
+		t.Fatalf("expected discard failure to propagate, got %v", err)
+	}
+
+	// Source without StaleDeliveryDiscarder must fail closed rather than silently dropping.
+	noDiscarder := &pendingRecoverySource{
+		lifecycleSource: &lifecycleSource{},
+		next:            "0-0",
+		deliveries:      []redisstream.Delivery{orphan},
+	}
+	backend.source = noDiscarder
+	_, _, err = backend.RecoverPendingDeliveries(context.Background(), identity.Principal{WorkerID: "worker-01"}, "0-0")
+	expectCode(t, err, "PG_DISPATCH_NOT_ADMITTED")
+}
+
+func TestClassifyRecoveredAuthorizationDistinguishesDiscardVsRetainVsFailClosed(t *testing.T) {
+	delivery := lifecycleDelivery("11-0")
+	baseAuth := authorization{
+		admission:     delivery.AdmissionID,
+		run:           delivery.RunID,
+		attempt:       delivery.AttemptID,
+		worker:        delivery.WorkerID,
+		generation:    delivery.FencingGeneration,
+		payloadHash:   delivery.PayloadSHA256,
+		activeAttempt: delivery.AttemptID,
+		runGeneration: delivery.FencingGeneration,
+		runState:      "RUNNING",
+		attemptState:  "RUNNING",
+		live:          true,
+		unresolved:    true,
+	}
+
+	// 1. Live active attempt -> retain (discard=false, err=nil)
+	if discard, err := classifyRecoveredAuthorization(baseAuth, delivery, false); discard || err != nil {
+		t.Fatalf("active attempt: discard=%v err=%v", discard, err)
+	}
+
+	// 2. Expired + unresolved + terminal (e.g. CANCELLED/FAILED/LOST) -> discard=true, err=nil
+	for _, st := range []string{"CANCELLED", "FAILED", "LOST", "TIMED_OUT", "SUCCEEDED"} {
+		dead := baseAuth
+		dead.live = false
+		dead.unresolved = true
+		dead.runState = st
+		dead.attemptState = st
+		if discard, err := classifyRecoveredAuthorization(dead, delivery, false); !discard || err != nil {
+			t.Fatalf("expired unresolved terminal %s: discard=%v err=%v", st, discard, err)
+		}
+	}
+
+	// 3. Committed resolved (S4 post-commit XACK loss) -> retain for AckResolvedDelivery (discard=false, err=nil)
+	resolved := baseAuth
+	resolved.live = false
+	resolved.unresolved = false
+	resolved.runState = "SUCCEEDED"
+	resolved.attemptState = "SUCCEEDED"
+	if discard, err := classifyRecoveredAuthorization(resolved, delivery, false); discard || err != nil {
+		t.Fatalf("committed resolved must be retained: discard=%v err=%v", discard, err)
+	}
+
+	// 4. Stale superseded generation without resolution -> fail closed (PG_DELIVERY_BINDING_STALE)
+	stale := baseAuth
+	stale.runGeneration = delivery.FencingGeneration + 1
+	if discard, err := classifyRecoveredAuthorization(stale, delivery, false); discard || err == nil || err.Error() != "PG_DELIVERY_BINDING_STALE" {
+		t.Fatalf("stale unresolved generation: discard=%v err=%v", discard, err)
+	}
+
+	// 5. Committed superseded generation -> retain for explicit AckResolvedDelivery
+	if discard, err := classifyRecoveredAuthorization(stale, delivery, true); discard || err != nil {
+		t.Fatalf("committed superseded generation: discard=%v err=%v", discard, err)
+	}
+
+	// 6. Binding digest mismatch -> fail closed (PG_DELIVERY_BINDING_INVALID)
+	tampered := baseAuth
+	tampered.payloadHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if discard, err := classifyRecoveredAuthorization(tampered, delivery, false); discard || err == nil || err.Error() != "PG_DELIVERY_BINDING_INVALID" {
+		t.Fatalf("tampered digest: discard=%v err=%v", discard, err)
+	}
+}
