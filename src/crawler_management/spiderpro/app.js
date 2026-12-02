@@ -2909,7 +2909,11 @@ async function loadRun(runId) {
   if (epoch !== detailEpoch) return;
   clearTimeout(cancelTimer); cancelTimer = null;
   renderDetail(detail); resetLogs(); showPage("detail"); $("detail-section").hidden = false;
-  await Promise.all([loadMore("STDOUT"), loadMore("STDERR"), loadMore("EVENT")]);
+  if (ACTIVE_STATES.has(detail.state)) {
+    await Promise.all([loadTail("STDOUT"), loadTail("STDERR"), loadMore("EVENT")]);
+  } else {
+    await Promise.all([loadMore("STDOUT"), loadMore("STDERR"), loadMore("EVENT")]);
+  }
 }
 
 async function refreshDetail() {
@@ -2941,7 +2945,17 @@ async function loadMore(stream) {
     const joined = new Uint8Array(size); let offset = 0;
     for (const item of bytes) { joined.set(item, offset); offset += item.length; }
     const log = $("log-" + stream.toLowerCase());
-    log.textContent += state.decoder.decode(joined, { stream: true });
+    const appended = state.decoder.decode(joined, { stream: true });
+    const DETAIL_LOG_MAX_CHARS = 2 * 1024 * 1024;
+    let nextText = log.textContent + appended;
+    if (nextText.length > DETAIL_LOG_MAX_CHARS) {
+      nextText = "[INFO] 运行日志较长，详情页已自动保留最新尾部 2MB 输出（完整日志请下载查看）\n"
+        + nextText.slice(-(DETAIL_LOG_MAX_CHARS - 256));
+    }
+    log.textContent = nextText;
+    if (ACTIVE_STATES.has(run.state) && bytes.length && typeof log.scrollHeight === "number") {
+      log.scrollTop = log.scrollHeight;
+    }
     state.after = next; log.dataset.after = String(next);
     target.textContent = bytes.length
       ? ("本页 " + bytes.length + " 块" + (body.has_more ? "（还有更多，可点「最新尾部」直达结尾）" : ""))
@@ -9518,6 +9532,7 @@ if ($("tp-pip-install-btn")) {
 /* --- Slide-over Dark Terminal Log Drawer (/tasks) --- */
 const TP_LOG_DRAWER_MAX_DOM_LINES = 1500;
 const TP_LOG_DRAWER_BACKTRACK_MAX_DOM_LINES = 12000;
+const TP_LOG_DRAWER_MAX_MEMORY_LINES = 20000;
 let tpDrawerOpenSeq = 0;
 let tpDrawerState = {
   runId: "", attemptId: "", stream: "STDOUT", title: "", plainText: "",
@@ -9830,8 +9845,11 @@ async function refreshTpLogDrawer(opts = {}) {
         _syncTpDrawerPlainText();
       }
     } else if (attId && incremental) {
-      const page = await fetchTpLogPages(detail.run_id, attId, tpDrawerState.stream, tpDrawerState.after, 2);
+      const page = await fetchTpLogPages(detail.run_id, attId, tpDrawerState.stream, tpDrawerState.after, 8);
       if (reqSeq !== tpDrawerState.openSeq) return;
+      if (wasNearBottom && tpDrawerState.preferHeadWindow) {
+        tpDrawerState.preferHeadWindow = false;
+      }
       if (page.records.length) {
         const extra = _decodeTpLogRecordsToLines(page.records);
         tpDrawerState.after = page.nextAfter;
@@ -9843,10 +9861,16 @@ async function refreshTpLogDrawer(opts = {}) {
           } else {
             for (const ln of extra) tpDrawerState.logLines.push(ln);
           }
+          if (!tpDrawerState.preferHeadWindow && tpDrawerState.logLines.length > TP_LOG_DRAWER_MAX_MEMORY_LINES) {
+            tpDrawerState.logLines = tpDrawerState.logLines.slice(-TP_LOG_DRAWER_MAX_MEMORY_LINES);
+            tpDrawerState.hasEarlier = true;
+          }
           _syncTpDrawerPlainText();
         }
+      } else {
+        tpDrawerState.hasMore = page.hasMore;
       }
-      if (!isActive && $("tp-log-auto-poll") && $("tp-log-auto-poll").checked) {
+      if (!isActive && !tpDrawerState.hasMore && $("tp-log-auto-poll") && $("tp-log-auto-poll").checked) {
         $("tp-log-auto-poll").checked = false;
         stopTpLogDrawerPoll();
       }
@@ -9891,7 +9915,15 @@ async function refreshTpLogDrawer(opts = {}) {
     updateTpLogDrawerFooter();
   } catch (err) {
     if (reqSeq === tpDrawerState.openSeq) {
-      out.textContent = "[ERROR] 加载日志失败：" + (err.message || String(err));
+      if (incremental && Array.isArray(tpDrawerState.logLines) && tpDrawerState.logLines.length > 0) {
+        if ($("tp-log-drawer-count")) {
+          $("tp-log-drawer-count").textContent = "流: " + tpDrawerState.stream
+            + " · 已加载 " + tpDrawerState.chunks + " 块 / " + tpDrawerState.logLines.length + " 行"
+            + "（⚠ 临时网络波动，自动重试中…）";
+        }
+      } else {
+        out.textContent = "[ERROR] 加载日志失败：" + (err.message || String(err));
+      }
     }
   } finally {
     tpDrawerState.inFlight = false;

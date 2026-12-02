@@ -2,6 +2,17 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.13] - 2026-12-02
+
+Long-running live log viewer hardening in the SpiderPro Web UI: drains remaining buffered chunks after task completion before stopping polling, prevents live tail freeze after backtracking earlier history, caps multi-hour in-memory drawer lines, survives transient network errors without blanking rendered logs, and opens active runs directly at the latest tail on the run detail page.
+
+### Fixed
+- **Long-Running Live Log Drawer & Run Detail Viewer (`src/crawler_management/spiderpro/app.js`)**:
+  - `refreshTpLogDrawer()` now keeps auto-polling until `!isActive && !tpDrawerState.hasMore` (draining up to 8 pages per tick) so final chunks are never dropped when a long-running task finishes
+  - Automatically clears `preferHeadWindow` when scrolling back near the live bottom and bounds live-streaming `logLines` memory to `20,000` lines (`hasEarlier=true`) so multi-hour terminals stay responsive without freezing or leaking browser memory
+  - Preserves already-rendered logs during transient incremental poll errors (showing an inline retry hint in the footer instead of blanking the terminal)
+  - `loadRun()` now opens active (`RUNNING`) runs directly at the latest tail (`tail=true`) with a 2 MiB rolling DOM tail cap and auto-scroll on `loadMore()`
+
 ## [v1.0.12] - 2026-12-02
 
 Environment lifecycle and distributed Python package installation fixes discovered during live Docker Worker task migration: deactivated unbound system-path environments can now be cleanly deregistered, compound PEP 440 pip version ranges no longer fail with `503 MANAGEMENT_STORAGE_UNAVAILABLE`, distributed venv creation avoids redundant double `pip install`, and the UI proxy upstream timeout supports heavy package installs.

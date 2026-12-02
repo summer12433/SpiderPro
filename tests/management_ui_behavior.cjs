@@ -2181,3 +2181,76 @@ test("distribution node cards distinguish portable_probe from mTLS online and ed
   const toastDump = s.run("globalThis.__lastToastMsg");
   assert.match(toastDump, /已暂停/);
 });
+
+test("long-running live log drawer drains final chunks after completion, survives transient errors, and detail page opens running tail", async () => {
+  const runId = "00000000-0000-4000-8000-000000000909";
+  const attId = "00000000-0000-4000-8000-000000000910";
+  let runState = "RUNNING";
+  let failNextLog = false;
+  let incCall = 0;
+  const seenUrls = [];
+  const s = setup((url) => {
+    seenUrls.push(url);
+    if (url.endsWith("/runs/" + runId)) {
+      return {
+        run_id: runId, attempt_id: attId, worker_id: "linux-211", state: runState,
+        project_version_id: "long-spider@abc", created_at: "2026-12-02T07:50:00Z",
+      };
+    }
+    if (url.includes("/runs/" + runId + "/logs")) {
+      if (url.includes("stream=STDERR")) {
+        return { records: [], first_seq: null, next_after: -1, has_earlier: false, has_more: false };
+      }
+      if (url.includes("tail=true")) {
+        return {
+          records: [{ seq: 100, data_base64: Buffer.from("LIVE_LINE_100\n", "utf8").toString("base64") }],
+          first_seq: 100, next_after: 100, has_earlier: true, has_more: false,
+        };
+      }
+      if (failNextLog) {
+        failNextLog = false;
+        return { errorStatus: 502, code: "TEMP_GATEWAY_HICCUP" };
+      }
+      incCall += 1;
+      if (incCall === 1) {
+        return {
+          records: [{ seq: 101, data_base64: Buffer.from("FINAL_DRAIN_CHUNK_101\n", "utf8").toString("base64") }],
+          first_seq: 101, next_after: 101, has_earlier: true, has_more: true,
+        };
+      }
+      if (incCall === 2) {
+        return {
+          records: [{ seq: 102, data_base64: Buffer.from("FINAL_DRAIN_CHUNK_102\n", "utf8").toString("base64") }],
+          first_seq: 102, next_after: 102, has_earlier: true, has_more: false,
+        };
+      }
+      return { records: [], first_seq: null, next_after: 102, has_earlier: false, has_more: false };
+    }
+    return { runs: [] };
+  });
+
+  // 1. Open running drawer -> auto-poll enabled
+  await s.run(`openTpLogDrawer("${runId}", "long-spider")`);
+  assert.equal(s.nodes.get("tp-log-auto-poll").checked, true);
+
+  // 2. Transient poll error must NOT blank existing rendered logs
+  failNextLog = true;
+  await s.run("refreshTpLogDrawer({ incremental: true })");
+  assert.match(s.nodes.get("tp-log-drawer-output").children.map((c) => c.textContent).join("\n"), /LIVE_LINE_100/);
+  assert.match(s.nodes.get("tp-log-drawer-count").textContent, /自动重试/);
+
+  // 3. Task finishes with >1 pending pages: must keep polling until has_more is false
+  runState = "SUCCEEDED";
+  await s.run("refreshTpLogDrawer({ incremental: true })");
+  const textAfterDrain = s.nodes.get("tp-log-drawer-output").children.map((c) => c.textContent).join("\n");
+  assert.match(textAfterDrain, /FINAL_DRAIN_CHUNK_101/);
+  assert.match(textAfterDrain, /FINAL_DRAIN_CHUNK_102/);
+  assert.equal(s.nodes.get("tp-log-auto-poll").checked, false);
+
+  // 4. Opening /runs/{id} detail page on an active RUNNING task jumps directly to tail=true
+  runState = "RUNNING";
+  seenUrls.length = 0;
+  await s.run(`loadRun("${runId}")`);
+  assert.ok(seenUrls.some((u) => u.includes("stream=STDOUT") && u.includes("tail=true")));
+  assert.match(s.nodes.get("log-stdout").textContent, /LIVE_LINE_100/);
+});
