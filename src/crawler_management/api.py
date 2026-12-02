@@ -997,16 +997,28 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                         enabled = bool(cfg.get("enabled", True))
                     except Exception:
                         logger.warning("PATROL_CONFIG_READ_FAILED", exc_info=True)
-                    if enabled and not stop_ev.is_set():
+                    if not stop_ev.is_set():
                         bucket = int(time.time() // max(10, interval))
-                        try:
-                            service.execute_unattended_patrol(
-                                "patrol-daemon",
-                                f"bg-patrol-{bucket}",
-                                trigger_mode="DAEMON_AUTO",
-                            )
-                        except Exception:
-                            logger.warning("PATROL_DAEMON_TICK_FAILED", exc_info=True)
+                        if enabled:
+                            try:
+                                service.execute_unattended_patrol(
+                                    "patrol-daemon",
+                                    f"bg-patrol-{bucket}",
+                                    trigger_mode="DAEMON_AUTO",
+                                )
+                            except Exception:
+                                logger.warning("PATROL_DAEMON_TICK_FAILED", exc_info=True)
+                        else:
+                            # Keep core cron scheduling, expired-run reconciliation, and 24h
+                            # deployment grant renewal running even when alert notifications are paused.
+                            try:
+                                service.run_automation_tick(
+                                    "patrol-daemon",
+                                    f"bg-core-tick-{bucket}",
+                                    audit_when_empty=False,
+                                )
+                            except Exception:
+                                logger.warning("CORE_AUTOMATION_TICK_FAILED", exc_info=True)
                     if stop_ev.wait(interval):
                         break
 
@@ -1677,7 +1689,8 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         return service.manage_workflow_webhook(
             p.actor_id, workflow_id, body.action, key=idempotency_key,
-            request_host=(request.headers.get("host") or ""),
+            request_host=(request.headers.get("x-forwarded-host") or request.headers.get("host") or ""),
+            request_proto=(request.headers.get("x-forwarded-proto") or request.url.scheme or ""),
         )
 
     @app.post("/api/v1/workflows/hooks/{hook_token}")

@@ -808,6 +808,179 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertIn("feapder>=1.9.3,<2", pip_invoked[0])
         self.assertEqual(inserted_vers, [("curl_cffi", "0.15.0"), ("feapder", "1.9.3")])
 
+    def test_v1014_remote_ide_debug_offline_pkg_and_scheduler_resilience(self):
+        import base64
+        import io
+        import zipfile
+        from crawler_management.service import _NODE_ENV_DISCOVERY_SCRIPT
+
+        # 1. sp_discover.py debug_bundle executes unpacked files in isolated temp dir and cleans up
+        ns: dict[str, object] = {"__name__": "__sp_test_v1014__"}
+        exec(_NODE_ENV_DISCOVERY_SCRIPT, ns)
+        run_sh = ns["run_shell_command"]
+        self.assertIn("--seed", _NODE_ENV_DISCOVERY_SCRIPT)
+
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("hello_dbg.py", "import os, sys\nprint('DBG_OK:' + os.environ.get('CUSTOM_K', '') + ':' + sys.argv[1])\n")
+        dbg_out = run_sh({  # type: ignore[operator]
+            "debug_bundle": {
+                "bundle_zip_b64": base64.b64encode(zbuf.getvalue()).decode("ascii"),
+                "argv": ["python", "hello_dbg.py", "arg99"],
+                "python_path": sys.executable,
+                "env_vars": {"CUSTOM_K": "val42"},
+                "timeout_sec": 10,
+            }
+        })
+        self.assertTrue(dbg_out["executed"])
+        self.assertEqual(dbg_out["exit_code"], 0)
+        self.assertIn("DBG_OK:val42:arg99", dbg_out["stdout"])
+
+        # 2. debug_run_inline_script / debug_run_project_code routes remote worker profiles to _run_remote_agent_env_discovery
+        #    and handles unreadable local paths without raising PermissionError / 503
+        svc = object.__new__(ManagementService)
+        svc.projects = object()
+        svc.deployments = object()
+        svc._default_worker_id = lambda: "linux-207"
+        svc._is_local_master_worker = lambda wid: wid == "linux-207"
+        svc._active_global_env_map = lambda: {"GLOBAL_TOKEN": "tok1"}
+        svc.list_environments = lambda limit=100: {"runtimes": [
+            {
+                "profile_id": "google-flights-py311",
+                "worker_id": "linux-211",
+                "python_path": "/data/envs/google-flights-py311/bin/python",
+                "node_path": "/usr/bin/node",
+                "enabled": True,
+            }
+        ]}
+        captured_remote: list[dict] = []
+
+        def fake_remote_probe(actor, wid, *, key, uninstall_dir="", shell_payload=None, create_env_payload=None, extra_files=None):
+            captured_remote.append({"wid": wid, "shell_payload": shell_payload, "extra_files": extra_files})
+            return {
+                "executed": True,
+                "exit_code": 0,
+                "stdout": "REMOTE_211_CURL_CFFI_OK\n",
+                "stderr": "",
+                "interpreter": "/data/envs/google-flights-py311/bin/python",
+                "duration_ms": 88,
+            }
+
+        svc._run_remote_agent_env_discovery = fake_remote_probe
+        res_dbg = svc.debug_run_inline_script(
+            "admin", "google-flights-py311",
+            filename="check_env.py",
+            code_text="import curl_cffi; print('REMOTE_211_CURL_CFFI_OK')\n",
+        )
+        self.assertTrue(res_dbg["ok"])
+        self.assertEqual(res_dbg["execution_location"], "remote_worker")
+        self.assertEqual(res_dbg["worker_id"], "linux-211")
+        self.assertEqual(res_dbg["interpreter"], "/data/envs/google-flights-py311/bin/python")
+        self.assertIn("REMOTE_211_CURL_CFFI_OK", res_dbg["stdout"])
+        self.assertEqual(len(captured_remote), 1)
+        self.assertEqual(captured_remote[0]["wid"], "linux-211")
+
+        # 3. sync_environment_to_nodes skips 'removed' packages and avoids double == operators
+        svc_sync = object.__new__(ManagementService)
+        svc_sync._fetch_runtime = lambda cur, pid: {
+            "profile_id": pid, "worker_id": "linux-211",
+            "python_path": "/data/envs/gf/bin/python", "python_version": "3.11.12",
+            "node_path": None, "node_version": None,
+        }
+
+        @contextmanager
+        def noop_tx():
+            yield object()
+
+        svc_sync.transaction = noop_tx
+        svc_sync.list_runtime_packages = lambda pid: {"packages": [
+            {"name": "pip", "version": "24.0", "source": "builtin"},
+            {"name": "oldpkg", "version": "removed", "source": "pypi"},
+            {"name": "curl_cffi", "version": "0.17.0", "source": "pypi"},
+            {"name": "feapder", "version": ">=1.9.3,<2", "source": "pypi"},
+        ]}
+        svc_sync.list_runtime_npm_packages = lambda pid: {"packages": []}
+        captured_dist: dict = {}
+
+        def fake_create_dist(actor, name, targets, **kw):
+            captured_dist.update(kw)
+            return {"created": [], "count": 0, "physical_provisioned": True}
+
+        svc_sync.create_distributed_environment = fake_create_dist
+        svc_sync.sync_environment_to_nodes("admin", "gf-py311", ["windows-102"], key="k-sync-1")
+        self.assertNotIn("oldpkg", captured_dist["pip_packages_spec"])
+        self.assertIn("curl_cffi==0.17.0", captured_dist["pip_packages_spec"])
+        self.assertIn("feapder>=1.9.3,<2", captured_dist["pip_packages_spec"])
+        self.assertNotIn("feapder==>=1.9.3", captured_dist["pip_packages_spec"])
+
+        # 4. manage_env_admin_or_offline(OFFLINE_PKG) transmits real wheel bytes to remote worker instead of public PyPI
+        svc_off = object.__new__(ManagementService)
+        svc_off._is_local_master_worker = lambda wid: False
+        svc_off._default_mirror_url = lambda eco: "https://pypi.tuna.tsinghua.edu.cn/simple/"
+        svc_off._fetch_runtime = lambda cur, pid: {
+            "profile_id": pid, "worker_id": "windows-102",
+            "python_path": r"C:\CrawlerWorker-windows-102\envs\demo\Scripts\python.exe",
+            "enabled": True,
+        }
+        svc_off._cache_pop = lambda *a, **kw: None
+        off_remote_calls: list[dict] = []
+        off_db_inserts: list[tuple] = []
+
+        class _OffCur:
+            def execute(self, sql, params=None):
+                if "platform_runtime_package_revisions" in sql and params:
+                    off_db_inserts.append((params[2], params[3]))
+            def fetchone(self):
+                return None
+
+        @contextmanager
+        def off_tx():
+            yield _OffCur()
+
+        svc_off.transaction = off_tx
+        svc_off._run_remote_agent_env_discovery = lambda actor, wid, **kw: (
+            off_remote_calls.append({"wid": wid, **kw}) or {"executed": True, "exit_code": 0, "output": "Installed offline wheel"}
+        )
+        fake_whl = b"PK\x03\x04fake-private-wheel-payload" * 120
+        off_res = svc_off.manage_env_admin_or_offline(
+            "admin", "win102-env", "OFFLINE_PKG",
+            offline_filename="internal_sdk-2.4.1-py3-none-any.whl",
+            offline_content_b64=base64.b64encode(fake_whl).decode("ascii"),
+            key="k-offpkg-1",
+        )
+        self.assertEqual(off_res["offline_sha256"], digest(fake_whl))
+        self.assertEqual(len(off_remote_calls), 1)
+        self.assertEqual(off_remote_calls[0]["wid"], "windows-102")
+        self.assertIn("internal_sdk-2.4.1-py3-none-any.whl", off_remote_calls[0]["extra_files"])
+        self.assertEqual(off_db_inserts, [("internal_sdk", "2.4.1")])
+
+        # 5. run_automation_tick renews expiring deployment grants automatically
+        svc_tick = object.__new__(ManagementService)
+        svc_tick.deployments = object()
+        svc_tick.run_due_schedules = lambda *a, **kw: {"swept_count": 0, "triggered_count": 0, "skipped_overlap_count": 0, "triggers": []}
+        svc_tick.reconcile_expired_runs = lambda *a, **kw: {"reconciled_count": 0, "min_expired_seconds": 300, "reconciled_runs": []}
+        svc_tick.renew_active_deployments = lambda *a, **kw: {"renewed_count": 2, "renewed": []}
+        svc_tick.automation_audit = lambda *a, **kw: None
+
+        class _TickCur:
+            def execute(self, sql, params=None):
+                pass
+            def fetchall(self):
+                return []
+
+        @contextmanager
+        def tick_tx():
+            yield _TickCur()
+
+        svc_tick.transaction = tick_tx
+        tick_out = svc_tick.run_automation_tick("patrol-daemon", "k-tick-ren-1", audit_when_empty=False)
+        self.assertEqual(tick_out["renewed_deployments"], 2)
+
+        # 6. Standalone deploy/docker-worker/sp_discover.py stays in exact sync with _NODE_ENV_DISCOVERY_SCRIPT
+        standalone_sp = CODE / "deploy" / "docker-worker" / "sp_discover.py"
+        self.assertTrue(standalone_sp.is_file())
+        self.assertEqual(standalone_sp.read_text(encoding="utf-8"), _NODE_ENV_DISCOVERY_SCRIPT)
+
 
 if __name__ == "__main__":
     unittest.main()

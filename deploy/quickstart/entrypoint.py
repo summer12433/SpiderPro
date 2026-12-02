@@ -185,7 +185,13 @@ def _san_entry(host: str) -> str | None:
     return None
 
 
-def ensure_pki(pki_dir: Path, *, trust_domain: str = "crawler.internal", public_host: str = "") -> dict[str, Path]:
+def ensure_pki(
+    pki_dir: Path,
+    *,
+    trust_domain: str = "crawler.internal",
+    public_host: str = "",
+    extra_hosts: list[str] | None = None,
+) -> dict[str, Path]:
     """Idempotently generate self-signed CA and service TLS certs."""
     _ensure_private_dir(pki_dir)
     ca_key = pki_dir / "ca.key"
@@ -216,11 +222,36 @@ def ensure_pki(pki_dir: Path, *, trust_domain: str = "crawler.internal", public_
                 os.chmod(ca_crt, 0o644)
 
         def _issue_leaf(name: str, key_path: Path, crt_path: Path, cn: str, sans: list[str]) -> None:
+            sans_path = pki_dir / f".{name}.sans"
+            desired_sans_sig = ",".join(sorted(dict.fromkeys(sans)))
             if key_path.is_file() and crt_path.is_file():
-                if os.name == "posix":
-                    os.chmod(key_path, 0o600)
-                return
-            _log(f"Issuing TLS certificate for {name} ({cn})...")
+                sans_match = True
+                if sans_path.is_file():
+                    try:
+                        sans_match = sans_path.read_text(encoding="utf-8").strip() == desired_sans_sig
+                    except OSError:
+                        sans_match = False
+                elif name == "public-ui":
+                    try:
+                        ext_proc = subprocess.run(
+                            ["openssl", "x509", "-in", str(crt_path), "-noout", "-ext", "subjectAltName"],
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        cert_san_txt = (ext_proc.stdout or "")
+                        for item in sans:
+                            val = item.split(":", 1)[1] if ":" in item else item
+                            if val and val not in cert_san_txt:
+                                sans_match = False
+                                break
+                    except Exception:
+                        sans_match = True
+                if sans_match:
+                    if os.name == "posix":
+                        os.chmod(key_path, 0o600)
+                    return
+                _log(f"Re-issuing TLS certificate for {name} ({cn}) due to updated SANs...")
+            else:
+                _log(f"Issuing TLS certificate for {name} ({cn})...")
             csr_path = pki_dir / f".{name}.csr"
             ext_path = pki_dir / f".{name}.ext"
             ext_text = (
@@ -243,6 +274,7 @@ def ensure_pki(pki_dir: Path, *, trust_domain: str = "crawler.internal", public_
                     "-out", str(crt_path), "-days", "825", "-sha256",
                     "-extfile", str(ext_path),
                 ])
+                _write_private_file(sans_path, desired_sans_sig + "\n", mode=0o600)
             finally:
                 csr_path.unlink(missing_ok=True)
                 ext_path.unlink(missing_ok=True)
@@ -256,7 +288,7 @@ def ensure_pki(pki_dir: Path, *, trust_domain: str = "crawler.internal", public_
         _issue_leaf("worker-server", worker_key, worker_crt, worker_sni, [f"DNS:{worker_sni}", "IP:127.0.0.1"])
 
         pub_sans = ["DNS:localhost", "IP:127.0.0.1"]
-        for raw_host in public_host.split(","):
+        for raw_host in [*(public_host.split(",")), *(extra_hosts or [])]:
             entry = _san_entry(raw_host)
             if entry and entry not in pub_sans:
                 pub_sans.append(entry)
@@ -685,9 +717,14 @@ def main() -> int:
     )
     wait_for_redis(redis_host, redis_port, redis_password)
 
-    pki = ensure_pki(data_dir / "secrets" / "pki", trust_domain=trust_domain, public_host=public_host)
     edge_ip = detect_edge_listen_ip()
     _log(f"Resolved edge-router bind address: {edge_ip}:{INTERNAL_EDGE_PORT}")
+    pki = ensure_pki(
+        data_dir / "secrets" / "pki",
+        trust_domain=trust_domain,
+        public_host=public_host,
+        extra_hosts=[edge_ip],
+    )
 
     configs = build_service_configs(
         data_dir=data_dir,

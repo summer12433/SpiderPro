@@ -2,6 +2,28 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.14] - 2026-12-02
+
+Distributed Online IDE execution, offline package delivery, cross-node environment sync, standalone Docker Worker completeness, and scheduler/grant self-healing hardening.
+
+### Fixed
+- **Remote Worker Online IDE `debug-run` & `debug-code` (`src/crawler_management/service.py`)**:
+  - Routes `/api/v1/projects/{id}/debug-run` and `/api/v1/environments/runtimes/{id}/debug-code` directly to online remote Linux/Docker/Windows workers via `sp_discover.py` (`debug_bundle`, unpacking inside `<install_dir>/runs` so both remote Python venv packages and persistent `<install_dir>/node_modules` ESM/CommonJS imports resolve identically to production runs)
+  - Supports multi-megabyte project debug bundles via `--shell-file _sp_payload.json` + `_sp_bundle.zip` without exceeding the `4096`-byte `crawler.task.v2` `argv` limit
+  - Guards local path checks against `PermissionError` under hardened systemd units and falls back to `sys.executable` cleanly instead of returning `503 MANAGEMENT_UNAVAILABLE`
+- **Real Offline `.whl` / `.tar.gz` / `.tgz` / `.zip` Delivery & Persistent Worker `npm` Installs (`src/crawler_management/service.py`)**:
+  - `manage_env_admin_or_offline(..., action="OFFLINE_PKG")` now transmits and installs the uploaded archive bytes on local or remote workers (`--no-index --find-links` first, mirror fallback if transitive dependencies are required) instead of discarding uploaded bytes
+  - Remote `npm install -g` / `npm uninstall -g` now also mirrors into `--prefix <install_dir>` (`<install_dir>/node_modules`) when writable so Node ESM/CommonJS imports inside worker task directories persist across container recreations and non-root setups
+- **Continuous Cron Scheduling, 24h Deployment Grant Renewal & On-Demand Trigger Self-Healing (`src/crawler_management/api.py`, `src/crawler_management/service.py`)**:
+  - Background daemon continues running `run_automation_tick()` when unattended alert patrol notifications are paused, and `run_automation_tick()` automatically renews expiring 24h project deployment grants
+  - `trigger_schedule()` self-heals missing/expired deployment receipts for SpiderPro tasks (including pool failover workers), and `register_project_version()` auto-deploys & syncs bound SpiderPro tasks on raw ZIP uploads
+- **`uv venv --seed`, `sync_environment_to_nodes`, Proxy-Aware Webhook URLs, Quickstart SAN Refresh & Standalone `deploy/docker-worker` (`src/crawler_management/service.py`, `src/crawler_management/api.py`, `deploy/quickstart/entrypoint.py`, `deploy/docker-worker/sp_discover.py`)**:
+  - Passes `--seed` to `uv venv` so `python -m pip` is always present inside newly created virtual environments
+  - `sync_environment_to_nodes()` skips uninstalled (`removed`) entries and avoids double `==` on compound PEP 440 specs
+  - `manage_workflow_webhook()` honors `X-Forwarded-Host` and `X-Forwarded-Proto` behind `public_ui_proxy.py`
+  - Docker Quickstart `ensure_pki()` tracks `.public-ui.sans` (including detected `edge_ip`) and re-issues `public-ui.crt` when `SPIDERPRO_PUBLIC_HOST` changes
+  - Bundles `sp_discover.py` directly inside standalone `deploy/docker-worker/`
+
 ## [v1.0.13] - 2026-12-02
 
 Long-running live log viewer hardening in the SpiderPro Web UI: drains remaining buffered chunks after task completion before stopping polling, prevents live tail freeze after backtracking earlier history, caps multi-hour in-memory drawer lines, survives transient network errors without blanking rendered logs, and opens active runs directly at the latest tail on the run detail page.
