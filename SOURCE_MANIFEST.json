@@ -442,7 +442,7 @@
   "worker/agent/live_handler_contract_test.go": "711a4b054e5f987cbb018b49c33a11e596e5d59ab7536223fc1a8953e5509ee2",
   "worker/agent/live_journal_test.go": "bfb9a9f1249214e63361b52aebe11cd350832864c89bee080bae42f748af9f42",
   "worker/agent/live_session_test.go": "483618661992a125b7b20334c20718fc54eaaa109b00b633300c15d265c94e4c",
-  "worker/agent/long_running_stream_test.go": "276478af8ddadacecb938576b279f445200d34d8dba95770068193eb9b554143",
+  "worker/agent/long_running_stream_test.go": "281d82159a19b0f71d3bec50ff23518e92dea24ddae78d548f85b7eae8cc071a",
   "worker/agent/managed_fixture_other_test.go": "2e91911584179d0643d5c5d2c33e4c508be697b5e7ad7514540f24b5daf937b8",
   "worker/agent/managed_fixture_windows_test.go": "3549029ad2badc70040460acad8973b5e92ae3300e251f7f40834b79875a6fab",
   "worker/agent/managed_project.go": "778878a7108d56dc211d3bd21bdd3e0287d17138c47e1d20437e1755e7030bc6",

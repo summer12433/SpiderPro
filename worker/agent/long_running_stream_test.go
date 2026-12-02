@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -30,7 +31,7 @@ func TestLiveJournalCompactsAckedPrefixBeyondLegacyChunkLimit(t *testing.T) {
 	}
 
 	const totalChunks = 2500 // well above legacy 1024-per-stream ceiling
-	payload := []byte("2026-12-01 16:50:52 | INFO | expedia_runner | 采集成功 | 航线=DEN_DBV | 航班数=5\n")
+	payload := []byte("2026-12-01 16:50:52 | INFO | demo_runner | ok | item=ITEM-001 | count=5\n")
 	var lastFrame *v2.WorkerTaskMessage
 	var midFrame *v2.WorkerTaskMessage
 	for i := 0; i < totalChunks; i++ {
@@ -143,6 +144,9 @@ func (f *fakeTruncatedInteractive) Run(_ context.Context, req workerexec.Request
 }
 
 func TestJSONProcessHandlerDropExcessOutputStillSucceedsOnZeroExit(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Interactive Runner requires Windows")
+	}
 	dir := t.TempDir()
 	fake := &fakeTruncatedInteractive{}
 	h := JSONProcessHandler{Interactive: fake}
