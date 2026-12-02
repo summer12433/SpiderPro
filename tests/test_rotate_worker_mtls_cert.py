@@ -18,9 +18,9 @@ class RotateWorkerMtlsCertTests(unittest.TestCase):
         self.assertEqual(nb, "2026-11-26T15:00:00+00:00")
         self.assertEqual(na, "2027-11-26T15:00:00+00:00")
 
-        ext = rot.build_cert_ext_config("linux-207")
-        self.assertIn("CN = linux-207", ext)
-        self.assertIn("URI:spiffe://crawler.internal/workers/linux-207", ext)
+        ext = rot.build_cert_ext_config("master-node-01")
+        self.assertIn("CN = master-node-01", ext)
+        self.assertIn("URI:spiffe://crawler.internal/workers/master-node-01", ext)
         self.assertIn("extendedKeyUsage = clientAuth", ext)
 
         with self.assertRaises(ValueError):
@@ -30,7 +30,7 @@ class RotateWorkerMtlsCertTests(unittest.TestCase):
         sha_active = "a" * 64
         sha_stale = "b" * 64
         fake_rows = "\n".join([
-            f"linux-207|ACTIVE|ONLINE|{sha_active}|{sha_active}|2026-11-04 11:24:29+00|2026-12-10 11:24:29+00|",
+            f"master-node-01|ACTIVE|ONLINE|{sha_active}|{sha_active}|2026-11-04 11:24:29+00|2026-12-10 11:24:29+00|",
             f"r62node-tmp|DISABLED|NEVER||{sha_stale}|2026-11-16 05:18:19+00|2027-11-16 05:23:19+00|",
         ]) + "\n"
         executed = []
@@ -44,12 +44,12 @@ class RotateWorkerMtlsCertTests(unittest.TestCase):
         with patch.object(rot, "psql_exec", side_effect=fake_psql):
             aud = rot.audit_certificates(warn_days=30)
             self.assertEqual(len(aud["expiring_active_certs"]), 1)
-            self.assertEqual(aud["expiring_active_certs"][0]["worker_id"], "linux-207")
+            self.assertEqual(aud["expiring_active_certs"][0]["worker_id"], "master-node-01")
             self.assertEqual(len(aud["stale_disabled_valid_certs"]), 1)
             self.assertEqual(aud["stale_disabled_valid_certs"][0]["worker_id"], "r62node-tmp")
 
-            # Attempting to revoke both linux-207 (ACTIVE) and r62node-tmp (DISABLED)
-            res = rot.revoke_disabled_worker_certs(worker_ids=["linux-207", "r62node-tmp"], dry_run=False)
+            # Attempting to revoke both master-node-01 (ACTIVE) and r62node-tmp (DISABLED)
+            res = rot.revoke_disabled_worker_certs(worker_ids=["master-node-01", "r62node-tmp"], dry_run=False)
             self.assertEqual(len(res["revoked"]), 1)
             self.assertEqual(res["revoked"][0]["worker_id"], "r62node-tmp")
             self.assertEqual(len(res["skipped"]), 1)
@@ -62,7 +62,7 @@ class RotateWorkerMtlsCertTests(unittest.TestCase):
 
     def test_audit_parses_postgres_short_utc_offset(self):
         sha = "c" * 64
-        fake_rows = f"linux-207|ACTIVE|ONLINE|{sha}|{sha}|2026-11-26 15:19:29+00|2027-11-26 15:19:29+00|\n"
+        fake_rows = f"master-node-01|ACTIVE|ONLINE|{sha}|{sha}|2026-11-26 15:19:29+00|2027-11-26 15:19:29+00|\n"
         with patch.object(rot, "psql_exec", return_value=fake_rows):
             aud = rot.audit_certificates(warn_days=30)
         days = aud["workers"][0]["certificates"][0]["days_remaining"]

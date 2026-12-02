@@ -83,7 +83,7 @@ See [deploy/quickstart/README.md](deploy/quickstart/README.md) for `.env` option
 - `migrations/`: Frozen forward-only PostgreSQL 17 migrations (`0001`–`0047`) and SHA-256 `manifest.json`
 - `proto/` & `schemas/`: gRPC/Protobuf and JSON Schema contracts
 - `sdk/`: Zero-dependency `spiderpro_telemetry.py` crawler telemetry reporter
-- `deploy/scripts/`: HTTPS UI proxy, incremental deployer, PG17 backup & isolated DR drill, mTLS cert rotation, and readiness audit CLI
+- `deploy/scripts/`: HTTPS UI proxy, atomic Master/Worker upgrader, one-command Worker bootstrapper, PG17 backup & isolated DR drill, mTLS cert rotation, and readiness audit CLI
 - `docs/guide/`: Full 17-chapter user & operations documentation
 - `tests/`: Python unit/API tests, Go gateway/worker tests, and Node.js UI DOM behavior tests
 

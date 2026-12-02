@@ -199,7 +199,11 @@ class ManagementUITests(unittest.TestCase):
             for forbidden_literal in (
                 "linux-207",
                 "linux-211",
+                "windows-102",
                 "windows-103",
+                "windows-104",
+                "google_flight",
+                "expedia_off",
             ):
                 self.assertNotIn(forbidden_literal, content, f"hardcoded literal {forbidden_literal!r} found in {name}")
 

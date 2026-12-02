@@ -143,8 +143,12 @@ main() {
     echo "[1/4] 正在获取 Worker 二进制 (${REPO} @ ${RESOLVED_TAG}, ${ASSET_NAME})..."
 
     local OBTAINED=0
-    if curl -fsSL --connect-timeout 15 --max-time 180 "$ASSET_URL" -o "$CAND_BIN" 2>/dev/null \
-      && curl -fsSL --connect-timeout 10 --max-time 20 "$SHA_URL" -o "$WORK_DIR/${ASSET_NAME}.sha256" 2>/dev/null; then
+    if [[ -n "$SOURCE_DIR" && -f "$SOURCE_DIR/go.mod" ]] && command -v go >/dev/null 2>&1; then
+      echo "[1a/4] 使用本地源码目录编译 ${ASSET_NAME}..."
+      (cd "$SOURCE_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$CAND_BIN" ./worker/cmd/worker-agent)
+      OBTAINED=1
+    elif curl -fsSL --connect-timeout 8 --max-time 30 "$ASSET_URL" -o "$CAND_BIN" 2>/dev/null \
+      && curl -fsSL --connect-timeout 8 --max-time 15 "$SHA_URL" -o "$WORK_DIR/${ASSET_NAME}.sha256" 2>/dev/null; then
       local WANT_SHA GOT_SHA
       WANT_SHA="$(awk '{print tolower($1)}' "$WORK_DIR/${ASSET_NAME}.sha256" | head -n1)"
       GOT_SHA="$(compute_sha256 "$CAND_BIN")"

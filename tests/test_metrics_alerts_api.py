@@ -55,7 +55,7 @@ class InMemoryMetricsAlertsService(ManagementService):
         tpl = TaskTemplate(
             template_id="crawl-tpl",
             project_version_id="real-crawl@" + "a" * 64,
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         super().__init__(lambda: None, (tpl,))
@@ -84,7 +84,7 @@ class InMemoryMetricsAlertsService(ManagementService):
             self._all = []
             now = datetime.now(timezone.utc)
             if "FROM crawler.workers w LEFT JOIN crawler.worker_presence p" in s and "ORDER BY w.worker_id LIMIT 200" in s:
-                self._all = [{"worker_id": "linux-211", "status": "ACTIVE", "online": True}]
+                self._all = [{"worker_id": "linux-worker-01", "status": "ACTIVE", "online": True}]
             elif "FROM crawler.runs r LEFT JOIN crawler.run_attempts a" in s and "is_backlog" in s:
                 self._all = [{
                     "run_id": self.svc.sample_run_id,
@@ -94,7 +94,7 @@ class InMemoryMetricsAlertsService(ManagementService):
                     "finished_at": now,
                     "is_backlog": False,
                     "attempt_id": str(uuid4()),
-                    "worker_id": "linux-211",
+                    "worker_id": "linux-worker-01",
                     "started_at": now - timedelta(seconds=4),
                     "exit_code": 0,
                     "failure_kind": None,
@@ -112,7 +112,7 @@ class InMemoryMetricsAlertsService(ManagementService):
             elif "SELECT 1 FROM crawler.alert_rules WHERE rule_id=" in s:
                 self._one = {"1": 1} if params[0] in self.svc.rules_by_id else None
             elif "SELECT 1 FROM crawler.workers WHERE worker_id=" in s:
-                self._one = {"1": 1} if params[0] == "linux-211" else None
+                self._one = {"1": 1} if params[0] == "linux-worker-01" else None
             elif s.startswith("INSERT INTO crawler.alert_rules("):
                 rid, name, cond, thresh, win, sev, wid, pid, enabled, actor, key_hash, req_hash = params
                 row = {
@@ -144,7 +144,7 @@ class InMemoryMetricsAlertsService(ManagementService):
                 row = self.svc.events_by_key.get(params)
                 self._one = dict(row) if row else None
             elif "FROM crawler.runs r LEFT JOIN crawler.run_attempts a" in s and "WHERE r.state = 'LEASED'" in s:
-                self._all = [{"run_id": self.svc.sample_run_id, "worker_id": "linux-211"}] * 3
+                self._all = [{"run_id": self.svc.sample_run_id, "worker_id": "linux-worker-01"}] * 3
             elif s.startswith("INSERT INTO crawler.alert_events("):
                 aid, rid, status, sev, obs, thresh, summary, srun, swrk, actor, key_hash, req_hash = params
                 rule = self.svc.rules_by_id[rid]
@@ -212,7 +212,7 @@ class MetricsAndAlertsAPITests(unittest.TestCase):
 
     def test_metrics_aggregation_and_filter_validation(self):
         self.assertEqual(self.client.get("/api/v1/metrics").status_code, 401)
-        res = self.client.get("/api/v1/metrics?project_id=real-crawl&worker_id=linux-211", headers=self.vw_headers)
+        res = self.client.get("/api/v1/metrics?project_id=real-crawl&worker_id=linux-worker-01", headers=self.vw_headers)
         self.assertEqual(res.status_code, 200, res.text)
         body = res.json()
         self.assertEqual(body["summary"]["total_runs"], 1)
@@ -230,7 +230,7 @@ class MetricsAndAlertsAPITests(unittest.TestCase):
             "threshold": 2,
             "window_minutes": 30,
             "severity": "WARNING",
-            "worker_id": "linux-211",
+            "worker_id": "linux-worker-01",
         }
         vw_post = self.client.post("/api/v1/alerts/rules", headers={**self.vw_headers, "Idempotency-Key": "vw-1"}, json=payload)
         self.assertEqual(vw_post.status_code, 403)

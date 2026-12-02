@@ -168,7 +168,7 @@ def build_management_server(app, options):
         config = uvicorn.Config(
             management_only(app, server_name=server_name), host=str(address), port=port, http=protocol,
             ws="none", lifespan="off", proxy_headers=False, access_log=False,
-            server_header=False, date_header=False, log_level="warning", limit_concurrency=32,
+            server_header=False, date_header=False, log_level="warning", limit_concurrency=128,
             timeout_keep_alive=5, timeout_graceful_shutdown=10, h11_max_incomplete_event_size=8192)
         config.load()
         config.ssl = context

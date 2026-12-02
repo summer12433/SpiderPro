@@ -44,11 +44,15 @@ def _run_secret_scan() -> int:
         ("PRIVATE_KEY", re.compile(rb"-----BEGIN (?:EC |RSA |OPENSSH )?PRIVATE KEY-----")),
         ("INTERNAL_PROD_IP", re.compile(rb"\b10\.178\.121\.\d+\b")),
         ("INTERNAL_WIN_IP", re.compile(rb"\b10\.178\.128\.\d+\b")),
-        ("INTERNAL_BASTION_IP", re.compile(rb"\b10\.(?:177\.9|181\.126)\.\d+\b")),
+        ("INTERNAL_BASTION_IP", re.compile(rb"\b10\.(?:177\.9|181\.(?:124|126))\.\d+\b")),
+        ("LOCAL_CLUSTER_NODE", re.compile(rb"\b(?:linux-(?:207|211)|windows-(?:102|103|104))\b")),
+        ("LOCAL_BUSINESS_NAME", re.compile(rb"\b(?:google[_-]flights?|expedia[_-](?:off|activity|main)|hopegoo|world[_-]flights?)\b", re.I)),
     ]
     bad: list[str] = []
+    guard_self = {"run_regressions.py", "tests/test_management_ui.py", ".github/workflows/ci.yml"}
     for p in sorted(CODE.rglob("*")):
-        if not p.is_file() or any(seg in {".git", "__pycache__", ".venv", ".cache"} for seg in p.relative_to(CODE).parts):
+        rel_posix = p.relative_to(CODE).as_posix()
+        if not p.is_file() or rel_posix in guard_self or any(seg in {".git", "__pycache__", ".venv", ".cache"} for seg in p.relative_to(CODE).parts):
             continue
         raw = p.read_bytes()
         for label, pat in patterns:

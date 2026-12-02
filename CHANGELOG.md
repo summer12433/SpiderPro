@@ -2,6 +2,24 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.15] - 2026-12-02
+
+Task card layout alignment, production scalability & quota hardening, clean open-source repository pruning, and streamlined source-only GitHub Releases.
+
+### Fixed & Improved
+- **Task Management Card Equal-Width & Column Alignment (`src/crawler_management/spiderpro/app.js`, `src/crawler_management/spiderpro/redesign.css`)**:
+  - Switched `.tp-task-card-with-chk` and `.tp-horiz-card` to deterministic fixed CSS Grid columns (`24px minmax(0, 1fr) 348px 396px`) so the command box, progress box, schedule rule, next/last run timestamps, and right-hand action buttons align identically across every row regardless of active `Stop` or `Backfill` buttons
+  - Enforced `width: 100%` across `.tp-task-main`, `.tp-cmd-code-line`, and `.tp-crawl-progress-box`, added a clean `.tp-crawl-progress-box.is-idle` strip for idle tasks, and kept the `▤` log icon column aligned across all rows
+- **Production Quota, Ephemeral Probe Cleanup, SQL Planner & Concurrency Hardening (`src/crawler_management/projects.py`, `src/crawler_management/service.py`, `src/crawler_management/management_listener.py`, `src/crawler_management/worker_listener.py`, `deploy/scripts/public_ui_proxy.py`)**:
+  - Raised default `ProjectStore.max_versions` from `100` to `5,000` (configurable up to `100,000`) and added `remove_ephemeral()` + grant revocation after one-shot remote IDE debug bundles and offline package installs so ephemeral archives never consume version quota or disk space
+  - Rewrote `collect_worker_telemetry()` to use a bounded `CROSS JOIN LATERAL` lookup over the latest 3 runs instead of sorting all historical worker stream chunks, and added `pg_class.reltuples` fast-path estimation for `stream_records_count` above 100k chunks
+  - Bounded in-memory `_portable_heartbeats` (LRU 512) under lock and immediately evicted entries upon `node` `DELETE`
+  - Raised Uvicorn `limit_concurrency` (`64` on worker artifacts, `128` on management HTTPS) and added `GET /` -> `302 /spiderpro` root redirect in `public_ui_proxy.py`
+  - `upgrade-master.sh` now automatically cross-compiles `worker-bins/` from Go source when a Go toolchain is present on native Linux Master hosts
+- **Open-Source Repository Cleanup & Source-Only Releases (`.github/workflows/release.yml`)**:
+  - Streamlined GitHub Releases to publish clean release notes with source archives only (`Source code (zip)` and `Source code (tar.gz)`), removing prebuilt binary asset clutter
+  - Removed legacy internal staging utilities and enforced automated leak guards against local cluster node/project identifiers
+
 ## [v1.0.14] - 2026-12-02
 
 Distributed Online IDE execution, offline package delivery, cross-node environment sync, standalone Docker Worker completeness, and scheduler/grant self-healing hardening.
@@ -67,7 +85,7 @@ Real-machine Windows & Linux Docker one-click Worker onboarding fixes (CA/binary
 - **Honest Windows One-Click Startup & UI Bundle Status (`src/crawler_management/service.py`, `src/crawler_management/spiderpro/app.js`)**:
   - `start_worker.ps1` sets UTF-8 console encoding (`[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`) to prevent garbled Chinese output and actively waits for `Joined Master:` in `worker_daemon.out.log` (exiting non-zero with exact diagnostics instead of printing `[OK]` on connection failure)
   - Web UI `+ 添加节点` result title accurately distinguishes complete mTLS bundles from probe-only bundles based on `mtls_ready` and `*_agent_bundled`
-- **Streamlined Release Assets (`.github/workflows/release-binaries.yml`)**:
+- **Streamlined Release Assets (`.github/workflows/release.yml`)**:
   - Removed the duplicate `crawler-monitor.zip` asset (already provided by GitHub's auto-generated `Source code (zip)`), leaving the 6 static Go binaries + 6 `.sha256` + `SHA256SUMS.txt` (13 assets)
 
 ## [v1.0.10] - 2026-12-02
@@ -79,9 +97,9 @@ Long-running high-log-volume streaming endurance fixes, PostgreSQL migration `00
   - Replaced hardcoded project-specific log regexes in `service.py` with a clean layered telemetry architecture: Standard Protocol (`SPIDERPRO-EVENT` JSON lines, highest priority) → Pluggable Framework Adapters (Scrapy stats, generic `progress=x/y`, HTTP status, error lines; configurable via `SPIDERPRO_TELEMETRY_ADAPTERS`) → Custom JSON regex rules (`SPIDERPRO_TELEMETRY_RULES_JSON` / `SPIDERPRO_TELEMETRY_RULES_FILE`)
   - Extended zero-dependency `SpiderProReporter` with `record_batch()` and `record_retry()`, and de-hardcoded all UI placeholders, deployment scripts (`ui5_assets.py`, `inspect-worker-host.ps1`), and documentation examples
 - **PostgreSQL Migration `0047` (`migrations/0047_auto_lease_and_worker_lifecycle.sql`)**:
-  - Adds automatic lease-renewal and worker lifecycle support in the forward-only migration ledger (updating `migrations/manifest.json` and `deploy/scripts/management_increment.py`)
-- **Automated Tag-Triggered Release Publishing & Expanded Quickstart CI (`.github/workflows/release-binaries.yml`, `.github/workflows/ci.yml`)**:
-  - `release-binaries.yml` now triggers on `v*` tag pushes as well as published releases, packaging `crawler-monitor.zip` alongside all 6 static Go binaries and SHA-256 checksums
+  - Adds automatic lease-renewal and worker lifecycle support in the forward-only migration ledger (updating `migrations/manifest.json` and `deploy/scripts/upgrade-master.sh`)
+- **Automated Tag-Triggered Release Publishing & Expanded Quickstart CI (`.github/workflows/release.yml`, `.github/workflows/ci.yml`)**:
+  - `release.yml` now triggers on `v*` tag pushes as well as published releases, packaging `crawler-monitor.zip` alongside all 6 static Go binaries and SHA-256 checksums
   - `quickstart-docker-smoke` CI now verifies >8 MiB `/api/v1/workers/join-tokens` responses through `public_ui_proxy.py`, validates generated Windows & Docker Worker ZIPs, and confirms >4 KB `/probe-result` payloads bypass the control-route 4 KB cap
 
 ### Fixed
@@ -110,7 +128,7 @@ Long-running high-log-volume streaming endurance fixes, PostgreSQL migration `00
   - **Gateway (`gateway/server/server.go`, `gateway/daemon/config.go`, `gateway/daemon/runtime_config.go`)**: Added `max_concurrent_offers` (`1..16`, default `1`), replaced scalar `inFlightDispatch` with a multi-slot `inFlight` map + N-slot `offerReady` semaphore supporting out-of-order terminal completion, and raised `outboundQueueCapacity` from `64` to `256`
   - **Worker Agent (`worker/agent/config.go`, `worker/agent/agent.go`, `worker/cmd/worker-agent/main.go`)**: Opened `max_concurrent_tasks` to `1..16`, converted single `active *attempt` to concurrent `active map[string]*attempt` with per-dispatch isolated streaming/termination/cancellation while still rejecting concurrent attempts for the same `RunId` and returning `WORKER_AGENT_BUSY` over capacity
   - **Windows Headed InteractiveRunner (`worker/interactive/runner.go`, `worker/interactive/pipe_windows.go`, `worker/interactive/pipe_server_windows.go`, `worker/cmd/interactive-runner/main.go`)**: Opened `max_concurrent_runs` to `1..16` with a fixed N-slot persistent Named Pipe pool (slot 0 preserves `FILE_FLAG_FIRST_PIPE_INSTANCE` anti-squatting, per-slot DACL, `PIPE_REJECT_REMOTE_CLIENTS`, and kernel PID→SID verification) and semaphore-bounded concurrent desktop-session child execution
-- **Expanded Static Release Binaries (`.github/workflows/release-binaries.yml`)**:
+- **Expanded Static Release Binaries (`.github/workflows/release.yml`)**:
   - Release CI now cross-compiles and attaches `gateway-daemon-linux-amd64`, `gateway-daemon-linux-arm64`, and `interactive-runner-windows-amd64.exe` alongside `worker-agent-*` binaries and `.sha256` / `SHA256SUMS.txt` checksums
 
 ### Fixed
@@ -176,7 +194,7 @@ Automated Go `worker-agent` Release binary publishing and one-command atomic Wor
   - Atomically swaps `bin/worker-agent`, rotates the hardened preflight SHA-256 pin in `deploy/preflight/crawler-platform-worker-worker.sh`, verifies `LINUX_SERVICE_PREFLIGHT_OK`, restarts `crawler-platform-worker-worker.service`, and auto-rolls back on any failure
 - **Co-Located Worker Sync in `deploy/scripts/upgrade-master.sh`**:
   - Installs/updates `deploy/scripts/upgrade-worker.sh` atomically and automatically syncs co-located `/home/crawler-platform-worker/bin/worker-agent` after Master health verification (skippable via `--skip-worker`, never blocking or rolling back Master on active crawler tasks)
-- **Automated Release Binary CI (`.github/workflows/release-binaries.yml`)**:
+- **Automated Release Binary CI (`.github/workflows/release.yml`)**:
   - Automatically cross-compiles static (`CGO_ENABLED=0`) `worker-agent-linux-amd64`, `worker-agent-linux-arm64`, and `worker-agent-windows-amd64.exe` binaries with `.sha256` and `SHA256SUMS.txt` and attaches them to every published GitHub Release
 - **CI & Unit Regression Coverage**:
   - Added `upgrade-worker.sh` sandbox `--check-config`, atomic swap, and preflight SHA-256 pin rotation checks to `quickstart-docker-smoke` CI and `tests/test_system_update.py`
@@ -286,7 +304,7 @@ Initial open-source production release of **SpiderPro**.
   - Mandatory interactive login (`SPIDERPRO_REQUIRE_AUTH=1`), native HTTPS + same-port HTTP → HTTPS `308` redirect, idempotent initial `admin` / `admin123` bootstrap preserving password changes across restarts/upgrades
 - **Crawler Telemetry SDK & Operations Toolkit (`sdk/`, `deploy/scripts/`)**:
   - Zero-dependency `SpiderProReporter` (`sdk/spiderpro_telemetry.py`) separating business empty results from technical failures
-  - Automated daily PG17 backup (`pg_backup_daily.py`), weekly `--network none` isolated PG17 restore drill (`pg_restore_drill.py`), zero-trust CSR mTLS certificate rotation (`rotate_worker_mtls_cert.py`), incremental deployer (`management_increment.py`), and session/token readiness & WeCom morning digest CLI (`nightly_run_audit.py`)
+  - Automated daily PG17 backup (`pg_backup_daily.py`), weekly `--network none` isolated PG17 restore drill (`pg_restore_drill.py`), zero-trust CSR mTLS certificate rotation (`rotate_worker_mtls_cert.py`), incremental deployer (`upgrade-master.sh`), and session/token readiness & WeCom morning digest CLI (`nightly_run_audit.py`)
 - **Complete Documentation & CI (`docs/guide/`, `.github/workflows/ci.yml`)**:
   - 17-chapter Chinese User & Operations Manual (`docs/guide/README.md`) covering every feature, API, SDK sample, and 12 FAQs
   - 4-job GitHub Actions CI: Python unit/API suite (360 tests), Go Gateway/Worker suite (20 packages), Node UI DOM behavior suite (52 tests), and Secret/Internal-Leak Guard

@@ -1834,8 +1834,8 @@ class ManagementService:
         self._telemetry_cache: OrderedDict[tuple[str, tuple[str, ...]], tuple] = OrderedDict()
         self._telemetry_cache_lock = threading.Lock()
         self._telemetry_cache_max = 256
-        self._portable_heartbeats: dict[str, dict] = {}
-        self._portable_hb_db_last: dict[str, float] = {}
+        self._portable_heartbeats: OrderedDict[str, dict] = OrderedDict()
+        self._portable_hb_db_last: OrderedDict[str, float] = OrderedDict()
         self._entity_map_cache: OrderedDict[str, tuple[float, dict[str, dict]]] = OrderedDict()
         self._entity_map_cache_enabled = True
 
@@ -5836,7 +5836,15 @@ class ManagementService:
             cur.execute("""SELECT
                 pg_database_size(current_database())::bigint AS pg_database_bytes,
                 pg_total_relation_size('crawler.stream_records')::bigint AS stream_records_bytes,
-                (SELECT count(*)::bigint FROM crawler.stream_records) AS stream_records_count""")
+                COALESCE((
+                    SELECT CASE
+                        WHEN c.reltuples >= 100000 THEN c.reltuples::bigint
+                        ELSE (SELECT count(*)::bigint FROM crawler.stream_records)
+                    END
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'crawler' AND c.relname = 'stream_records'
+                ), (SELECT count(*)::bigint FROM crawler.stream_records)) AS stream_records_count""")
             st_row = cur.fetchone()
             cur.execute("RELEASE SAVEPOINT sp_pg_storage")
             if st_row:
@@ -6947,12 +6955,23 @@ class ManagementService:
             cur.execute("SELECT worker_id FROM crawler.workers WHERE worker_id=%s", (worker_id,))
             if not cur.fetchone():
                 raise ManagementError("MANAGEMENT_WORKER_NOT_FOUND", 404)
-            cur.execute("""SELECT r.run_id, sr.data
-                FROM crawler.runs r
-                JOIN crawler.run_attempts a ON a.attempt_id = r.active_attempt_id AND a.run_id = r.run_id
-                JOIN crawler.stream_records sr ON sr.attempt_id = a.attempt_id
-                WHERE a.worker_id = %s AND sr.stream = 'STDOUT'
-                ORDER BY r.created_at DESC, sr.seq DESC LIMIT 20""", (worker_id,))
+            cur.execute("""SELECT recent.run_id, sr.data
+                FROM (
+                    SELECT r.run_id, r.active_attempt_id, r.created_at
+                    FROM crawler.runs r
+                    JOIN crawler.run_attempts a ON a.attempt_id = r.active_attempt_id AND a.run_id = r.run_id
+                    WHERE a.worker_id = %s
+                    ORDER BY r.created_at DESC LIMIT 3
+                ) recent
+                CROSS JOIN LATERAL (
+                    SELECT s.data, s.seq
+                    FROM crawler.stream_records s
+                    WHERE s.run_id = recent.run_id
+                      AND s.attempt_id = recent.active_attempt_id
+                      AND s.stream = 'STDOUT'
+                    ORDER BY s.seq DESC LIMIT 10
+                ) sr
+                ORDER BY recent.created_at DESC, sr.seq DESC LIMIT 20""", (worker_id,))
             stream_rows = cur.fetchall()
             cur.execute("""SELECT telemetry_id, worker_id, os, cpu_percent, mem_used_mb, mem_total_mb,
                     disk_used_gb, disk_total_gb, net_rx_kbps, net_tx_kbps, run_id
@@ -12628,25 +12647,41 @@ if __name__ == "__main__":
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.isoformat()
         now_mono = time.monotonic()
-        hb_mem = getattr(self, "_portable_heartbeats", None)
-        if hb_mem is None:
-            hb_mem = {}
-            self._portable_heartbeats = hb_mem
-        hb_mem[worker_id] = {
+        hb_entry = {
             "entity_id": f"heartbeat:{worker_id}"[:128],
             "action": "UPSERT",
             "payload": {"ts": now_iso, "deploy_mode": deploy_mode},
             "updated_at": now_dt,
             "recorded_at": now_dt,
         }
-        hb_last = getattr(self, "_portable_hb_db_last", None)
-        if hb_last is None:
-            hb_last = {}
-            self._portable_hb_db_last = hb_last
-        last_ts = hb_last.get(worker_id)
-        if last_ts is not None and (now_mono - last_ts) < db_min_interval_sec:
-            return
-        hb_last[worker_id] = now_mono
+        with self._get_cache_lock():
+            hb_mem = getattr(self, "_portable_heartbeats", None)
+            if not isinstance(hb_mem, dict):
+                hb_mem = OrderedDict()
+                self._portable_heartbeats = hb_mem
+            hb_mem[worker_id] = hb_entry
+            if isinstance(hb_mem, OrderedDict):
+                hb_mem.move_to_end(worker_id)
+                while len(hb_mem) > 512:
+                    hb_mem.popitem(last=False)
+            elif len(hb_mem) > 512:
+                for old_k in list(hb_mem.keys())[:len(hb_mem) - 512]:
+                    hb_mem.pop(old_k, None)
+            hb_last = getattr(self, "_portable_hb_db_last", None)
+            if not isinstance(hb_last, dict):
+                hb_last = OrderedDict()
+                self._portable_hb_db_last = hb_last
+            last_ts = hb_last.get(worker_id)
+            if last_ts is not None and (now_mono - last_ts) < db_min_interval_sec:
+                return
+            hb_last[worker_id] = now_mono
+            if isinstance(hb_last, OrderedDict):
+                hb_last.move_to_end(worker_id)
+                while len(hb_last) > 512:
+                    hb_last.popitem(last=False)
+            elif len(hb_last) > 512:
+                for old_k in list(hb_last.keys())[:len(hb_last) - 512]:
+                    hb_last.pop(old_k, None)
         hb_key = f"hb:{worker_id[:40]}:{int(time.time() * 1000)}:{uuid4().hex[:8]}"[:128]
         try:
             self.record_entity_lifecycle(
@@ -14135,9 +14170,13 @@ if __name__ == "__main__":
             if cache_enabled:
                 self._cache_set("_entity_map_cache", entity_type, (now_m, dict(out)), self._ENTITY_MAP_CACHE_MAX)
         if entity_type == "node":
-            hb_mem = getattr(self, "_portable_heartbeats", None) or {}
-            for wid, rec in list(hb_mem.items()):
+            with self._get_cache_lock():
+                hb_mem = dict(getattr(self, "_portable_heartbeats", None) or {})
+            for wid, rec in hb_mem.items():
                 ekey = f"heartbeat:{wid}"[:128]
+                existing = out.get(ekey)
+                if existing and existing.get("action") == "DELETE":
+                    continue
                 out[ekey] = dict(rec)
         return out
 
@@ -14185,6 +14224,16 @@ if __name__ == "__main__":
             prev = cur.fetchone()
             if prev:
                 return {"entity_type": entity_type, "entity_id": clean_id, "action": action, "replayed": True}
+
+        if entity_type == "node" and action == "DELETE":
+            evict_wid = clean_id.split(":", 1)[1] if clean_id.startswith("heartbeat:") else clean_id
+            with self._get_cache_lock():
+                hb_m = getattr(self, "_portable_heartbeats", None)
+                if isinstance(hb_m, dict):
+                    hb_m.pop(evict_wid, None)
+                hb_l = getattr(self, "_portable_hb_db_last", None)
+                if isinstance(hb_l, dict):
+                    hb_l.pop(evict_wid, None)
 
         if entity_type == "pyver" and action == "DELETE" and ":" in clean_id:
             wid_part, ver_part = clean_id.split(":", 1)
@@ -15061,11 +15110,23 @@ if __name__ == "__main__":
             cmd = "cd deploy/quickstart && git pull && docker compose up -d --build"
         else:
             ver_arg = f" --version {latest_ver}" if (has_upd and latest_ver) else ""
-            cmd = (
-                f"sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo {repo}{ver_arg}"
-                if repo else
-                "sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo summer12433/SpiderPro"
-            )
+            here = Path(__file__).resolve()
+            upg_script = "/home/crawler-platform-master/deploy/scripts/upgrade-master.sh"
+            env_mroot = (os.environ.get("SPIDERPRO_MASTER_ROOT") or "").strip()
+            for cand_s in (
+                (Path(env_mroot) / "deploy/scripts/upgrade-master.sh") if env_mroot else None,
+                here.parents[2] / "deploy/scripts/upgrade-master.sh",
+                here.parents[3] / "deploy/scripts/upgrade-master.sh",
+                Path("/home/crawler-platform-master/deploy/scripts/upgrade-master.sh"),
+            ):
+                try:
+                    if cand_s is not None and cand_s.is_file():
+                        upg_script = str(cand_s)
+                        break
+                except OSError:
+                    continue
+            eff_repo = repo or self.DEFAULT_GITHUB_REPO
+            cmd = f"sudo bash {upg_script} --repo {eff_repo}{ver_arg}"
         return {
             "current_version": cur_ver,
             "github_repo": repo,
@@ -17424,7 +17485,11 @@ if __name__ == "__main__":
         with self.transaction() as cur:
             cur.execute("SELECT 1 FROM crawler.project_versions WHERE project_version_id=%s", (probe_ver_id,))
             already_pub = cur.fetchone() is not None
-        if not already_pub:
+        archive_present = (
+            not hasattr(self.projects, "root")
+            or (Path(self.projects.root) / "archives" / f"{probe_sha}.zip").is_file()
+        )
+        if not already_pub or not archive_present:
             lease = self.projects.upload(probe_sha)
             archive_path, stream = lease.__enter__()
             try:
@@ -17437,116 +17502,138 @@ if __name__ == "__main__":
             finally:
                 lease.__exit__(None, None, None)
 
-        with self.transaction() as cur:
-            has_rcpt = self.deployments.has_receipt(cur, worker_id, probe_ver_id)
-        if not has_rcpt:
-            grant_bucket = int(time.time() // 600)
-            grant_key = f"envdisc-grant:{worker_id}:{probe_sha[:12]}:{grant_bucket}"[:128]
-            issued_grant = self.deployments.issue(actor, worker_id, proj_id, probe_sha, grant_key, ttl_seconds=86400)
-            exp = issued_grant.get("expires_at") if isinstance(issued_grant, dict) else None
-            if isinstance(exp, datetime) and exp <= datetime.now(timezone.utc):
-                fresh_key = f"envdisc-grant:{worker_id}:{probe_sha[:12]}:{uuid4().hex[:12]}"[:128]
-                self.deployments.issue(actor, worker_id, proj_id, probe_sha, fresh_key, ttl_seconds=86400)
-            deadline = time.monotonic() + 22.0
-            while time.monotonic() < deadline:
-                time.sleep(0.5)
-                with self.transaction() as cur:
-                    if self.deployments.has_receipt(cur, worker_id, probe_ver_id):
-                        has_rcpt = True
-                        break
-        if not has_rcpt:
-            return None
-
-        boot_py = self._resolve_worker_bootstrap_python(worker_id)
-        if create_env_payload is not None:
-            b64_arg = base64.b64encode(json.dumps(create_env_payload, ensure_ascii=True).encode("utf-8")).decode("ascii")
-            argv_cmd = [boot_py, "sp_discover.py", "--create-env-b64", b64_arg]
-            task_timeout = 240
-            wait_seconds = 200.0
-            lease_ttl = 260
-            adm_prefix = "envmk:"
-            marker = "SP-ENV-CREATE:"
-        elif shell_payload is not None:
-            eff_shell_timeout = max(1, min(600, int(shell_payload.get("timeout_sec") or 120)))
-            if use_payload_file:
-                argv_cmd = [boot_py, "sp_discover.py", "--shell-file", "_sp_payload.json"]
-            else:
-                argv_cmd = [boot_py, "sp_discover.py", "--shell-b64", shell_b64_arg]
-            task_timeout = min(650, eff_shell_timeout + 30)
-            wait_seconds = float(eff_shell_timeout + 25)
-            lease_ttl = eff_shell_timeout + 60
-            adm_prefix = "envshell:"
-            marker = "SP-ENV-SHELL:"
-        else:
-            argv_cmd = [boot_py, "sp_discover.py", "--uninstall", uninstall_dir] if uninstall_dir else [boot_py, "sp_discover.py"]
-            task_timeout = 30
-            wait_seconds = 18.0
-            lease_ttl = 60
-            adm_prefix = "envdisc:"
-            marker = "SP-ENV-UNINSTALL:" if uninstall_dir else "SP-ENV-DISCOVERY:"
-        run_id, attempt_id, dispatch_id, admission_id, msg_id = (str(uuid4()) for _ in range(5))
-        lease_tok = secrets.token_urlsafe(32)
-        now = datetime.now(timezone.utc)
-        task_doc = {
-            "schema": "crawler.task.v2",
-            "run_id": run_id,
-            "attempt_id": attempt_id,
-            "dispatch_id": dispatch_id,
-            "message_id": dispatch_id,
-            "worker_id": worker_id,
-            "fencing_generation": 1,
-            "lease_token": lease_tok,
-            "created_at": now.isoformat(),
-            "project_version_id": probe_ver_id,
-            "timeout_sec": task_timeout,
-            "entrypoint": {"mode": "argv", "argv": argv_cmd, "workdir": "."},
-        }
-        self.protocol.validate_task(task_doc, Lease(run_id, attempt_id, dispatch_id, worker_id, lease_tok, 1, now + timedelta(seconds=lease_ttl)))
-        with self.transaction() as cur:
-            cur.execute("""SELECT out_fencing_generation FROM crawler.commit_dispatch_admission(
-                %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)""",
-                (admission_id, run_id, probe_ver_id, attempt_id, dispatch_id, msg_id, worker_id,
-                 adm_prefix + digest((actor + ":" + key + ":" + worker_id).encode()), lease_tok, lease_ttl, json.dumps(task_doc)))
-
-        wait_until = time.monotonic() + wait_seconds
-        final_state = None
-        while time.monotonic() < wait_until:
-            time.sleep(0.25)
+        ephemeral_grant_id = ""
+        try:
             with self.transaction() as cur:
-                cur.execute("SELECT state FROM crawler.runs WHERE run_id=%s", (run_id,))
-                r_row = cur.fetchone()
-                if r_row and r_row["state"] in {"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "LOST"}:
-                    final_state = r_row["state"]
-                    break
-        if final_state != "SUCCEEDED" and not uninstall_dir and shell_payload is None and create_env_payload is None:
-            return None
+                has_rcpt = self.deployments.has_receipt(cur, worker_id, probe_ver_id)
+            if not has_rcpt or not archive_present:
+                grant_bucket = int(time.time() // 600)
+                grant_key = (
+                    f"envdisc-eph:{worker_id}:{probe_sha[:12]}:{uuid4().hex[:12]}"[:128]
+                    if use_payload_file
+                    else f"envdisc-grant:{worker_id}:{probe_sha[:12]}:{grant_bucket}"[:128]
+                )
+                issued_grant = self.deployments.issue(actor, worker_id, proj_id, probe_sha, grant_key, ttl_seconds=600 if use_payload_file else 86400)
+                if isinstance(issued_grant, dict) and issued_grant.get("grant_id"):
+                    ephemeral_grant_id = str(issued_grant["grant_id"])
+                exp = issued_grant.get("expires_at") if isinstance(issued_grant, dict) else None
+                if isinstance(exp, datetime) and exp <= datetime.now(timezone.utc):
+                    fresh_key = f"envdisc-grant:{worker_id}:{probe_sha[:12]}:{uuid4().hex[:12]}"[:128]
+                    reissued = self.deployments.issue(actor, worker_id, proj_id, probe_sha, fresh_key, ttl_seconds=600 if use_payload_file else 86400)
+                    if isinstance(reissued, dict) and reissued.get("grant_id"):
+                        ephemeral_grant_id = str(reissued["grant_id"])
+                deadline = time.monotonic() + 22.0
+                while time.monotonic() < deadline:
+                    time.sleep(0.5)
+                    with self.transaction() as cur:
+                        if self.deployments.has_receipt(cur, worker_id, probe_ver_id):
+                            has_rcpt = True
+                            break
+            if not has_rcpt:
+                return None
 
-        with self.transaction() as cur:
-            cur.execute("SELECT data FROM crawler.stream_records WHERE run_id=%s AND attempt_id=%s AND stream='STDOUT' ORDER BY seq ASC",
-                        (run_id, attempt_id))
-            out_bytes = b"".join(bytes(r["data"]) for r in cur.fetchall())
-        out_text = out_bytes.decode("utf-8", "replace")
-        parsed_result = None
-        for line in reversed(out_text.splitlines()):
-            if marker in line:
-                idx = line.find(marker) + len(marker)
-                try:
-                    parsed_result = json.loads(line[idx:].strip())
-                except Exception:
-                    parsed_result = None
-                break
-        if final_state != "SUCCEEDED":
-            if shell_payload is not None and parsed_result is None and final_state in (None, "TIMED_OUT", "FAILED", "LOST", "CANCELLED"):
-                return {"executed": True, "exit_code": 124 if final_state in (None, "TIMED_OUT") else 1, "timed_out": final_state in (None, "TIMED_OUT"), "output": f"[TIMEOUT] 远端命令执行超时 ({eff_shell_timeout}s)" if final_state in (None, "TIMED_OUT") else f"[ERROR] 远端命令异常结束 ({final_state})"}
-            return parsed_result
-        if parsed_result is not None:
-            return parsed_result
-        # The uninstall probe exits 0 only after physical removal (or an
-        # already-absent managed directory).  Keep deletion idempotent even if
-        # the transport dropped the final stdout marker after a successful run.
-        if uninstall_dir:
-            return {"removed": True, "receipt_missing": True, "target_dir": uninstall_dir}
-        return None
+            boot_py = self._resolve_worker_bootstrap_python(worker_id)
+            if create_env_payload is not None:
+                b64_arg = base64.b64encode(json.dumps(create_env_payload, ensure_ascii=True).encode("utf-8")).decode("ascii")
+                argv_cmd = [boot_py, "sp_discover.py", "--create-env-b64", b64_arg]
+                task_timeout = 240
+                wait_seconds = 200.0
+                lease_ttl = 260
+                adm_prefix = "envmk:"
+                marker = "SP-ENV-CREATE:"
+            elif shell_payload is not None:
+                eff_shell_timeout = max(1, min(600, int(shell_payload.get("timeout_sec") or 120)))
+                if use_payload_file:
+                    argv_cmd = [boot_py, "sp_discover.py", "--shell-file", "_sp_payload.json"]
+                else:
+                    argv_cmd = [boot_py, "sp_discover.py", "--shell-b64", shell_b64_arg]
+                task_timeout = min(650, eff_shell_timeout + 30)
+                wait_seconds = float(eff_shell_timeout + 25)
+                lease_ttl = eff_shell_timeout + 60
+                adm_prefix = "envshell:"
+                marker = "SP-ENV-SHELL:"
+            else:
+                argv_cmd = [boot_py, "sp_discover.py", "--uninstall", uninstall_dir] if uninstall_dir else [boot_py, "sp_discover.py"]
+                task_timeout = 30
+                wait_seconds = 18.0
+                lease_ttl = 60
+                adm_prefix = "envdisc:"
+                marker = "SP-ENV-UNINSTALL:" if uninstall_dir else "SP-ENV-DISCOVERY:"
+            run_id, attempt_id, dispatch_id, admission_id, msg_id = (str(uuid4()) for _ in range(5))
+            lease_tok = secrets.token_urlsafe(32)
+            now = datetime.now(timezone.utc)
+            task_doc = {
+                "schema": "crawler.task.v2",
+                "run_id": run_id,
+                "attempt_id": attempt_id,
+                "dispatch_id": dispatch_id,
+                "message_id": dispatch_id,
+                "worker_id": worker_id,
+                "fencing_generation": 1,
+                "lease_token": lease_tok,
+                "created_at": now.isoformat(),
+                "project_version_id": probe_ver_id,
+                "timeout_sec": task_timeout,
+                "entrypoint": {"mode": "argv", "argv": argv_cmd, "workdir": "."},
+            }
+            self.protocol.validate_task(task_doc, Lease(run_id, attempt_id, dispatch_id, worker_id, lease_tok, 1, now + timedelta(seconds=lease_ttl)))
+            with self.transaction() as cur:
+                cur.execute("""SELECT out_fencing_generation FROM crawler.commit_dispatch_admission(
+                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)""",
+                    (admission_id, run_id, probe_ver_id, attempt_id, dispatch_id, msg_id, worker_id,
+                     adm_prefix + digest((actor + ":" + key + ":" + worker_id).encode()), lease_tok, lease_ttl, json.dumps(task_doc)))
+
+            wait_until = time.monotonic() + wait_seconds
+            final_state = None
+            while time.monotonic() < wait_until:
+                time.sleep(0.25)
+                with self.transaction() as cur:
+                    cur.execute("SELECT state FROM crawler.runs WHERE run_id=%s", (run_id,))
+                    r_row = cur.fetchone()
+                    if r_row and r_row["state"] in {"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "LOST"}:
+                        final_state = r_row["state"]
+                        break
+            if final_state != "SUCCEEDED" and not uninstall_dir and shell_payload is None and create_env_payload is None:
+                return None
+
+            with self.transaction() as cur:
+                cur.execute("SELECT data FROM crawler.stream_records WHERE run_id=%s AND attempt_id=%s AND stream='STDOUT' ORDER BY seq ASC",
+                            (run_id, attempt_id))
+                out_bytes = b"".join(bytes(r["data"]) for r in cur.fetchall())
+            out_text = out_bytes.decode("utf-8", "replace")
+            parsed_result = None
+            for line in reversed(out_text.splitlines()):
+                if marker in line:
+                    idx = line.find(marker) + len(marker)
+                    try:
+                        parsed_result = json.loads(line[idx:].strip())
+                    except Exception:
+                        parsed_result = None
+                    break
+            if final_state != "SUCCEEDED":
+                if shell_payload is not None and parsed_result is None and final_state in (None, "TIMED_OUT", "FAILED", "LOST", "CANCELLED"):
+                    return {"executed": True, "exit_code": 124 if final_state in (None, "TIMED_OUT") else 1, "timed_out": final_state in (None, "TIMED_OUT"), "output": f"[TIMEOUT] 远端命令执行超时 ({eff_shell_timeout}s)" if final_state in (None, "TIMED_OUT") else f"[ERROR] 远端命令异常结束 ({final_state})"}
+                return parsed_result
+            if parsed_result is not None:
+                return parsed_result
+            # The uninstall probe exits 0 only after physical removal (or an
+            # already-absent managed directory).  Keep deletion idempotent even if
+            # the transport dropped the final stdout marker after a successful run.
+            if uninstall_dir:
+                return {"removed": True, "receipt_missing": True, "target_dir": uninstall_dir}
+            return None
+        finally:
+            if use_payload_file:
+                if ephemeral_grant_id and hasattr(self.deployments, "revoke"):
+                    try:
+                        self.deployments.revoke(actor, ephemeral_grant_id)
+                    except Exception:
+                        pass
+                if hasattr(self.projects, "remove_ephemeral"):
+                    try:
+                        self.projects.remove_ephemeral(probe_sha)
+                    except Exception:
+                        pass
 
     def discover_worker_environments(
         self, actor: str, worker_id: str = "", *, force_rescan: bool = False, key: str,

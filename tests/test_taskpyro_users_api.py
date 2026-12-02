@@ -22,7 +22,7 @@ class InMemoryTaskPyroUsersService(ManagementService):
         tpl = TaskTemplate(
             template_id="tpl-1",
             project_version_id="proj-a@" + "a" * 64,
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         super().__init__(lambda: None, (tpl,))
@@ -38,7 +38,7 @@ class InMemoryTaskPyroUsersService(ManagementService):
     def _fetch_runtime(self, _cur, profile_id: str) -> dict:
         return {
             "profile_id": profile_id,
-            "worker_id": "linux-211",
+            "worker_id": "linux-worker-01",
             "os": "linux",
             "arch": "amd64",
             "python_version": "3.13",
@@ -306,7 +306,7 @@ class TaskPyroUsersAPITests(unittest.TestCase):
                 "role": "user",
                 "allowed_paths": ["/", "/tasks"],
                 "allowed_projects": ["demo-spider-b"],
-                "allowed_environments": ["linux-211-miniconda-py313"],
+                "allowed_environments": ["linux-worker-01-miniconda-py313"],
             },
         )
         self.assertEqual(c1.status_code, 201)
@@ -436,7 +436,7 @@ class TaskPyroUsersAPITests(unittest.TestCase):
 
         # 9. Runtime pip package manager (install -> list -> uninstall)
         inst = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-miniconda-py313/packages",
+            "/api/v1/environments/runtimes/linux-worker-01-miniconda-py313/packages",
             headers={**self.admin_headers, "Idempotency-Key": "pip-inst-1"},
             json={"package_spec": "httpx==0.27.2\nDrissionPage==4.1.0"},
         )
@@ -446,13 +446,13 @@ class TaskPyroUsersAPITests(unittest.TestCase):
         self.assertIn("DrissionPage", pkg_names)
 
         uninst = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-miniconda-py313/packages/httpx/delete",
+            "/api/v1/environments/runtimes/linux-worker-01-miniconda-py313/packages/httpx/delete",
             headers={**self.admin_headers, "Idempotency-Key": "pip-del-1"},
             json={},
         )
         self.assertEqual(uninst.status_code, 200)
         after_pkgs = self.client.get(
-            "/api/v1/environments/runtimes/linux-211-miniconda-py313/packages",
+            "/api/v1/environments/runtimes/linux-worker-01-miniconda-py313/packages",
             headers=self.admin_headers,
         ).json()["packages"]
         self.assertNotIn("httpx", [p["name"] for p in after_pkgs])
@@ -460,7 +460,7 @@ class TaskPyroUsersAPITests(unittest.TestCase):
 
         # 10. Node.js npm package manager (including scoped @babel/core@7.25.2) + PyPI/npm mirrors + Node Schedule Check
         npm_inst = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-miniconda-py313/npm-packages",
+            "/api/v1/environments/runtimes/linux-worker-01-miniconda-py313/npm-packages",
             headers={**self.admin_headers, "Idempotency-Key": "npm-inst-1"},
             json={"package_spec": "axios@1.7.7\n@babel/core@7.25.2"},
         )
@@ -470,13 +470,13 @@ class TaskPyroUsersAPITests(unittest.TestCase):
         self.assertIn("@babel/core", npm_names)
 
         npm_del = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-miniconda-py313/npm-packages/delete",
+            "/api/v1/environments/runtimes/linux-worker-01-miniconda-py313/npm-packages/delete",
             headers={**self.admin_headers, "Idempotency-Key": "npm-del-1"},
             json={"package_name": "@babel/core"},
         )
         self.assertEqual(npm_del.status_code, 200)
         after_npm = self.client.get(
-            "/api/v1/environments/runtimes/linux-211-miniconda-py313/npm-packages",
+            "/api/v1/environments/runtimes/linux-worker-01-miniconda-py313/npm-packages",
             headers=self.admin_headers,
         ).json()["packages"]
         self.assertNotIn("@babel/core", [p["name"] for p in after_npm])
@@ -493,7 +493,7 @@ class TaskPyroUsersAPITests(unittest.TestCase):
         nc_save = self.client.post(
             "/api/v1/workers/schedule-check",
             headers={**self.admin_headers, "Idempotency-Key": "nc-1"},
-            json={"enabled": True, "interval_hours": 2.5, "target_worker_id": "linux-211"},
+            json={"enabled": True, "interval_hours": 2.5, "target_worker_id": "linux-worker-01"},
         )
         self.assertEqual(nc_save.status_code, 200)
         self.assertEqual(nc_save.json()["interval_hours"], 2.5)
@@ -544,7 +544,7 @@ class TaskPyroUsersAPITests(unittest.TestCase):
             "/api/v1/taskpyro/tasks",
             headers={**op_hdrs, "Idempotency-Key": "p2-tsk-1"},
             json={
-                "name": "bad-proj-task", "worker_id": "linux-211",
+                "name": "bad-proj-task", "worker_id": "linux-worker-01",
                 "project_id": "proj-forbidden", "env_id": "env-a",
             },
         )
@@ -562,7 +562,7 @@ class TaskPyroUsersAPITests(unittest.TestCase):
             "/api/v1/taskpyro/tasks",
             headers={**op_hdrs, "Idempotency-Key": "p2-tsk-2"},
             json={
-                "name": "bad-env-task", "worker_id": "linux-211",
+                "name": "bad-env-task", "worker_id": "linux-worker-01",
                 "project_id": "proj-a", "env_id": "env-forbidden",
             },
         )

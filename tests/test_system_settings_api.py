@@ -24,7 +24,7 @@ class InMemorySettingsService(ManagementService):
         tpl = TaskTemplate(
             template_id="crawl-tpl",
             project_version_id="real-crawl@" + "a" * 64,
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         super().__init__(lambda: None, (tpl,))
@@ -60,10 +60,10 @@ class InMemorySettingsService(ManagementService):
                     "managed_files_bytes": 1677, "notification_channels_count": 1,
                 }
             elif "FROM crawler.workers w LEFT JOIN crawler.worker_presence p" in s:
-                self._all = [{"worker_id": "linux-211", "status": "ACTIVE", "online": True}]
+                self._all = [{"worker_id": "linux-worker-01", "status": "ACTIVE", "online": True}]
             elif "FROM crawler.worker_certificates" in s:
                 self._all = [{
-                    "certificate_sha256": "a" * 64, "worker_id": "linux-211",
+                    "certificate_sha256": "a" * 64, "worker_id": "linux-worker-01",
                     "not_before": now - timedelta(days=1),
                     "not_after": now + timedelta(days=365),
                     "revoked_at": None, "status": "VALID",
@@ -92,7 +92,7 @@ class InMemorySettingsService(ManagementService):
             elif "SELECT 1 FROM crawler.agent_release_records WHERE release_id=" in s:
                 self._one = {"1": 1} if params[0] in self.svc.releases_by_id else None
             elif "SELECT 1 FROM crawler.workers WHERE worker_id=" in s:
-                self._one = {"1": 1} if params[0] == "linux-211" else None
+                self._one = {"1": 1} if params[0] == "linux-worker-01" else None
             elif s.startswith("INSERT INTO crawler.agent_release_records("):
                 rid, comp, os_name, wid, ver, bsha, rref, stage, actor, key_hash, req_hash = params
                 row = {
@@ -180,7 +180,7 @@ class SystemSettingsAPITests(unittest.TestCase):
             "release_id": "agent-211-20261103",
             "component": "worker-agent",
             "os": "linux",
-            "worker_id": "linux-211",
+            "worker_id": "linux-worker-01",
             "version": "2026.11.03",
             "binary_sha256": "6407dd49f4379d1e3abbccd57018c9069943d6f3a4777f867059d8824a3826ae",
             "rollback_ref": "/home/crawler-platform-worker/deploy/agent-increment-20261103T131100Z",

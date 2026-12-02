@@ -115,10 +115,10 @@ test("versions loaded from API have deploy/run buttons and only exact-version co
   const digest = "a".repeat(64);
   const s = setup((url) => {
     if (url.includes("/versions")) return { versions: [{ project_version_id: "demo@" + digest, archive_sha256: digest }] };
-    if (url.endsWith("/workers")) return { workers: [{ worker_id: "linux-211", online: true, status: "ACTIVE" }] };
-    return { templates: [{ template_id: "right", project_version_id: "demo@" + digest, worker_ids: ["linux-211"] },
-      { template_id: "wrong", project_version_id: "other", worker_ids: ["linux-211"] },
-      { template_id: "wrong-worker", project_version_id: "demo@" + digest, worker_ids: ["windows-103"] }] };
+    if (url.endsWith("/workers")) return { workers: [{ worker_id: "linux-worker-01", online: true, status: "ACTIVE" }] };
+    return { templates: [{ template_id: "right", project_version_id: "demo@" + digest, worker_ids: ["linux-worker-01"] },
+      { template_id: "wrong", project_version_id: "other", worker_ids: ["linux-worker-01"] },
+      { template_id: "wrong-worker", project_version_id: "demo@" + digest, worker_ids: ["win-worker-02"] }] };
   });
   s.nodes.get("project-id").value = "demo";
   await s.run("loadVersions()");
@@ -133,10 +133,10 @@ test("versions loaded from API have deploy/run buttons and only exact-version co
 
 test("deployment polls backend receipt without removing action buttons", async () => {
   const s = setup((url, options) => options.method === "POST" ? { grant_id: "grant-1" } :
-    { status: "WORKER_REPORTED_ARCHIVE", worker_id: "linux-211" });
+    { status: "WORKER_REPORTED_ARCHIVE", worker_id: "linux-worker-01" });
   s.context.testStatus = new Element();
-  await s.run('deployVersion({projectId:"demo", digest:"' + "a".repeat(64) + '", worker:{value:"linux-211"}, status:testStatus, epoch:versionEpoch})');
-  assert.match(s.context.testStatus.textContent, /已部署到 linux-211/);
+  await s.run('deployVersion({projectId:"demo", digest:"' + "a".repeat(64) + '", worker:{value:"linux-worker-01"}, status:testStatus, epoch:versionEpoch})');
+  assert.match(s.context.testStatus.textContent, /已部署到 linux-worker-01/);
   assert.equal(s.requests[0].options.method, "POST");
   assert.ok(s.requests[0].options.headers["Idempotency-Key"]);
 });
@@ -411,9 +411,9 @@ test("preview must bind selected file path, digest and UTF8 byte size", async ()
 function scheduleFixture(overrides = {}) {
   return {
     schedule_id: "real-crawl-int",
-    template_id: "real-crawl-linux-211",
+    template_id: "real-crawl-linux-worker-01",
     project_version_id: "real-crawl@" + "a".repeat(64),
-    worker_id: "linux-211",
+    worker_id: "linux-worker-01",
     trigger_kind: "INTERVAL",
     cron_expr: null,
     interval_seconds: 120,
@@ -440,8 +440,8 @@ test("operator creates schedule and viewer is blocked before fetch", async () =>
     return { schedules: [scheduleFixture()] };
   });
   s.nodes.get("schedule-id").value = "real-crawl-int";
-  s.nodes.get("schedule-template").value = "real-crawl-linux-211";
-  s.nodes.get("schedule-worker").value = "linux-211";
+  s.nodes.get("schedule-template").value = "real-crawl-linux-worker-01";
+  s.nodes.get("schedule-worker").value = "linux-worker-01";
   s.nodes.get("schedule-kind").value = "INTERVAL";
   s.nodes.get("schedule-expr").value = "120";
   s.nodes.get("schedule-timezone").value = "Asia/Shanghai";
@@ -512,8 +512,8 @@ test("schedule detail binds schedule_id, escapes untrusted text, and discards la
 
 function runtimeFixture(overrides = {}) {
   return {
-    profile_id: "linux-211-py310",
-    worker_id: "linux-211",
+    profile_id: "linux-worker-01-py310",
+    worker_id: "linux-worker-01",
     os: "linux",
     arch: "amd64",
     python_version: "3.10.12",
@@ -523,7 +523,7 @@ function runtimeFixture(overrides = {}) {
     node_path: null,
     lock_hash: null,
     max_concurrency: 4,
-    browser_profiles: ["linux-211-chromium"],
+    browser_profiles: ["linux-worker-01-chromium"],
     labels: ["python", "headless"],
     profile_sha256: "e".repeat(64),
     enabled: true,
@@ -543,8 +543,8 @@ function runtimeFixture(overrides = {}) {
 
 function browserFixture(overrides = {}) {
   return {
-    browser_id: "linux-211-chromium",
-    worker_id: "linux-211",
+    browser_id: "linux-worker-01-chromium",
+    worker_id: "linux-worker-01",
     platform: "linux",
     kind: "chromium",
     protocol: "cdp",
@@ -567,8 +567,8 @@ test("operator creates browser and runtime profiles and viewer is blocked before
     if (options?.method === "POST" && url.endsWith("/runtimes")) return runtimeFixture();
     return { runtimes: [runtimeFixture()], browsers: [browserFixture()] };
   });
-  s.nodes.get("browser-id").value = "linux-211-chromium";
-  s.nodes.get("browser-worker").value = "linux-211";
+  s.nodes.get("browser-id").value = "linux-worker-01-chromium";
+  s.nodes.get("browser-worker").value = "linux-worker-01";
   s.nodes.get("browser-platform").value = "linux";
   s.nodes.get("browser-kind").value = "chromium";
   s.nodes.get("browser-protocol").value = "cdp";
@@ -577,18 +577,18 @@ test("operator creates browser and runtime profiles and viewer is blocked before
   s.nodes.get("browser-headful").value = "false";
   s.nodes.get("browser-labels").value = "headless";
   await s.run("createBrowserProfile()");
-  assert.match(s.nodes.get("browser-status").textContent, /已保存 Browser linux-211-chromium/);
-  s.nodes.get("runtime-id").value = "linux-211-py310";
-  s.nodes.get("runtime-worker").value = "linux-211";
+  assert.match(s.nodes.get("browser-status").textContent, /已保存 Browser linux-worker-01-chromium/);
+  s.nodes.get("runtime-id").value = "linux-worker-01-py310";
+  s.nodes.get("runtime-worker").value = "linux-worker-01";
   s.nodes.get("runtime-os").value = "linux";
   s.nodes.get("runtime-arch").value = "amd64";
   s.nodes.get("runtime-py-ver").value = "3.10.12";
   s.nodes.get("runtime-py-path").value = "/usr/bin/python3";
-  s.nodes.get("runtime-browsers").value = "linux-211-chromium";
+  s.nodes.get("runtime-browsers").value = "linux-worker-01-chromium";
   s.nodes.get("runtime-labels").value = "python,headless";
   s.nodes.get("runtime-concurrency").value = "4";
   await s.run("createRuntimeProfile()");
-  assert.match(s.nodes.get("runtime-status").textContent, /已保存 Runtime linux-211-py310/);
+  assert.match(s.nodes.get("runtime-status").textContent, /已保存 Runtime linux-worker-01-py310/);
   assert.equal(s.nodes.get("runtimes").tBodies[0].children.length, 1);
   assert.equal(s.nodes.get("browsers").tBodies[0].children.length, 1);
   const beforeCount = s.requests.length;
@@ -603,30 +603,30 @@ test("runtime probe dispatches Run, state toggle disables, and detail discards l
   let release;
   const s = setup((url, options) => {
     if (options?.method === "POST" && url.endsWith("/probe")) {
-      return { probe_id: "p1", profile_id: "linux-211-py310", template_id: "ui7-acceptance-linux-211", run_id: "run-probe-1" };
+      return { probe_id: "p1", profile_id: "linux-worker-01-py310", template_id: "ui7-acceptance-linux-worker-01", run_id: "run-probe-1" };
     }
     if (options?.method === "POST" && url.endsWith("/state")) {
       return runtimeFixture({ enabled: false, status: "DISABLED" });
     }
     if (url.includes("/runtimes/slow")) return new Promise((resolve) => { release = resolve; });
     if (url.includes("/runtimes/mismatch")) return { ...runtimeFixture({ profile_id: "other" }), probes: [] };
-    if (url.includes("/runtimes/linux-211-py310")) {
+    if (url.includes("/runtimes/linux-worker-01-py310")) {
       return {
         ...runtimeFixture({ python_path: "/usr/bin/python3 <img onerror=x>" }),
         probes: [{
-          probe_id: "p1", probed_at: "2026-11-04T09:01:00Z", template_id: "ui7-acceptance-linux-211",
-          worker_id: "linux-211", run_id: "run-probe-1", run_state: "SUCCEEDED", exit_code: 0, failure_kind: null,
+          probe_id: "p1", probed_at: "2026-11-04T09:01:00Z", template_id: "ui7-acceptance-linux-worker-01",
+          worker_id: "linux-worker-01", run_id: "run-probe-1", run_state: "SUCCEEDED", exit_code: 0, failure_kind: null,
         }],
       };
     }
     if (url.includes("/runs")) return { runs: [] };
     return { runtimes: [runtimeFixture({ last_run_id: "run-probe-1", last_run_state: "SUCCEEDED" })], browsers: [] };
   });
-  await s.run('probeRuntimeNow("linux-211-py310")');
+  await s.run('probeRuntimeNow("linux-worker-01-py310")');
   assert.match(s.nodes.get("runtime-status").textContent, /已派发探针 Run run-probe-1/);
-  await s.run('toggleRuntimeState("linux-211-py310", false)');
+  await s.run('toggleRuntimeState("linux-worker-01-py310", false)');
   assert.match(s.nodes.get("runtime-status").textContent, /已切换为 DISABLED/);
-  await s.run('showRuntimeDetail("linux-211-py310")');
+  await s.run('showRuntimeDetail("linux-worker-01-py310")');
   assert.equal(s.nodes.get("runtime-detail").hidden, false);
   assert.match(s.nodes.get("runtime-detail-table").tBodies[0].textContent, /<img onerror=x>/);
   assert.equal(s.nodes.get("runtime-probes-table").tBodies[0].children.length, 1);
@@ -656,19 +656,19 @@ test("metrics page loads aggregated summary, tables, and filters by project and 
       cancelled_runs: 0, leased_runs: 0, requests_succeeded: 10, items_succeeded: 10, bytes_crawled: 40960,
     }],
     by_worker: [{
-      worker_id: "linux-211", online: true, total_runs: 5, succeeded_runs: 4,
+      worker_id: "linux-worker-01", online: true, total_runs: 5, succeeded_runs: 4,
       failed_runs: 1, cancelled_runs: 0, leased_runs: 0, items_succeeded: 10, bytes_crawled: 40960,
     }],
     recent_runs: [{
-      run_id: "run-crawl-1", project_id: "real-crawl", worker_id: "linux-211", state: "SUCCEEDED",
+      run_id: "run-crawl-1", project_id: "real-crawl", worker_id: "linux-worker-01", state: "SUCCEEDED",
       duration_ms: 1250, requests_succeeded: 4, requests_failed: 0, items_succeeded: 4,
       items_failed: 0, bytes_crawled: 16384, created_at: "2026-11-04T09:10:00Z",
     }],
   }));
   s.nodes.get("metrics-project").value = "real-crawl";
-  s.nodes.get("metrics-worker").value = "linux-211";
+  s.nodes.get("metrics-worker").value = "linux-worker-01";
   await s.run("loadMetrics()");
-  assert.match(s.requests[0].url, /\/api\/v1\/metrics\?limit=100&project_id=real-crawl&worker_id=linux-211$/);
+  assert.match(s.requests[0].url, /\/api\/v1\/metrics\?limit=100&project_id=real-crawl&worker_id=linux-worker-01$/);
   assert.equal(s.nodes.get("metric-runs").textContent, "5");
   assert.equal(s.nodes.get("metric-requests").textContent, "10 / 12");
   assert.equal(s.nodes.get("metric-items").textContent, "10");
@@ -689,7 +689,7 @@ test("alerts page creates rule, evaluates FIRING event, acknowledges alert, and 
     alert_id: "00000000-0000-4000-8000-000000000099", rule_id: "backlog-guard",
     rule_name: "LEASED Backlog Guard", condition_kind: "LEASED_BACKLOG", status: "FIRING",
     severity: "WARNING", observed_value: 23, threshold: 5, summary: "23 >= 5 -> FIRING",
-    sample_run_id: "00000000-0000-4000-8000-000000000001", sample_worker_id: "linux-211",
+    sample_run_id: "00000000-0000-4000-8000-000000000001", sample_worker_id: "linux-worker-01",
     evaluated_at: "2026-11-04T09:15:00Z", acknowledged: false,
   };
   const s = setup((url, options) => {
@@ -797,7 +797,7 @@ test("settings page loads health/capacity/certificates, creates checkpoint, regi
     manifest_sha256: "b".repeat(64), created_at: "2026-11-04T10:15:00Z",
   };
   const relRow = {
-    release_id: "agent-211-r1", component: "worker-agent", os: "linux", worker_id: "linux-211",
+    release_id: "agent-211-r1", component: "worker-agent", os: "linux", worker_id: "linux-worker-01",
     version: "2026.11.03", binary_sha256: "c".repeat(64),
     rollback_ref: "/home/crawler-platform-worker/deploy", stage: "STAGED", last_note: null,
   };
@@ -810,7 +810,7 @@ test("settings page loads health/capacity/certificates, creates checkpoint, regi
     return {
       health: { postgres_major: 17, schema_version: 27, total_workers: 2, online_workers: 2, valid_certificates: 2, revoked_certificates: 0 },
       capacity: { projects_count: 5, project_versions_count: 14, deployments_count: 8, runs_count: 49, schedules_count: 2, runtimes_count: 3, browsers_count: 2, alert_rules_count: 3, alert_events_count: 3, access_policies_count: 2, managed_files_count: 2, managed_files_bytes: 1677, notification_channels_count: 1 },
-      certificates: [{ worker_id: "linux-211", certificate_sha256: "a".repeat(64), not_before: "2026-10-31T00:00:00Z", not_after: "2027-10-31T00:00:00Z", revoked_at: null, status: "VALID" }],
+      certificates: [{ worker_id: "linux-worker-01", certificate_sha256: "a".repeat(64), not_before: "2026-10-31T00:00:00Z", not_after: "2027-10-31T00:00:00Z", revoked_at: null, status: "VALID" }],
       checkpoints: [cpRow],
       releases: [relRow],
     };
@@ -840,9 +840,9 @@ test("trusted template catalog, due schedule sweep, expired lease reconcile, and
     template_id: "real-crawl-207-dyn",
     source: "TRUSTED_CATALOG",
     project_version_id: "real-crawl@" + verSha,
-    runtime_profile_id: "linux-207-py310",
-    worker_id: "linux-207",
-    worker_ids: ["linux-207"],
+    runtime_profile_id: "master-node-01-py310",
+    worker_id: "master-node-01",
+    worker_ids: ["master-node-01"],
     interpreter_path: "/usr/bin/python3",
     script_path: "main.py",
     workdir: ".",
@@ -865,13 +865,13 @@ test("trusted template catalog, due schedule sweep, expired lease reconcile, and
       return { templates: [tplRow], catalog_count: 1, static_count: 1 };
     }
     if (url.endsWith("/templates")) {
-      return { templates: [{ template_id: tplRow.template_id, project_version_id: tplRow.project_version_id, worker_ids: ["linux-207"] }] };
+      return { templates: [{ template_id: tplRow.template_id, project_version_id: tplRow.project_version_id, worker_ids: ["master-node-01"] }] };
     }
     if (url.includes("/workers/overview")) {
-      return { workers: [{ worker_id: "linux-207", status: "ACTIVE", online: true, trust_domain: "crawler.internal", heartbeat_age_seconds: 5, valid_certificates: 1, cert_not_after: "2027-02-02T00:00:00Z", runtime_profiles: ["linux-207-py310"], browser_profiles: ["linux-207-chromium"], deployed_versions_count: 3, succeeded_runs: 9, failed_runs: 2, cancelled_runs: 1, active_runs: 0 }] };
+      return { workers: [{ worker_id: "master-node-01", status: "ACTIVE", online: true, trust_domain: "crawler.internal", heartbeat_age_seconds: 5, valid_certificates: 1, cert_not_after: "2027-02-02T00:00:00Z", runtime_profiles: ["master-node-01-py310"], browser_profiles: ["master-node-01-chromium"], deployed_versions_count: 3, succeeded_runs: 9, failed_runs: 2, cancelled_runs: 1, active_runs: 0 }] };
     }
     if (url.endsWith("/workers")) {
-      return { workers: [{ worker_id: "linux-207", status: "ACTIVE", online: true }] };
+      return { workers: [{ worker_id: "master-node-01", status: "ACTIVE", online: true }] };
     }
     if (url.includes("/audit/unified")) {
       return { events: [{ occurred_at: "2026-11-05T00:00:00Z", module: "OPERATIONS", actor_kind: "operator", actor_id: "alice", action: "template.catalog.created", resource_id: "real-crawl-207-dyn", outcome: "accepted", worker_id: null }] };
@@ -882,7 +882,7 @@ test("trusted template catalog, due schedule sweep, expired lease reconcile, and
   });
   s.nodes.get("catalog-template-id").value = "real-crawl-207-dyn";
   s.nodes.get("catalog-version-id").value = "real-crawl@" + verSha;
-  s.nodes.get("catalog-runtime-id").value = "linux-207-py310";
+  s.nodes.get("catalog-runtime-id").value = "master-node-01-py310";
   s.nodes.get("catalog-script-path").value = "main.py";
   await s.run("createCatalogTemplate()");
   assert.match(s.nodes.get("catalog-template-status").textContent, /已登记可信模板 real-crawl-207-dyn/);
@@ -906,15 +906,15 @@ test("worker state toggle, project version pointers, multi-step workflows, autom
     workflow_id: "wf-3nodes",
     name: "三节点串联工作流",
     steps_json: [
-      { step_index: 0, step_name: "step1", template_id: "dyn-crawl-207", worker_id: "linux-207" },
-      { step_index: 1, step_name: "step2", template_id: "dyn-crawl-211", worker_id: "linux-211" },
+      { step_index: 0, step_name: "step1", template_id: "dyn-crawl-207", worker_id: "master-node-01" },
+      { step_index: 1, step_name: "step2", template_id: "dyn-crawl-211", worker_id: "linux-worker-01" },
     ],
     enabled: true,
     created_by: "alice",
   };
   const s = setup((url, options) => {
     if (options?.method === "POST" && url.includes("/workers/") && url.endsWith("/state")) {
-      return { worker_id: "linux-207", status: "DISABLED", note: "临时停用维护" };
+      return { worker_id: "master-node-01", status: "DISABLED", note: "临时停用维护" };
     }
     if (options?.method === "POST" && url.includes("/pointers")) {
       return { pointer_id: "p1", project_id: "real-crawl", pointer_tag: "production", project_version_id: "real-crawl@" + verSha, note: "升版生产", updated_by: "alice", pointed_at: "2026-11-05T05:00:00Z" };
@@ -930,17 +930,17 @@ test("worker state toggle, project version pointers, multi-step workflows, autom
       return { project_id: "real-crawl", current_pointers: [{ pointer_tag: "production", project_version_id: "real-crawl@" + verSha, note: "升版生产", updated_by: "alice", pointed_at: "2026-11-05T05:00:00Z" }], history: [] };
     }
     if (url.includes("/workflows")) {
-      return { workflows: [wfRow], step_runs: [{ workflow_run_id: "00000000-0000-4000-8000-000000000099", workflow_id: "wf-3nodes", step_index: 0, step_name: "step1", template_id: "dyn-crawl-207", worker_id: "linux-207", run_id: "00000000-0000-4000-8000-000000000088", run_state: "SUCCEEDED", trigger_source: "MANUAL" }] };
+      return { workflows: [wfRow], step_runs: [{ workflow_run_id: "00000000-0000-4000-8000-000000000099", workflow_id: "wf-3nodes", step_index: 0, step_name: "step1", template_id: "dyn-crawl-207", worker_id: "master-node-01", run_id: "00000000-0000-4000-8000-000000000088", run_state: "SUCCEEDED", trigger_source: "MANUAL" }] };
     }
     if (url.includes("/workers/overview")) {
-      return { workers: [{ worker_id: "linux-207", status: "DISABLED", online: true }] };
+      return { workers: [{ worker_id: "master-node-01", status: "DISABLED", online: true }] };
     }
-    if (url.endsWith("/workers")) return { workers: [{ worker_id: "linux-207", status: "DISABLED", online: true }] };
+    if (url.endsWith("/workers")) return { workers: [{ worker_id: "master-node-01", status: "DISABLED", online: true }] };
     if (url.includes("/schedules")) return { schedules: [] };
     return { runs: [] };
   });
   s.nodes.get("worker-state-note").value = "临时停用维护";
-  await s.run('toggleWorkerStateNow("linux-207", "DISABLED")');
+  await s.run('toggleWorkerStateNow("master-node-01", "DISABLED")');
   assert.match(s.nodes.get("worker-state-status").textContent, /已切换为 DISABLED/);
   s.nodes.get("pointer-version-id").value = "real-crawl@" + verSha;
   s.nodes.get("pointer-tag").value = "production";
@@ -950,7 +950,7 @@ test("worker state toggle, project version pointers, multi-step workflows, autom
   assert.equal(s.nodes.get("project-pointers").tBodies[0].children.length, 1);
   s.nodes.get("workflow-id").value = "wf-3nodes";
   s.nodes.get("workflow-name").value = "三节点串联工作流";
-  s.nodes.get("workflow-steps-spec").value = "step1:dyn-crawl-207:linux-207,step2:dyn-crawl-211:linux-211";
+  s.nodes.get("workflow-steps-spec").value = "step1:dyn-crawl-207:master-node-01,step2:dyn-crawl-211:linux-worker-01";
   await s.run("createWorkflowNow()");
   assert.match(s.nodes.get("workflow-status").textContent, /已保存工作流 wf-3nodes · 共 2 步/);
   await s.run('triggerWorkflowNow("wf-3nodes", null)');
@@ -976,7 +976,7 @@ test("online source edit publication, template env_vars, expired file purge, and
     }
     if (options?.method === "POST" && url.endsWith("/templates/catalog")) {
       const sent = JSON.parse(options.body);
-      return { template_id: sent.template_id, source: "TRUSTED_CATALOG", project_version_id: sent.project_version_id, runtime_profile_id: sent.runtime_profile_id, worker_id: "linux-207", worker_ids: ["linux-207"], interpreter_path: "/usr/bin/python3", script_path: sent.script_path, workdir: ".", timeout_sec: 120, env_vars: sent.env_vars, enabled: true };
+      return { template_id: sent.template_id, source: "TRUSTED_CATALOG", project_version_id: sent.project_version_id, runtime_profile_id: sent.runtime_profile_id, worker_id: "master-node-01", worker_ids: ["master-node-01"], interpreter_path: "/usr/bin/python3", script_path: sent.script_path, workdir: ".", timeout_sec: 120, env_vars: sent.env_vars, enabled: true };
     }
     if (url.endsWith("/projects")) return { projects: [] };
     if (url.endsWith("/workers")) return { workers: [] };
@@ -992,7 +992,7 @@ test("online source edit publication, template env_vars, expired file purge, and
   assert.match(s.nodes.get("edit-version-status").textContent, /已发布新不可变版本 real-crawl@/);
   s.nodes.get("catalog-template-id").value = "env-tpl-207";
   s.nodes.get("catalog-version-id").value = "real-crawl@" + newSha;
-  s.nodes.get("catalog-runtime-id").value = "linux-207-py310";
+  s.nodes.get("catalog-runtime-id").value = "master-node-01-py310";
   s.nodes.get("catalog-script-path").value = "main.py";
   s.nodes.get("catalog-env-spec").value = "CRAWL_MODE=prod,BATCH_SIZE=20";
   const createdTpl = await s.run("createCatalogTemplate()");
@@ -1007,14 +1007,14 @@ test("runtime provisioning and credential rotation render controlled results", a
   const s = setup((url, options) => {
     if (options?.method === "POST" && url.endsWith("/provision")) {
       const sent = JSON.parse(options.body);
-      return { profile_id: "linux-207-py310", worker_id: "linux-207", provision_kind: sent.provision_kind, spec_sha256: sha, template_id: "dyn-crawl-207", run_id: "00000000-0000-4000-8000-000000000031", replayed: false };
+      return { profile_id: "master-node-01-py310", worker_id: "master-node-01", provision_kind: sent.provision_kind, spec_sha256: sha, template_id: "dyn-crawl-207", run_id: "00000000-0000-4000-8000-000000000031", replayed: false };
     }
     if (options?.method === "POST" && url.endsWith("/credentials/rotate")) {
       const sent = JSON.parse(options.body);
       return { subject_actor_id: sent.subject_actor_id, subject_role: sent.subject_role, tenant_scope: sent.tenant_scope, verifier_sha256: sent.verifier_sha256, ttl_days: sent.ttl_days, note: sent.note, replayed: false };
     }
     if (url.includes("/environments")) {
-      return { runtimes: [{ profile_id: "linux-207-py310", worker_id: "linux-207", os: "linux", arch: "amd64", python_version: "3.10", python_path: "/usr/bin/python3", enabled: true, status: "ACTIVE", max_concurrency: 4, browser_profiles: [], labels: [] }], browsers: [], provisions: [{ requested_at: "2026-11-05T06:00:00Z", profile_id: "linux-207-py310", worker_id: "linux-207", worker_id_display: "linux-207", provision_kind: "VENV_SYNC", spec_sha256: sha, template_id: "dyn-crawl-207", run_id: "00000000-0000-4000-8000-000000000031", run_state: "SUCCEEDED" }] };
+      return { runtimes: [{ profile_id: "master-node-01-py310", worker_id: "master-node-01", os: "linux", arch: "amd64", python_version: "3.10", python_path: "/usr/bin/python3", enabled: true, status: "ACTIVE", max_concurrency: 4, browser_profiles: [], labels: [] }], browsers: [], provisions: [{ requested_at: "2026-11-05T06:00:00Z", profile_id: "master-node-01-py310", worker_id: "master-node-01", worker_id_display: "master-node-01", provision_kind: "VENV_SYNC", spec_sha256: sha, template_id: "dyn-crawl-207", run_id: "00000000-0000-4000-8000-000000000031", run_state: "SUCCEEDED" }] };
     }
     if (url.includes("/access")) return { principals: [], policies: [], rotations: [{ rotated_at: "2026-11-05T06:01:00Z", subject_actor_id: "ops-viewer", subject_role: "viewer", tenant_scope: "tenant-a", verifier_sha256: sha, ttl_days: 90, note: "hash only", actor_id: "alice" }] };
     if (url.endsWith("/workers")) return { workers: [] };
@@ -1023,7 +1023,7 @@ test("runtime provisioning and credential rotation render controlled results", a
   });
   await s.run("loadEnvironments()");
   assert.equal(s.nodes.get("runtime-provisions").tBodies[0].children.length, 1);
-  s.nodes.get("provision-runtime").value = "linux-207-py310";
+  s.nodes.get("provision-runtime").value = "master-node-01-py310";
   s.nodes.get("provision-kind").value = "VENV_SYNC";
   s.nodes.get("provision-spec").value = "requests==2.32.3";
   const built = await s.run("provisionRuntimeNow()");
@@ -1045,7 +1045,7 @@ test("runtime provisioning and credential rotation render controlled results", a
 test("worker disk probing and runtime install options derive D drive or /home defaults and allow custom paths", async () => {
   const diskRowWin = {
     report_id: "dr-1",
-    worker_id: "windows-103",
+    worker_id: "win-worker-02",
     os: "windows",
     disks: [{ name: "C:", preferred: false }, { name: "D:", preferred: true }],
     disks_json: [{ name: "C:", preferred: false }, { name: "D:", preferred: true }],
@@ -1054,7 +1054,7 @@ test("worker disk probing and runtime install options derive D drive or /home de
   };
   const optRow = {
     option_id: "opt-1",
-    worker_id: "windows-103",
+    worker_id: "win-worker-02",
     os: "windows",
     source_mode: "MASTER_STAGE",
     source_ref: "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda",
@@ -1065,7 +1065,7 @@ test("worker disk probing and runtime install options derive D drive or /home de
     created_at: "2026-11-05T09:01:00Z",
   };
   const s = setup((url, options) => {
-    if (url.endsWith("/environments/workers/windows-103/disks")) return diskRowWin;
+    if (url.endsWith("/environments/workers/win-worker-02/disks")) return diskRowWin;
     if (options?.method === "POST" && url.endsWith("/environments/install-options")) {
       const sent = JSON.parse(options.body);
       return { ...optRow, source_mode: sent.source_mode, source_ref: sent.source_ref, install_root: sent.install_root || "D:\\CrawlerEnvs" };
@@ -1075,7 +1075,7 @@ test("worker disk probing and runtime install options derive D drive or /home de
     }
     return {};
   });
-  s.nodes.get("install-option-worker").value = "windows-103";
+  s.nodes.get("install-option-worker").value = "win-worker-02";
   const probed = await s.run("queryWorkerDisksNow()");
   assert.equal(probed.default_root, "D:\\CrawlerEnvs");
   assert.equal(s.nodes.get("install-root-path").value, "D:\\CrawlerEnvs");
@@ -1105,7 +1105,7 @@ test("Master server clock syncs from /healthz and formats ugly ISO timestamps in
         runs: [{
           run_id: "00000000-0000-4000-8000-000000000091",
           state: "SUCCEEDED",
-          worker_id: "linux-207",
+          worker_id: "master-node-01",
           project_version_id: "real-crawl@" + "a".repeat(64),
           created_at: "2026-11-05T08:40:51.907851+00:00",
         }],
@@ -1125,7 +1125,7 @@ test("table pagination slices >20 rows into pages and navigates next/previous/la
   const manyRuns = Array.from({ length: 25 }, (_, i) => ({
     run_id: "00000000-0000-4000-8000-" + String(i + 1).padStart(12, "0"),
     state: "SUCCEEDED",
-    worker_id: "linux-207",
+    worker_id: "master-node-01",
     project_version_id: "real-crawl@" + "a".repeat(64),
     created_at: "2026-11-05T08:00:00Z",
   }));
@@ -1155,7 +1155,7 @@ test("ephemeral runtime environment create/verify and cleanup lifecycle work end
       return {
         lifecycle_id: "lc-1",
         option_id: optId,
-        worker_id: "windows-103",
+        worker_id: "win-worker-02",
         os: "windows",
         action_kind: sent.action_kind,
         env_name: sent.env_name,
@@ -1169,8 +1169,8 @@ test("ephemeral runtime environment create/verify and cleanup lifecycle work end
         browsers: [],
         provisions: [],
         disk_reports: [],
-        install_options: [{ option_id: optId, worker_id: "windows-103", os: "windows", source_mode: "MASTER_STAGE", source_ref: "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda", install_root: "D:\\CrawlerEnvs", root_source: "DEFAULT", download_status: "STAGED_PLAN_ONLY", actor_id: "alice", created_at: "2026-11-05T10:00:00Z" }],
-        lifecycle_runs: [{ lifecycle_id: "lc-1", option_id: optId, worker_id: "windows-103", os: "windows", action_kind: "CREATE_VERIFY", env_name: "ephemeral-verify-env", target_env_path: "D:\\CrawlerEnvs\\ephemeral-verify-env", run_id: "00000000-0000-4000-8000-000000000099", run_state: "SUCCEEDED", executed_at: "2026-11-05T10:01:00Z" }],
+        install_options: [{ option_id: optId, worker_id: "win-worker-02", os: "windows", source_mode: "MASTER_STAGE", source_ref: "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda", install_root: "D:\\CrawlerEnvs", root_source: "DEFAULT", download_status: "STAGED_PLAN_ONLY", actor_id: "alice", created_at: "2026-11-05T10:00:00Z" }],
+        lifecycle_runs: [{ lifecycle_id: "lc-1", option_id: optId, worker_id: "win-worker-02", os: "windows", action_kind: "CREATE_VERIFY", env_name: "ephemeral-verify-env", target_env_path: "D:\\CrawlerEnvs\\ephemeral-verify-env", run_id: "00000000-0000-4000-8000-000000000099", run_state: "SUCCEEDED", executed_at: "2026-11-05T10:01:00Z" }],
       };
     }
     if (url.includes("/runs")) return { runs: [] };
@@ -1235,7 +1235,7 @@ test("dashboard governance sub-stats, 4D worker cards, run project filter/reset,
   const manyRuns = Array.from({ length: 22 }, (_, i) => ({
     run_id: "00000000-0000-4000-8000-" + String(i + 1).padStart(12, "0"),
     state: i % 5 === 0 ? "FAILED" : "SUCCEEDED",
-    worker_id: "linux-207",
+    worker_id: "master-node-01",
     project_version_id: i < 15 ? vid : "other-proj@" + "a".repeat(64),
     created_at: "2026-11-05T12:00:00Z",
   }));
@@ -1264,7 +1264,7 @@ test("dashboard governance sub-stats, 4D worker cards, run project filter/reset,
     }
     if (url.endsWith("/templates")) {
       return {
-        templates: [{ template_id: "live-site-spider-207", project_version_id: vid, worker_ids: ["linux-207"] }],
+        templates: [{ template_id: "live-site-spider-207", project_version_id: vid, worker_ids: ["master-node-01"] }],
       };
     }
     if (url.includes("/workflows")) {
@@ -1285,7 +1285,7 @@ test("dashboard governance sub-stats, 4D worker cards, run project filter/reset,
       return {
         workers: [
           {
-            worker_id: "linux-207",
+            worker_id: "master-node-01",
             status: "ACTIVE",
             online: true,
             heartbeat_age_seconds: 2.4,
@@ -1300,7 +1300,7 @@ test("dashboard governance sub-stats, 4D worker cards, run project filter/reset,
       };
     }
     if (url.endsWith("/workers")) {
-      return { workers: [{ worker_id: "linux-207", status: "ACTIVE", online: true }] };
+      return { workers: [{ worker_id: "master-node-01", status: "ACTIVE", online: true }] };
     }
     if (url.includes("/runs")) return { runs: manyRuns };
     if (url.includes("/versions")) {
@@ -1361,8 +1361,8 @@ test("native SVG telemetry charts and workflow DAG visual pipeline render end-to
     if (url.includes("/runs")) {
       return {
         runs: [
-          { run_id: "00000000-0000-4000-8000-000000000001", state: "SUCCEEDED", worker_id: "linux-207", project_version_id: "live-site-spider@" + "8".repeat(64), created_at: "2026-11-05T12:00:00Z" },
-          { run_id: "00000000-0000-4000-8000-000000000002", state: "FAILED", worker_id: "linux-211", project_version_id: "live-site-spider@" + "8".repeat(64), created_at: "2026-11-05T12:01:00Z" },
+          { run_id: "00000000-0000-4000-8000-000000000001", state: "SUCCEEDED", worker_id: "master-node-01", project_version_id: "live-site-spider@" + "8".repeat(64), created_at: "2026-11-05T12:00:00Z" },
+          { run_id: "00000000-0000-4000-8000-000000000002", state: "FAILED", worker_id: "linux-worker-01", project_version_id: "live-site-spider@" + "8".repeat(64), created_at: "2026-11-05T12:01:00Z" },
         ],
       };
     }
@@ -1371,7 +1371,7 @@ test("native SVG telemetry charts and workflow DAG visual pipeline render end-to
         summary: { total_runs: 10, succeeded_runs: 8, failed_runs: 2, success_rate_pct: 80.0 },
         telemetry: { requests_succeeded: 24, requests_total: 26, items_succeeded: 24, bytes_crawled: 1600 },
         by_project: [{ project_id: "live-site-spider", total_runs: 8, succeeded_runs: 6, failed_runs: 2, items_succeeded: 12, bytes_crawled: 1600 }],
-        by_worker: [{ worker_id: "linux-207", online: true, total_runs: 5, succeeded_runs: 4, failed_runs: 1, items_succeeded: 12, bytes_crawled: 800 }],
+        by_worker: [{ worker_id: "master-node-01", online: true, total_runs: 5, succeeded_runs: 4, failed_runs: 1, items_succeeded: 12, bytes_crawled: 800 }],
         hourly_series: [
           { hour_bucket: "2026-11-05T13:00:00Z", total_runs: 6, succeeded_runs: 5, failed_runs: 1, cancelled_runs: 0, requests_succeeded: 15, items_succeeded: 15, bytes_crawled: 1200 },
           { hour_bucket: "2026-11-05T12:00:00Z", total_runs: 4, succeeded_runs: 3, failed_runs: 1, cancelled_runs: 0, requests_succeeded: 9, items_succeeded: 9, bytes_crawled: 400 },
@@ -1387,13 +1387,13 @@ test("native SVG telemetry charts and workflow DAG visual pipeline render end-to
           enabled: true,
           created_by: "ops-operator",
           steps_json: [
-            { step_index: 0, step_name: "crawl-207", template_id: "tpl-207", worker_id: "linux-207" },
-            { step_index: 1, step_name: "crawl-211", template_id: "tpl-211", worker_id: "linux-211" },
-            { step_index: 2, step_name: "crawl-103", template_id: "tpl-103", worker_id: "windows-103" },
+            { step_index: 0, step_name: "crawl-207", template_id: "tpl-207", worker_id: "master-node-01" },
+            { step_index: 1, step_name: "crawl-211", template_id: "tpl-211", worker_id: "linux-worker-01" },
+            { step_index: 2, step_name: "crawl-103", template_id: "tpl-103", worker_id: "win-worker-02" },
           ],
         }],
         step_runs: [
-          { workflow_run_id: "wfrun-1", workflow_id: "wf-live-spider-v3-3nodes", step_index: 0, step_name: "crawl-207", template_id: "tpl-207", worker_id: "linux-207", run_id: "00000000-0000-4000-8000-000000000001", run_state: "SUCCEEDED", trigger_source: "DAEMON_AUTO" },
+          { workflow_run_id: "wfrun-1", workflow_id: "wf-live-spider-v3-3nodes", step_index: 0, step_name: "crawl-207", template_id: "tpl-207", worker_id: "master-node-01", run_id: "00000000-0000-4000-8000-000000000001", run_state: "SUCCEEDED", trigger_source: "DAEMON_AUTO" },
         ],
       };
     }
@@ -1406,7 +1406,7 @@ test("native SVG telemetry charts and workflow DAG visual pipeline render end-to
   await s.run("loadMetrics()");
   assert.equal(s.nodes.get("metrics-trend-chart").children[0].tagName, "svg");
   assert.equal(s.nodes.get("metrics-worker-chart").children[0].tagName, "svg");
-  assert.match(s.nodes.get("metrics-worker-chart").textContent, /各节点采集数据条数占比.*linux-207/);
+  assert.match(s.nodes.get("metrics-worker-chart").textContent, /各节点采集数据条数占比.*master-node-01/);
   assert.match(s.nodes.get("metrics-worker-chart").textContent, /各项目采集数据条数占比.*live-site-spider/);
 
   await s.run("loadWorkflows()");
@@ -1551,7 +1551,7 @@ test("log drawer loads tail first, windows >1500 lines cleanly, and supports ear
     }
     if (url.endsWith("/runs/" + runId)) {
       return {
-        run_id: runId, attempt_id: attId, worker_id: "linux-211", state: "SUCCEEDED",
+        run_id: runId, attempt_id: attId, worker_id: "linux-worker-01", state: "SUCCEEDED",
         project_version_id: "demo-spider-a@abc", created_at: "2026-11-26T07:51:10Z",
         telemetry: { progress_current: 12392, progress_total: 12392, progress_pct: 100.0, requests_succeeded: 4779, requests_failed: 7613, no_nonstop_routes: 7611, technical_failures: 2, route_success_rate_pct: 38.6, items_succeeded: 16168, stored_succeeded: 16168 },
       };
@@ -1597,7 +1597,7 @@ test("run detail page supports jump-to-tail button and real .log download status
     }
     if (url.endsWith("/runs/" + runId)) {
       return {
-        run_id: runId, attempt_id: attId, worker_id: "linux-211", state: "SUCCEEDED",
+        run_id: runId, attempt_id: attId, worker_id: "linux-worker-01", state: "SUCCEEDED",
         project_version_id: "demo-spider-a@abc", created_at: "2026-11-26T07:51:10Z",
       };
     }
@@ -1724,12 +1724,12 @@ test("full-audit UI fixes: remote dashboard ring telemetry, native Linux subtitl
   // 2. Dashboard bento rings read workersOverview real telemetry instead of bare cache.workers
   s.run(`
     cache.workers = [
-      { worker_id: "linux-207", online: true, status: "ACTIVE" },
-      { worker_id: "linux-211", online: true, status: "ACTIVE" },
+      { worker_id: "master-node-01", online: true, status: "ACTIVE" },
+      { worker_id: "linux-worker-01", online: true, status: "ACTIVE" },
     ];
     cache.workersOverview = [
-      { worker_id: "linux-207", online: true, status: "ACTIVE", is_local_master: true, os: "linux", host_label: "192.0.2.10", telemetry: { cpu_percent: 2.1, mem_percent: 10.6, disk_percent: 38.6 } },
-      { worker_id: "linux-211", online: true, status: "ACTIVE", is_local_master: false, os: "linux", host_label: "192.0.2.11", telemetry: { cpu_percent: 1.2, mem_percent: 6.2, disk_percent: 15.1 } },
+      { worker_id: "master-node-01", online: true, status: "ACTIVE", is_local_master: true, os: "linux", host_label: "192.0.2.10", telemetry: { cpu_percent: 2.1, mem_percent: 10.6, disk_percent: 38.6 } },
+      { worker_id: "linux-worker-01", online: true, status: "ACTIVE", is_local_master: false, os: "linux", host_label: "192.0.2.11", telemetry: { cpu_percent: 1.2, mem_percent: 6.2, disk_percent: 15.1 } },
     ];
     cache.masterHostLive = { cpu_percent: 2.0, mem_percent: 11.0, disk_percent: 38.6 };
     renderTaskPyroDashboardPanes();
@@ -1737,13 +1737,13 @@ test("full-audit UI fixes: remote dashboard ring telemetry, native Linux subtitl
   const ringCards = s.nodes.get("sp-bento-nodes-rings").children;
   assert.equal(ringCards.length, 2);
   const sub211 = ringCards[1].children.find((c) => c.className === "sp-ring-node-sub");
-  assert.ok(sub211, "linux-211 ring subtitle exists");
+  assert.ok(sub211, "linux-worker-01 ring subtitle exists");
   assert.equal(sub211.textContent, "Linux · 内存 6%");
 
   // 3. Workers cards accurately label native Linux vs Docker
   s.run(`
     cache.workersOverview = [
-      { worker_id: "linux-211", online: true, status: "ACTIVE", os: "linux", deploy_mode: null, host_label: "192.0.2.11", telemetry: { cpu_percent: 1, mem_percent: 6, disk_percent: 15 } },
+      { worker_id: "linux-worker-01", online: true, status: "ACTIVE", os: "linux", deploy_mode: null, host_label: "192.0.2.11", telemetry: { cpu_percent: 1, mem_percent: 6, disk_percent: 15 } },
       { worker_id: "docker-node-1", online: true, status: "ACTIVE", os: "linux", deploy_mode: "docker", host_label: "10.0.0.9", telemetry: { cpu_percent: 3, mem_percent: 20, disk_percent: 30 } },
     ];
     renderTpDistributionNodes();
@@ -1761,7 +1761,7 @@ test("full-audit UI fixes: remote dashboard ring telemetry, native Linux subtitl
     tpTasksApiCache = [
       {
         id: "demo-spider-b", schedule_id: "demo-spider-b", is_schedule: true, template_id: "tpl-demo-spider-b",
-        worker_id: "linux-207", project_id: "demo-spider-b", env_id: "demo-spider-b-py311", description: "EU",
+        worker_id: "master-node-01", project_id: "demo-spider-b", env_id: "demo-spider-b-py311", description: "EU",
         command: "python main.py --fresh --very-long-arg", backfill_command: "python main.py --no-fresh",
         trigger_kind: "CRON", cron_expr: "30 2 * * *", sched_rule: "Cron: 30 2 * * *",
         active: true, is_running: false, has_error: true,
@@ -1802,7 +1802,7 @@ test("SpiderPro rebrand, task edit concurrency/backfill restoration, 24h timeout
     tpTasksApiCache = [
       {
         id: "demo-spider-a-job", schedule_id: "demo-spider-a-job", is_schedule: true, template_id: "tpl-demo-spider-a-job",
-        worker_id: "linux-211", project_id: "demo-spider-a", env_id: "demo-spider-a-py311", description: "NA Daily",
+        worker_id: "linux-worker-01", project_id: "demo-spider-a", env_id: "demo-spider-a-py311", description: "NA Daily",
         command: "python main.py --fresh", backfill_command: "python main.py --no-fresh",
         backfill_template_id: "tpl-demo-spider-a-job-bf",
         trigger_kind: "CRON", cron_expr: "0 2 * * *", sched_rule: "Cron: 0 2 * * *",
@@ -1817,11 +1817,11 @@ test("SpiderPro rebrand, task edit concurrency/backfill restoration, 24h timeout
 
   // 2. Opening edit modal restores maxConcurrency, backfillCommand, and 24h timeout
   s.run(`
-    cache.workersOverview = [{ worker_id: "linux-211", online: true, os: "linux" }];
+    cache.workersOverview = [{ worker_id: "linux-worker-01", online: true, os: "linux" }];
     cache.projects = [{ project_id: "demo-spider-a" }];
-    cache.environments = { runtimes: [{ profile_id: "demo-spider-a-py311", worker_id: "linux-211", enabled: true }] };
+    cache.environments = { runtimes: [{ profile_id: "demo-spider-a-py311", worker_id: "linux-worker-01", enabled: true }] };
     openTpCreateTaskModal({
-      id: "demo-spider-a-job", projectId: "demo-spider-a", workerId: "linux-211", envId: "demo-spider-a-py311",
+      id: "demo-spider-a-job", projectId: "demo-spider-a", workerId: "linux-worker-01", envId: "demo-spider-a-py311",
       description: "NA Daily", command: "python main.py --fresh", backfillCommand: "python main.py --no-fresh",
       triggerKind: "CRON", cronExpr: "0 2 * * *", maxConcurrency: 3, timeoutSec: 14400,
     });
@@ -1930,7 +1930,7 @@ test("all 5 detail tables (pip packages, log files, netdisk, task history, workf
 
   // 2. Log archive files (15 files -> 10 on page 1, 5 on page 2)
   const logs = Array.from({ length: 15 }, (_, i) => ({
-    task_name: `job-${i + 1}`, file_name: `job-${i + 1}.log`, worker_id: "linux-207",
+    task_name: `job-${i + 1}`, file_name: `job-${i + 1}.log`, worker_id: "master-node-01",
     estimated_bytes: 1024, updated_at: "2026-11-30T00:00:00Z", latest_run_id: `run-${i + 1}`, run_count: 1,
   }));
   s.run(`tpTaskLogFilesCache = ${JSON.stringify(logs)}; tpPagerStates.logFiles.page = 1; tpPagerStates.logFiles.size = 10; renderTpTaskLogFilesTable();`);
@@ -1951,9 +1951,9 @@ test("all 5 detail tables (pip packages, log files, netdisk, task history, workf
   // 4. Task history modal (18 runs -> no longer truncated at 15; 10 on page 1, 8 on page 2)
   const runs18 = Array.from({ length: 18 }, (_, i) => ({
     run_id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
-    worker_id: "linux-207", project_version_id: "demo-proj@abc", state: "SUCCEEDED", created_at: "2026-11-30T00:00:00Z",
+    worker_id: "master-node-01", project_version_id: "demo-proj@abc", state: "SUCCEEDED", created_at: "2026-11-30T00:00:00Z",
   }));
-  s.run(`cache.runs = ${JSON.stringify(runs18)}; openTpTaskHistoryModal({ id: "t1", workerId: "linux-207", projectId: "demo-proj" });`);
+  s.run(`cache.runs = ${JSON.stringify(runs18)}; openTpTaskHistoryModal({ id: "t1", workerId: "master-node-01", projectId: "demo-proj" });`);
   assert.equal(s.nodes.get("tp-th-tbody").children.length, 10);
   await btnsOf("tp-th-pager-bar")[2].click();
   assert.equal(s.nodes.get("tp-th-tbody").children.length, 8);
@@ -2038,7 +2038,7 @@ test("task cards hide tag chips and show progress/rates only for today (CST) or 
     tpTasksApiCache = [
       {
         id: "task-yesterday", schedule_id: "task-yesterday", is_schedule: true, template_id: "tpl-y",
-        worker_id: "linux-211", project_id: "proj-y", env_id: "env-y", description: "Yesterday task",
+        worker_id: "linux-worker-01", project_id: "proj-y", env_id: "env-y", description: "Yesterday task",
         command: "python -u main.py --yesterday", tags: ["secret-tag-alpha", "daily"],
         trigger_kind: "CRON", cron_expr: "0 2 * * *", sched_rule: "Cron: 0 2 * * *",
         active: true, is_running: false, has_error: true,
@@ -2049,8 +2049,8 @@ test("task cards hide tag chips and show progress/rates only for today (CST) or 
       },
       {
         id: "task-today", schedule_id: "task-today", is_schedule: true, template_id: "tpl-t",
-        worker_id: "windows-104", project_id: "expedia-off", env_id: "win-env", description: "Today task",
-        command: "python -u expedia_main.py --fresh", tags: ["expedia", "headed"],
+        worker_id: "win-worker-03", project_id: "product-catalog", env_id: "win-env", description: "Today task",
+        command: "python -u catalog_main.py --fresh", tags: ["ecommerce", "headed"],
         trigger_kind: "CRON", cron_expr: "0 4 * * *", sched_rule: "Cron: 0 4 * * *",
         active: true, is_running: false, has_error: false,
         last_run: {
@@ -2060,7 +2060,7 @@ test("task cards hide tag chips and show progress/rates only for today (CST) or 
       },
       {
         id: "task-live-cross-midnight", schedule_id: "task-live-cross-midnight", is_schedule: true, template_id: "tpl-l",
-        worker_id: "linux-207", project_id: "proj-l", env_id: "env-l", description: "Live task",
+        worker_id: "master-node-01", project_id: "proj-l", env_id: "env-l", description: "Live task",
         command: "python -u run.py --live", tags: ["live-tag"],
         trigger_kind: "CRON", cron_expr: "50 23 * * *", sched_rule: "Cron: 50 23 * * *",
         active: true, is_running: true, has_error: false, active_run_id: "run-l",
@@ -2093,7 +2093,7 @@ test("task cards hide tag chips and show progress/rates only for today (CST) or 
 
   // 3. Today's finished task shows command + today's progress & success rate
   const tDump = dumpById("task-today");
-  assert.match(tDump, /python -u expedia_main\.py --fresh/);
+  assert.match(tDump, /python -u catalog_main\.py --fresh/);
   assert.match(tDump, /采集进度 50\/50/);
   assert.match(tDump, /成功率 100%/);
 
@@ -2130,14 +2130,14 @@ test("log drawer backtrack expands visible window so earlier history is immediat
     }
     if (url.endsWith("/runs/" + runId)) {
       return {
-        run_id: runId, attempt_id: attId, worker_id: "windows-104", state: "RUNNING",
-        project_version_id: "expedia_off@abc", created_at: "2026-12-01T07:26:00Z",
+        run_id: runId, attempt_id: attId, worker_id: "win-worker-03", state: "RUNNING",
+        project_version_id: "product_catalog@abc", created_at: "2026-12-01T07:26:00Z",
       };
     }
     return { runs: [] };
   });
 
-  await s.run(`openTpLogDrawer("${runId}", "expedia_off")`);
+  await s.run(`openTpLogDrawer("${runId}", "product_catalog")`);
   const outEl = s.nodes.get("tp-log-drawer-output");
   assert.equal(outEl.children.length, 1501);
 
@@ -2193,7 +2193,7 @@ test("long-running live log drawer drains final chunks after completion, survive
     seenUrls.push(url);
     if (url.endsWith("/runs/" + runId)) {
       return {
-        run_id: runId, attempt_id: attId, worker_id: "linux-211", state: runState,
+        run_id: runId, attempt_id: attId, worker_id: "linux-worker-01", state: runState,
         project_version_id: "long-spider@abc", created_at: "2026-12-02T07:50:00Z",
       };
     }
@@ -2253,4 +2253,48 @@ test("long-running live log drawer drains final chunks after completion, survive
   await s.run(`loadRun("${runId}")`);
   assert.ok(seenUrls.some((u) => u.includes("stream=STDOUT") && u.includes("tail=true")));
   assert.match(s.nodes.get("log-stdout").textContent, /LIVE_LINE_100/);
+});
+
+test("task cards render uniform equal-width boxes, idle status strip, and aligned log icon buttons", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const cssText = fs.readFileSync(path.join(__dirname, "../src/crawler_management/spiderpro/redesign.css"), "utf8");
+  assert.match(cssText, /\.tp-task-card-with-chk\s*\{[^}]*grid-template-columns:\s*24px\s+minmax\(0,\s*1fr\)\s+348px\s+396px/);
+  assert.match(cssText, /\.tp-crawl-progress-box\.is-idle/);
+
+  const s = setup(() => ({}));
+  const nowIso = new Date().toISOString();
+  s.run(`
+    tpTasksApiCache = [
+      {
+        id: "task-idle-never-ran", schedule_id: "task-idle-never-ran", is_schedule: true, template_id: "tpl-idle",
+        worker_id: "linux-worker-01", project_id: "proj-a", env_id: "env-a", description: "Idle task",
+        command: "python -u crawl_idle.py", trigger_kind: "CRON", cron_expr: "0 2 * * *", sched_rule: "Cron: 0 2 * * *",
+        active: true, is_running: false, has_error: false, last_run: null,
+      },
+      {
+        id: "task-active-running", schedule_id: "task-active-running", is_schedule: true, template_id: "tpl-act",
+        worker_id: "linux-worker-01", project_id: "proj-b", env_id: "env-b", description: "Running task",
+        command: "python -u crawl_active.py", backfill_command: "python -u crawl_active.py --resume", backfill_template_id: "tpl-act-bf",
+        trigger_kind: "CRON", cron_expr: "30 5 */3 * *", sched_rule: "Cron: 30 5 */3 * *",
+        active: true, is_running: true, active_run_id: "run-active-1", has_error: false,
+        last_run: {
+          run_id: "run-active-1", state: "RUNNING", created_at: ${JSON.stringify(nowIso)},
+          telemetry: { requests_succeeded: 120, requests_failed: 5, progress_current: 125, progress_total: 500, progress_pct: 25, stored_succeeded: 240 },
+        },
+      },
+    ];
+    tpPagerStates.tasks.page = 1;
+    renderTpTasksFromCache();
+  `);
+  const cards = s.nodes.get("tp-unified-tasks-list").children;
+  assert.equal(cards.length, 2);
+  const idleRaw = JSON.stringify(cards[0]);
+  const activeRaw = JSON.stringify(cards[1]);
+  assert.match(idleRaw, /tp-crawl-progress-box is-idle/);
+  assert.match(idleRaw, /今日待运行/);
+  assert.match(idleRaw, /暂无运行日志/);
+  assert.match(activeRaw, /tp-crawl-progress-box/);
+  assert.match(activeRaw, /采集进度 125\/500/);
+  assert.match(activeRaw, /查看运行日志/);
 });

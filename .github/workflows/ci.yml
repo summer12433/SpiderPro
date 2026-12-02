@@ -54,11 +54,14 @@ jobs:
               ("PRIVATE_KEY", re.compile(rb"-----BEGIN (?:EC |RSA |OPENSSH )?PRIVATE KEY-----")),
               ("INTERNAL_PROD_IP", re.compile(rb"\b10\.178\.121\.\d+\b")),
               ("INTERNAL_WIN_IP", re.compile(rb"\b10\.178\.128\.\d+\b")),
-              ("INTERNAL_BASTION_IP", re.compile(rb"\b10\.(?:177\.9|181\.126)\.\d+\b")),
+              ("INTERNAL_BASTION_IP", re.compile(rb"\b10\.(?:177\.9|181\.(?:124|126))\.\d+\b")),
+              ("LOCAL_CLUSTER_NODE", re.compile(rb"\b(?:linux-(?:207|211)|windows-(?:102|103|104))\b")),
+              ("LOCAL_BUSINESS_NAME", re.compile(rb"\b(?:google[_-]flights?|expedia[_-](?:off|activity|main)|hopegoo|world[_-]flights?)\b", re.I)),
           ]
+          guard_self = {"run_regressions.py", "tests/test_management_ui.py", ".github/workflows/ci.yml"}
           bad = []
           for p in pathlib.Path(".").rglob("*"):
-              if not p.is_file() or any(seg in {".git", "__pycache__"} for seg in p.parts):
+              if not p.is_file() or p.as_posix() in guard_self or any(seg in {".git", "__pycache__"} for seg in p.parts):
                   continue
               raw = p.read_bytes()
               for label, pat in pats:
@@ -109,6 +112,8 @@ jobs:
             *'"status"'*) ;;
             *) echo "ERROR: unexpected /healthz body: ${HEALTH_BODY}" >&2; exit 1 ;;
           esac
+          ROOT_CODE="$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:18446/)"
+          test "${ROOT_CODE}" = "302"
           UI_HTML="$(curl -skf https://127.0.0.1:18446/spiderpro)"
           case "${UI_HTML}" in
             *SpiderPro*) ;;

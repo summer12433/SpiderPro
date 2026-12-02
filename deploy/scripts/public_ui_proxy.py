@@ -313,6 +313,13 @@ class Handler(BaseHTTPRequestHandler):
         if require_auth and read == '/api/v1/users/bridge-resume':
             return self.send_error_code(403)
         if self.command == 'GET':
+            if read in ('/', '/spiderpro/'):
+                self.send_response(302)
+                self.send_header('Location', '/spiderpro')
+                self.send_header('Content-Length', '0')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
             if read == '/favicon.ico':
                 self.send_response(204)
                 self.send_header('Content-Length', '0')

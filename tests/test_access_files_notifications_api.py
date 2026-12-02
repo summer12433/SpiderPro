@@ -24,7 +24,7 @@ class InMemoryGovernanceService(ManagementService):
         tpl = TaskTemplate(
             template_id="crawl-tpl",
             project_version_id="real-crawl@" + "a" * 64,
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         super().__init__(lambda: None, (tpl,))
@@ -113,7 +113,7 @@ class InMemoryGovernanceService(ManagementService):
                         "created_at": now,
                         "finished_at": now,
                         "attempt_id": str(uuid4()),
-                        "worker_id": "linux-211",
+                        "worker_id": "linux-worker-01",
                         "exit_code": 0,
                         "failure_kind": None,
                     }

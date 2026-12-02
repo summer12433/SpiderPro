@@ -1,7 +1,7 @@
 """Daily automated PostgreSQL 17 backup, TOC verification, retention rotation,
 and SpiderPro BACKUP_MANIFEST checkpoint registration.
 
-Designed to run standalone via systemd timer on the Master host (linux-207)
+Designed to run standalone via systemd timer on the Master host
 without touching or restarting PostgreSQL, Redis, or business containers.
 Never writes credentials or tokens to stdout, stderr, or disk.
 """

@@ -49,14 +49,14 @@ def checked_path(value, *, directory=False):
 
 
 class ProjectStore:
-    def __init__(self, *, root, staging_root, helper_binary, helper_sha256, max_versions=100):
+    def __init__(self, *, root, staging_root, helper_binary, helper_sha256, max_versions=5000):
         try:
             self.root = checked_path(root, directory=True)
             self.staging = checked_path(staging_root, directory=True)
             self.helper = checked_path(helper_binary)
             self.expected_helper_sha256 = helper_sha256
             if (not isinstance(helper_sha256, str) or not SHA256.fullmatch(helper_sha256)
-                    or type(max_versions) is not int or not 1 <= max_versions <= 1000):
+                    or type(max_versions) is not int or not 1 <= max_versions <= 100000):
                 raise ManagementError("MANAGEMENT_PROJECT_CONFIG_INVALID", 503)
             if self.root == self.staging or self.root in self.staging.parents or self.staging in self.root.parents:
                 raise ManagementError("MANAGEMENT_PROJECT_CONFIG_INVALID", 503)
@@ -330,3 +330,18 @@ class ProjectStore:
         finally:
             if fd is not None:
                 os.close(fd)
+
+    def remove_ephemeral(self, digest: str) -> None:
+        """Best-effort cleanup of one-shot ephemeral probe archives/trees."""
+        import shutil
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            return
+        try:
+            arc = self.root / "archives" / (digest + ".zip")
+            if arc.is_file() and not arc.is_symlink():
+                arc.unlink(missing_ok=True)
+            ver_dir = self.root / "versions" / digest
+            if ver_dir.is_dir() and not ver_dir.is_symlink():
+                shutil.rmtree(ver_dir, ignore_errors=True)
+        except OSError:
+            pass

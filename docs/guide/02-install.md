@@ -19,7 +19,7 @@
 | 部署方式 | 适用场景 | 耗时 | 自动化程度 |
 | --- | --- | --- | --- |
 | **Docker Compose 一键部署** (`deploy/quickstart/`) | 新建测试/生产 Master、快速评估、标准化容器交付 | ~3 分钟 | 自动建库、执行迁移 `0001`–`0047`、建最小权限角色、签发自签名 PKI、启动全套 5 进程 |
-| **Linux 原生 systemd 部署** (`deploy/scripts/`) | 已有独立 PG17/Redis7 容器、需与既有企业 CA 或 systemd 定时灾备深度集成的宿主机 | ~15 分钟 | 配合 `master-infra.sh`、`start-master.sh`、`management_increment.py` 分阶段编排与热升级 |
+| **Linux 原生 systemd 部署** (`deploy/scripts/`) | 已有独立 PG17/Redis7 容器、需与既有企业 CA 或 systemd 定时灾备深度集成的宿主机 | ~15 分钟 | 配合 `master-infra.sh`、`start-master.sh`、`upgrade-master.sh` 分阶段编排与无损升级 |
 
 ---
 
@@ -123,7 +123,7 @@ REDIS_IMAGE=registry.example.internal/library/redis:7.4-alpine
   - `crawler-platform-master-gateway.service`（`127.0.0.1:18441`）
   - `crawler-platform-master-edge.service`（`<master-ip>:443`）
   - `crawler-platform-master-public-ui.service`（`0.0.0.0:18446`，支持 `toggle-public-ui-auth.sh enable|disable|status` 热切换强制登录）
-- **增量热升级**：使用 `deploy/scripts/management_increment.py --mode deploy`，升级前自动备份代码快照、校验 `0001`–`0047` 迁移并逐项回环验活。
+- **增量热升级**：使用 `deploy/scripts/upgrade-master.sh`（及 `upgrade-worker.sh`），升级前自动备份代码快照、校验 `0001`–`0047` 迁移并经 HTTPS `/healthz` 验活，异常自动回滚。
 
 ---
 

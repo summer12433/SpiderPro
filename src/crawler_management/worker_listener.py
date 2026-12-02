@@ -52,7 +52,7 @@ def build_worker_server(app, options):
             context.options |= ssl.OP_NO_TICKET
         config = uvicorn.Config(internal_only(app), host=host, port=port, http=protocol,
             ws="none", lifespan="off", proxy_headers=False, access_log=False,
-            server_header=False, date_header=False, log_level="warning", limit_concurrency=8,
+            server_header=False, date_header=False, log_level="warning", limit_concurrency=64,
             timeout_keep_alive=5, timeout_graceful_shutdown=10, h11_max_incomplete_event_size=8192)
         config.load()
         config.ssl = context

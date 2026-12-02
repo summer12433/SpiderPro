@@ -95,7 +95,7 @@ class InMemoryScheduleLedgerService(ManagementService):
         template = TaskTemplate(
             template_id="hello-v1",
             project_version_id="preinstalled-v1",
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         super().__init__(lambda: None, (template,))
@@ -130,7 +130,7 @@ class InMemoryScheduleLedgerService(ManagementService):
             elif "SELECT 1 FROM crawler.schedules WHERE schedule_id=" in s:
                 self._one = {"1": 1} if params[0] in self.svc.schedules_by_id else None
             elif "SELECT 1 FROM crawler.workers WHERE worker_id=" in s:
-                self._one = {"1": 1} if params[0] == "linux-211" else None
+                self._one = {"1": 1} if params[0] == "linux-worker-01" else None
             elif s.startswith("INSERT INTO crawler.schedules("):
                 (
                     schedule_id, template_id, project_version_id, worker_id, trigger_kind,
@@ -192,7 +192,7 @@ class InMemoryScheduleLedgerService(ManagementService):
                 row = self.svc.triggers_by_key.get((actor, key_hash))
                 self._one = dict(row) if row else None
             elif "FROM crawler.workers w JOIN crawler.worker_presence p" in s:
-                self._one = {"worker_id": params[0]} if params[0] == "linux-211" else None
+                self._one = {"worker_id": params[0]} if params[0] == "linux-worker-01" else None
             elif "FROM crawler.commit_dispatch_admission(" in s:
                 self._one = {"out_fencing_generation": 1}
             elif s.startswith("INSERT INTO crawler.schedule_triggers("):
@@ -265,7 +265,7 @@ class ScheduleAPIBoundaryTests(unittest.TestCase):
         res = self.client.post(
             "/api/v1/schedules",
             headers={**self.vw_headers, "Idempotency-Key": "k1"},
-            json={"schedule_id": "s1", "template_id": "hello-v1", "worker_id": "linux-211", "trigger_kind": "INTERVAL", "interval_seconds": 60},
+            json={"schedule_id": "s1", "template_id": "hello-v1", "worker_id": "linux-worker-01", "trigger_kind": "INTERVAL", "interval_seconds": 60},
         )
         self.assertEqual(res.status_code, 403)
         self.assertEqual(res.json(), {"code": "MANAGEMENT_FORBIDDEN"})
@@ -274,7 +274,7 @@ class ScheduleAPIBoundaryTests(unittest.TestCase):
         payload = {
             "schedule_id": "crawl-int-1",
             "template_id": "hello-v1",
-            "worker_id": "linux-211",
+            "worker_id": "linux-worker-01",
             "trigger_kind": "INTERVAL",
             "interval_seconds": 120,
             "timezone": "Asia/Shanghai",
@@ -351,7 +351,7 @@ class ScheduleAPIBoundaryTests(unittest.TestCase):
             json={
                 "schedule_id": "once-job",
                 "template_id": "hello-v1",
-                "worker_id": "linux-211",
+                "worker_id": "linux-worker-01",
                 "trigger_kind": "ONCE",
                 "once_at": "2026-11-05T10:00:00+08:00",
             },

@@ -641,7 +641,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
 
         svc.transaction = fake_tx
         res = svc.issue_worker_join_token(
-            "admin", "windows-102", "windows_exe", "windows",
+            "admin", "win-worker-01", "windows_exe", "windows",
             host_hint="192.0.2.102", key="k-reactivate-102",
             request_host="192.0.2.55:18446", request_proto="https",
         )
@@ -663,12 +663,12 @@ class AuditFixesRegressionTests(unittest.TestCase):
         # 1. delete_worker_node disables stale runtimes & clears stale env_excluded/envscan
         svc = object.__new__(ManagementService)
         svc._is_local_master_worker = lambda wid: False
-        svc.list_workers_overview = lambda: {"workers": [{"worker_id": "linux-211", "active_runs": 0}]}
+        svc.list_workers_overview = lambda: {"workers": [{"worker_id": "linux-worker-01", "active_runs": 0}]}
         svc.operations_audit = lambda *a, **kw: None
         svc.list_environments = lambda limit=100, include_deleted=False: {
             "runtimes": [
-                {"profile_id": "linux-211-miniconda-py313", "worker_id": "linux-211", "enabled": True, "python_path": "/root/miniconda3/bin/python"},
-                {"profile_id": "linux-211-nodejs-v18", "worker_id": "linux-211", "enabled": True, "node_path": "/root/.nvm/bin/node"},
+                {"profile_id": "linux-worker-01-miniconda-py313", "worker_id": "linux-worker-01", "enabled": True, "python_path": "/root/miniconda3/bin/python"},
+                {"profile_id": "linux-worker-01-nodejs-v18", "worker_id": "linux-worker-01", "enabled": True, "node_path": "/root/.nvm/bin/node"},
             ]
         }
         disabled_pids: list[str] = []
@@ -689,22 +689,22 @@ class AuditFixesRegressionTests(unittest.TestCase):
             yield _DelCur()
 
         svc.transaction = del_tx
-        del_res = svc.delete_worker_node("admin", "linux-211", key="k-del-211")
-        self.assertEqual(del_res["disabled_environments"], ["linux-211-miniconda-py313", "linux-211-nodejs-v18"])
-        self.assertIn("linux-211-miniconda-py313:False", disabled_pids)
-        self.assertIn(("node", "env_excluded:linux-211", "UPSERT"), lifecycle_ops)
-        self.assertIn(("node", "envscan:linux-211", "DELETE"), lifecycle_ops)
+        del_res = svc.delete_worker_node("admin", "linux-worker-01", key="k-del-211")
+        self.assertEqual(del_res["disabled_environments"], ["linux-worker-01-miniconda-py313", "linux-worker-01-nodejs-v18"])
+        self.assertIn("linux-worker-01-miniconda-py313:False", disabled_pids)
+        self.assertIn(("node", "env_excluded:linux-worker-01", "UPSERT"), lifecycle_ops)
+        self.assertIn(("node", "envscan:linux-worker-01", "DELETE"), lifecycle_ops)
 
-        # 2. Re-joining linux-211 as Docker with /usr/local/bin/python3 when linux-211-default-env is tombstoned (hidden in include_deleted=False)
+        # 2. Re-joining linux-worker-01 as Docker with /usr/local/bin/python3 when linux-worker-01-default-env is tombstoned (hidden in include_deleted=False)
         svc2 = object.__new__(ManagementService)
-        svc2._verify_worker_join_token = lambda wid, tok: {"worker_id": "linux-211", "deploy_mode": "docker", "actor_id": "admin"}
+        svc2._verify_worker_join_token = lambda wid, tok: {"worker_id": "linux-worker-01", "deploy_mode": "docker", "actor_id": "admin"}
         svc2.complete_worker_bootstrap = lambda *a, **kw: {"status": "BOOTSTRAP_TELEMETRY_RECORDED"}
         svc2._record_portable_heartbeat = lambda *a, **kw: None
         svc2._latest_entity_map = lambda et: {}
         svc2.record_entity_lifecycle = lambda *a, **kw: None
         svc2.list_environments = lambda limit=100, include_deleted=False: {
             "runtimes": (
-                [{"profile_id": "linux-211-default-env", "worker_id": "linux-211", "enabled": False, "python_path": "/usr/local/bin/python3"}]
+                [{"profile_id": "linux-worker-01-default-env", "worker_id": "linux-worker-01", "enabled": False, "python_path": "/usr/local/bin/python3"}]
                 if include_deleted else []
             )
         }
@@ -713,23 +713,23 @@ class AuditFixesRegressionTests(unittest.TestCase):
             (pid, (python or {}).get("path"), (node or {}).get("path"))
         )
         jres = svc2.join_worker_with_token(
-            "linux-211", "tpjoin_" + "x" * 32, "11111111-1111-4111-8111-111111111111", "a" * 64,
+            "linux-worker-01", "tpjoin_" + "x" * 32, "11111111-1111-4111-8111-111111111111", "a" * 64,
             "linux", "docker-host", python_version="3.11.9", python_path="/usr/local/bin/python3",
             node_version="20.20.2", node_path="/usr/bin/node", key="k-join-211-docker",
         )
-        self.assertEqual(jres["default_env"], "linux-211-docker-py311")
-        self.assertIn(("linux-211-docker-py311", "/usr/local/bin/python3", None), created_profiles)
-        self.assertIn(("linux-211-nodejs-v20", None, "/usr/bin/node"), created_profiles)
+        self.assertEqual(jres["default_env"], "linux-worker-01-docker-py311")
+        self.assertIn(("linux-worker-01-docker-py311", "/usr/local/bin/python3", None), created_profiles)
+        self.assertIn(("linux-worker-01-nodejs-v20", None, "/usr/bin/node"), created_profiles)
 
     def test_disabled_unbound_system_env_deletable_and_compound_pip_spec_db_safe(self):
         # 1. Active /usr/bin/python3 stays protected; disabled + 0 tasks is deletable; disabled + bound tasks stays protected
         svc = object.__new__(ManagementService)
         svc._is_local_master_worker = lambda wid: False
-        prot_active, _ = svc._evaluate_runtime_protection("linux-211", "/usr/bin/python3", None, 0, enabled=True)
+        prot_active, _ = svc._evaluate_runtime_protection("linux-worker-01", "/usr/bin/python3", None, 0, enabled=True)
         self.assertTrue(prot_active)
-        prot_dis_unbound, _ = svc._evaluate_runtime_protection("linux-211", "/usr/bin/python3", None, 0, enabled=False)
+        prot_dis_unbound, _ = svc._evaluate_runtime_protection("linux-worker-01", "/usr/bin/python3", None, 0, enabled=False)
         self.assertFalse(prot_dis_unbound)
-        prot_dis_bound, reason_bound = svc._evaluate_runtime_protection("linux-211", "/root/miniconda3/bin/python", None, 4, enabled=False)
+        prot_dis_bound, reason_bound = svc._evaluate_runtime_protection("linux-worker-01", "/root/miniconda3/bin/python", None, 4, enabled=False)
         self.assertTrue(prot_dis_bound)
         self.assertIn("4", reason_bound)
 
@@ -739,15 +739,15 @@ class AuditFixesRegressionTests(unittest.TestCase):
         deleted_rows: list[str] = []
         svc._compute_env_active_task_count = lambda pid: 0
         svc.list_distributed_environments = lambda: {"environments": [
-            {"profile_id": "linux-211-py310", "worker_id": "linux-211", "python_path": "/usr/bin/python3", "enabled": False, "task_count": 0},
+            {"profile_id": "linux-worker-01-py310", "worker_id": "linux-worker-01", "python_path": "/usr/bin/python3", "enabled": False, "task_count": 0},
         ]}
         svc.list_environments = lambda limit=100, include_deleted=False: {"runtimes": [
-            {"profile_id": "linux-211-py310", "worker_id": "linux-211", "python_path": "/usr/bin/python3", "enabled": False},
-            {"profile_id": "linux-211-py311", "worker_id": "linux-211", "python_path": "/usr/bin/python3", "enabled": True},
+            {"profile_id": "linux-worker-01-py310", "worker_id": "linux-worker-01", "python_path": "/usr/bin/python3", "enabled": False},
+            {"profile_id": "linux-worker-01-py311", "worker_id": "linux-worker-01", "python_path": "/usr/bin/python3", "enabled": True},
         ]}
         svc._exclude_worker_runtime_path = lambda actor, wid, exe, *, key: excluded.append(exe)
         svc.set_runtime_profile_state = lambda actor, pid, en, key: disabled_calls.append(f"{pid}:{en}")
-        svc._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "linux-211", "python_path": "/usr/bin/python3", "enabled": False}
+        svc._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "linux-worker-01", "python_path": "/usr/bin/python3", "enabled": False}
 
         class _AdmCur:
             def execute(self, sql, params=None):
@@ -763,16 +763,16 @@ class AuditFixesRegressionTests(unittest.TestCase):
         svc.transaction = adm_tx
         res_del = svc._execute_true_runtime_uninstall(
             "admin",
-            profile_id="linux-211-py310",
-            worker_id="linux-211",
+            profile_id="linux-worker-01-py310",
+            worker_id="linux-worker-01",
             python_path="/usr/bin/python3",
             python_version="3.10.12",
             enabled=False,
             key="k-del-disabled-sys-1",
         )
         self.assertFalse(res_del["physical_removed"])
-        self.assertEqual(res_del["removed_profiles"], ["linux-211-py310"])
-        self.assertEqual(deleted_rows, ["linux-211-py310"])
+        self.assertEqual(res_del["removed_profiles"], ["linux-worker-01-py310"])
+        self.assertEqual(deleted_rows, ["linux-worker-01-py310"])
         self.assertEqual(excluded, [])
 
         # 3. Compound PEP 440 pip version ranges normalize to DB-valid version_spec while preserving full spec for pip
@@ -786,7 +786,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
         inserted_vers: list[tuple[str, str]] = []
         svc3 = object.__new__(ManagementService)
         svc3._default_mirror_url = lambda eco: "https://pypi.tuna.tsinghua.edu.cn/simple/"
-        svc3._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "linux-211", "python_path": "/data/envs/gf/bin/python"}
+        svc3._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "linux-worker-01", "python_path": "/data/envs/gf/bin/python"}
         svc3._exec_runtime_package_op = lambda actor, rt, eco, argv, *, key: (pip_invoked.append(list(argv)) or {"executed": True, "execution_mode": "agent_realtime", "exit_code": 0, "output": "Successfully installed"})
         svc3._cache_pop = lambda *a, **kw: None
         svc3.list_runtime_packages = lambda pid: {"profile_id": pid, "packages": []}
@@ -841,14 +841,14 @@ class AuditFixesRegressionTests(unittest.TestCase):
         svc = object.__new__(ManagementService)
         svc.projects = object()
         svc.deployments = object()
-        svc._default_worker_id = lambda: "linux-207"
-        svc._is_local_master_worker = lambda wid: wid == "linux-207"
+        svc._default_worker_id = lambda: "master-node-01"
+        svc._is_local_master_worker = lambda wid: wid == "master-node-01"
         svc._active_global_env_map = lambda: {"GLOBAL_TOKEN": "tok1"}
         svc.list_environments = lambda limit=100: {"runtimes": [
             {
-                "profile_id": "google-flights-py311",
-                "worker_id": "linux-211",
-                "python_path": "/data/envs/google-flights-py311/bin/python",
+                "profile_id": "news-crawler-py311",
+                "worker_id": "linux-worker-01",
+                "python_path": "/data/envs/news-crawler-py311/bin/python",
                 "node_path": "/usr/bin/node",
                 "enabled": True,
             }
@@ -862,28 +862,28 @@ class AuditFixesRegressionTests(unittest.TestCase):
                 "exit_code": 0,
                 "stdout": "REMOTE_211_CURL_CFFI_OK\n",
                 "stderr": "",
-                "interpreter": "/data/envs/google-flights-py311/bin/python",
+                "interpreter": "/data/envs/news-crawler-py311/bin/python",
                 "duration_ms": 88,
             }
 
         svc._run_remote_agent_env_discovery = fake_remote_probe
         res_dbg = svc.debug_run_inline_script(
-            "admin", "google-flights-py311",
+            "admin", "news-crawler-py311",
             filename="check_env.py",
             code_text="import curl_cffi; print('REMOTE_211_CURL_CFFI_OK')\n",
         )
         self.assertTrue(res_dbg["ok"])
         self.assertEqual(res_dbg["execution_location"], "remote_worker")
-        self.assertEqual(res_dbg["worker_id"], "linux-211")
-        self.assertEqual(res_dbg["interpreter"], "/data/envs/google-flights-py311/bin/python")
+        self.assertEqual(res_dbg["worker_id"], "linux-worker-01")
+        self.assertEqual(res_dbg["interpreter"], "/data/envs/news-crawler-py311/bin/python")
         self.assertIn("REMOTE_211_CURL_CFFI_OK", res_dbg["stdout"])
         self.assertEqual(len(captured_remote), 1)
-        self.assertEqual(captured_remote[0]["wid"], "linux-211")
+        self.assertEqual(captured_remote[0]["wid"], "linux-worker-01")
 
         # 3. sync_environment_to_nodes skips 'removed' packages and avoids double == operators
         svc_sync = object.__new__(ManagementService)
         svc_sync._fetch_runtime = lambda cur, pid: {
-            "profile_id": pid, "worker_id": "linux-211",
+            "profile_id": pid, "worker_id": "linux-worker-01",
             "python_path": "/data/envs/gf/bin/python", "python_version": "3.11.12",
             "node_path": None, "node_version": None,
         }
@@ -907,7 +907,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
             return {"created": [], "count": 0, "physical_provisioned": True}
 
         svc_sync.create_distributed_environment = fake_create_dist
-        svc_sync.sync_environment_to_nodes("admin", "gf-py311", ["windows-102"], key="k-sync-1")
+        svc_sync.sync_environment_to_nodes("admin", "gf-py311", ["win-worker-01"], key="k-sync-1")
         self.assertNotIn("oldpkg", captured_dist["pip_packages_spec"])
         self.assertIn("curl_cffi==0.17.0", captured_dist["pip_packages_spec"])
         self.assertIn("feapder>=1.9.3,<2", captured_dist["pip_packages_spec"])
@@ -918,8 +918,8 @@ class AuditFixesRegressionTests(unittest.TestCase):
         svc_off._is_local_master_worker = lambda wid: False
         svc_off._default_mirror_url = lambda eco: "https://pypi.tuna.tsinghua.edu.cn/simple/"
         svc_off._fetch_runtime = lambda cur, pid: {
-            "profile_id": pid, "worker_id": "windows-102",
-            "python_path": r"C:\CrawlerWorker-windows-102\envs\demo\Scripts\python.exe",
+            "profile_id": pid, "worker_id": "win-worker-01",
+            "python_path": r"C:\CrawlerWorker-win-worker-01\envs\demo\Scripts\python.exe",
             "enabled": True,
         }
         svc_off._cache_pop = lambda *a, **kw: None
@@ -943,14 +943,14 @@ class AuditFixesRegressionTests(unittest.TestCase):
         )
         fake_whl = b"PK\x03\x04fake-private-wheel-payload" * 120
         off_res = svc_off.manage_env_admin_or_offline(
-            "admin", "win102-env", "OFFLINE_PKG",
+            "admin", "win01-env", "OFFLINE_PKG",
             offline_filename="internal_sdk-2.4.1-py3-none-any.whl",
             offline_content_b64=base64.b64encode(fake_whl).decode("ascii"),
             key="k-offpkg-1",
         )
         self.assertEqual(off_res["offline_sha256"], digest(fake_whl))
         self.assertEqual(len(off_remote_calls), 1)
-        self.assertEqual(off_remote_calls[0]["wid"], "windows-102")
+        self.assertEqual(off_remote_calls[0]["wid"], "win-worker-01")
         self.assertIn("internal_sdk-2.4.1-py3-none-any.whl", off_remote_calls[0]["extra_files"])
         self.assertEqual(off_db_inserts, [("internal_sdk", "2.4.1")])
 
@@ -980,6 +980,57 @@ class AuditFixesRegressionTests(unittest.TestCase):
         standalone_sp = CODE / "deploy" / "docker-worker" / "sp_discover.py"
         self.assertTrue(standalone_sp.is_file())
         self.assertEqual(standalone_sp.read_text(encoding="utf-8"), _NODE_ENV_DISCOVERY_SCRIPT)
+
+    def test_v1015_project_quota_ephemeral_cleanup_and_portable_hb_eviction(self):
+        import tempfile
+        from crawler_management.projects import ProjectStore
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            base = Path(tmpd)
+            root_d = base / "projects"
+            stage_d = base / "staging"
+            helper_f = base / "helper.bin"
+            root_d.mkdir()
+            stage_d.mkdir()
+            helper_f.write_bytes(b"helper-v1015")
+            with patch.object(ProjectStore, "_call", return_value={"root_verified": True}):
+                store = ProjectStore(
+                    root=root_d,
+                    staging_root=stage_d,
+                    helper_binary=helper_f,
+                    helper_sha256=digest(b"helper-v1015"),
+                )
+            self.assertEqual(store.max_versions, 5000)
+            eph_sha = "e" * 64
+            (root_d / "archives").mkdir()
+            (root_d / "versions" / eph_sha).mkdir(parents=True)
+            (root_d / "archives" / f"{eph_sha}.zip").write_bytes(b"ephemeral-zip")
+            (root_d / "versions" / eph_sha / "manifest.json").write_text("{}", encoding="utf-8")
+            store.remove_ephemeral(eph_sha)
+            self.assertFalse((root_d / "archives" / f"{eph_sha}.zip").exists())
+            self.assertFalse((root_d / "versions" / eph_sha).exists())
+
+        # Portable heartbeat cache is bounded and immediately evicted on node DELETE
+        svc = object.__new__(ManagementService)
+        svc.record_entity_lifecycle = lambda *a, **kw: None
+        svc._record_portable_heartbeat("ephemeral-node-01", "docker")
+        self.assertIn("ephemeral-node-01", svc._portable_heartbeats)
+        del svc.record_entity_lifecycle
+
+        class _DelCur:
+            def execute(self, sql, params=None):
+                pass
+            def fetchone(self):
+                return None
+
+        @contextmanager
+        def del_tx():
+            yield _DelCur()
+
+        svc.transaction = del_tx
+        svc._cache_pop = lambda *a, **kw: None
+        svc.record_entity_lifecycle("admin", "node", "heartbeat:ephemeral-node-01", "DELETE", {}, key="k-del-hb-1")
+        self.assertNotIn("ephemeral-node-01", svc._portable_heartbeats)
 
 
 if __name__ == "__main__":

@@ -62,7 +62,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
 
     def test_upsert_taskpyro_task_once_edit_revision_timeout_and_no_fallback(self):
         dummy_tpl = TaskTemplate(
-            "seed-tpl", "seed@" + ("0" * 64), ("linux-207",),
+            "seed-tpl", "seed@" + ("0" * 64), ("master-node-01",),
             {"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         svc = ManagementService(lambda: None, (dummy_tpl,))
@@ -71,7 +71,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         paused_scheds = []
         recorded_meta = {}
 
-        svc.resolve_task_worker_strategy = lambda token, preferred_env_id="": ("linux-207", "SPECIFIC")
+        svc.resolve_task_worker_strategy = lambda token, preferred_env_id="": ("master-node-01", "SPECIFIC")
         svc.list_project_versions = lambda pid: {"versions": [{"project_version_id": f"{pid}@{'a'*64}", "archive_sha256": "a" * 64}]}
         svc.list_project_files = lambda pid, sha: {"files": [{"path": "spider.py"}]}
         svc.list_template_catalog = lambda limit=100: {"templates": created_tpls}
@@ -81,7 +81,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         def fake_create_tpl(actor, tid, pvid, rpid, script, *, script_args=None, workdir=".", timeout_sec=120, enabled=True, key=""):
             tpl = {
                 "template_id": tid, "project_version_id": pvid, "runtime_profile_id": rpid,
-                "worker_ids": ["linux-207"], "script_path": script, "script_args": list(script_args or []),
+                "worker_ids": ["master-node-01"], "script_path": script, "script_args": list(script_args or []),
                 "timeout_sec": timeout_sec,
             }
             created_tpls.append(tpl)
@@ -117,7 +117,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             "admin", "once-job",
             command="python spider.py --target eu --limit 50",
             trigger_kind="ONCE", once_at="2027-01-15T09:30:00+08:00",
-            worker_id="linux-207", project_id="demo-proj", env_id="linux-207-py310",
+            worker_id="master-node-01", project_id="demo-proj", env_id="master-node-01-py310",
             timeout_sec=1800, key="k-once-1",
         )
         self.assertEqual(r1["script_args"], ["--target", "eu", "--limit", "50"])
@@ -132,7 +132,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             "admin", "once-job",
             command="python spider.py --target us",
             trigger_kind="CRON", cron_expr="*/15 * * * *",
-            worker_id="linux-207", project_id="demo-proj", env_id="linux-207-py310",
+            worker_id="master-node-01", project_id="demo-proj", env_id="master-node-01-py310",
             timeout_sec=1200, is_edit=True, key="k-edit-2",
         )
         self.assertEqual(paused_scheds[0], ("once-job", False))
@@ -149,8 +149,8 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             svc.upsert_taskpyro_task(
                 "admin", "bad-job",
                 command="python missing.py",
-                trigger_kind="INTERVAL", worker_id="linux-207",
-                project_id="demo-proj", env_id="linux-207-py310", key="k-bad-3",
+                trigger_kind="INTERVAL", worker_id="master-node-01",
+                project_id="demo-proj", env_id="master-node-01-py310", key="k-bad-3",
             )
         self.assertEqual(cm.exception.code, "MANAGEMENT_TEMPLATE_SCRIPT_NOT_IN_VERSION")
 
@@ -197,8 +197,8 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             "project_id": "demo", "archive_sha256": "b" * 64, "deployed_workers": 0,
         }
         svc.list_workers.return_value = [
-            {"worker_id": "linux-207", "online": True},
-            {"worker_id": "linux-211", "online": True},
+            {"worker_id": "master-node-01", "online": True},
+            {"worker_id": "linux-worker-01", "online": True},
             {"worker_id": "win-off", "online": False},
         ]
         ledger = MagicMock()
@@ -215,7 +215,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["deployed_workers"], 2)
-        self.assertEqual([x[0] for x in issued], ["linux-207", "linux-211"])
+        self.assertEqual([x[0] for x in issued], ["master-node-01", "linux-worker-01"])
 
     def test_streamlined_rbac_allows_non_admin_user_on_merged_routes(self):
         svc = MagicMock()
@@ -287,19 +287,19 @@ class ProductionHardeningFixesTest(unittest.TestCase):
 
     def test_list_taskpyro_tasks_isolates_sibling_tasks_sharing_same_project(self):
         dummy_tpl = TaskTemplate(
-            "seed-tpl", "seed@" + ("0" * 64), ("linux-207",),
+            "seed-tpl", "seed@" + ("0" * 64), ("master-node-01",),
             {"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         svc = ManagementService(lambda: None, (dummy_tpl,))
         svc.list_schedules = lambda limit=100: {"schedules": []}
         svc.list_environments = lambda limit=100: {"runtimes": []}
         svc.list_runs = lambda limit=80: [
-            {"run_id": "11111111-1111-4111-8111-111111111111", "worker_id": "linux-207", "project_version_id": "shared@" + ("a" * 64), "state": "SUCCEEDED"},
+            {"run_id": "11111111-1111-4111-8111-111111111111", "worker_id": "master-node-01", "project_version_id": "shared@" + ("a" * 64), "state": "SUCCEEDED"},
         ]
         svc._resolve_runs_ownership = lambda runs: ({}, {"11111111-1111-4111-8111-111111111111": "tpl-task-a"})
         svc._latest_entity_map = lambda et: {
-            "task-a": {"action": "UPSERT", "payload": {"template_id": "tpl-task-a", "worker_id": "linux-207", "project_id": "shared", "env_id": "linux-207-py310", "trigger_kind": "IMMEDIATE"}},
-            "task-b": {"action": "UPSERT", "payload": {"template_id": "tpl-task-b", "worker_id": "linux-207", "project_id": "shared", "env_id": "linux-207-py310", "trigger_kind": "CRON"}},
+            "task-a": {"action": "UPSERT", "payload": {"template_id": "tpl-task-a", "worker_id": "master-node-01", "project_id": "shared", "env_id": "master-node-01-py310", "trigger_kind": "IMMEDIATE"}},
+            "task-b": {"action": "UPSERT", "payload": {"template_id": "tpl-task-b", "worker_id": "master-node-01", "project_id": "shared", "env_id": "master-node-01-py310", "trigger_kind": "CRON"}},
         } if et == "task" else {}
         tasks = {t["id"]: t for t in svc.list_taskpyro_tasks()["tasks"]}
         self.assertIsNotNone(tasks["task-a"]["last_run"])
@@ -308,25 +308,25 @@ class ProductionHardeningFixesTest(unittest.TestCase):
 
     def test_probe_live_pip_packages_reads_real_local_interpreter_and_caches(self):
         dummy_tpl = TaskTemplate(
-            "seed-tpl", "seed@" + ("0" * 64), ("linux-207",),
+            "seed-tpl", "seed@" + ("0" * 64), ("master-node-01",),
             {"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         svc = ManagementService(lambda: None, (dummy_tpl,))
         svc._is_local_master_worker = lambda wid: True
-        pkgs = svc._probe_live_pip_packages("local-test-env", {"worker_id": "linux-207", "python_path": sys.executable, "created_at": None})
+        pkgs = svc._probe_live_pip_packages("local-test-env", {"worker_id": "master-node-01", "python_path": sys.executable, "created_at": None})
         names = {p["name"].lower() for p in pkgs}
         self.assertIn("fastapi", names)
         self.assertIn("pip:local-test-env", svc._live_pkg_cache)
 
     def test_remote_worker_live_pip_packages_parses_scan_lists(self):
         dummy_tpl = TaskTemplate(
-            "seed-tpl", "seed@" + ("0" * 64), ("linux-211",),
+            "seed-tpl", "seed@" + ("0" * 64), ("linux-worker-01",),
             {"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         svc = ManagementService(lambda: None, (dummy_tpl,))
         svc._is_local_master_worker = lambda wid: False
         svc._latest_entity_map = lambda etype: {
-            "envscan:linux-211": {
+            "envscan:linux-worker-01": {
                 "action": "UPSERT",
                 "updated_at": "2026-11-26T02:00:00+00:00",
                 "payload": {
@@ -341,8 +341,8 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             }
         }
         pkgs = svc._probe_live_pip_packages(
-            "linux-211-miniconda-py313",
-            {"worker_id": "linux-211", "python_path": "/root/miniconda3/bin/python", "created_at": None},
+            "linux-worker-01-miniconda-py313",
+            {"worker_id": "linux-worker-01", "python_path": "/root/miniconda3/bin/python", "created_at": None},
         )
         by_name = {p["name"].lower(): p["version"] for p in pkgs}
         self.assertEqual(by_name.get("requests"), "2.32.3")
@@ -353,7 +353,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         import contextlib
 
         dummy_tpl = TaskTemplate(
-            "seed-tpl", "seed@" + ("0" * 64), ("linux-207",),
+            "seed-tpl", "seed@" + ("0" * 64), ("master-node-01",),
             {"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         svc = ManagementService(lambda: None, (dummy_tpl,))
@@ -430,7 +430,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                     "run_id": "0f7da252-e89a-4968-bf18-4eeb49f8ec49",
                     "attempt_id": "1da13a9e-7850-4131-9137-54bb6caaf6fa",
                     "dispatch_id": "2cb43ff0-ac9f-411b-a2e7-21139f179aeb",
-                    "worker_id": "linux-211",
+                    "worker_id": "linux-worker-01",
                     "lease_expires_at": "2026-11-26T03:13:12Z",
                 }]
             def fetchone(self):
@@ -610,31 +610,31 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                 self._step += 1
             def fetchall(self):
                 if self._step == 1:
-                    return [{"worker_id": "linux-211", "status": "ACTIVE", "online": True}]
+                    return [{"worker_id": "linux-worker-01", "status": "ACTIVE", "online": True}]
                 if self._step == 2:
                     return [
                         # Multi-record NA crawler run: 84 ok / 36 fail routes, 216 flights
                         {"run_id": "r-na", "project_version_id": "demo-spider-a@" + ("a" * 64), "state": "SUCCEEDED",
                          "created_at": now - timedelta(seconds=40), "finished_at": now,
-                         "is_backlog": False, "attempt_id": "a1", "worker_id": "linux-211",
+                         "is_backlog": False, "attempt_id": "a1", "worker_id": "linux-worker-01",
                          "started_at": now - timedelta(seconds=39), "exit_code": 0, "failure_kind": None},
                         # LOST interrupted run (50 min reconciliation delay + partial failures must not pollute!)
                         {"run_id": "r-lost", "project_version_id": "demo-spider-b@" + ("b" * 64), "state": "LOST",
                          "created_at": now - timedelta(minutes=50), "finished_at": now,
-                         "is_backlog": False, "attempt_id": "a2", "worker_id": "linux-211",
+                         "is_backlog": False, "attempt_id": "a2", "worker_id": "linux-worker-01",
                          "started_at": now - timedelta(minutes=50), "exit_code": None, "failure_kind": "WORKER_LOST"},
                         # Non-structured project: 2 SUCCEEDED + 1 FAILED => must be 66.7%, NOT 0%
                         {"run_id": "r-p1", "project_version_id": "smoke-p@" + ("c" * 64), "state": "SUCCEEDED",
                          "created_at": now - timedelta(seconds=10), "finished_at": now - timedelta(seconds=8),
-                         "is_backlog": False, "attempt_id": "a3", "worker_id": "linux-211",
+                         "is_backlog": False, "attempt_id": "a3", "worker_id": "linux-worker-01",
                          "started_at": now - timedelta(seconds=10), "exit_code": 0, "failure_kind": None},
                         {"run_id": "r-p2", "project_version_id": "smoke-p@" + ("c" * 64), "state": "SUCCEEDED",
                          "created_at": now - timedelta(seconds=8), "finished_at": now - timedelta(seconds=6),
-                         "is_backlog": False, "attempt_id": "a4", "worker_id": "linux-211",
+                         "is_backlog": False, "attempt_id": "a4", "worker_id": "linux-worker-01",
                          "started_at": now - timedelta(seconds=8), "exit_code": 0, "failure_kind": None},
                         {"run_id": "r-p3", "project_version_id": "smoke-p@" + ("c" * 64), "state": "FAILED",
                          "created_at": now - timedelta(seconds=6), "finished_at": now - timedelta(seconds=4),
-                         "is_backlog": False, "attempt_id": "a5", "worker_id": "linux-211",
+                         "is_backlog": False, "attempt_id": "a5", "worker_id": "linux-worker-01",
                          "started_at": now - timedelta(seconds=6), "exit_code": 1, "failure_kind": "EXECUTION_FAILURE"},
                     ]
                 if self._step == 3:
@@ -836,7 +836,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                     self._one = {
                         "run_id": run_id, "project_version_id": "demo-spider-a@" + "a" * 64,
                         "state": "FAILED", "created_at": None, "finished_at": None,
-                        "attempt_id": "att-1", "worker_id": "linux-211", "exit_code": 1, "failure_kind": "EXECUTION_FAILURE",
+                        "attempt_id": "att-1", "worker_id": "linux-worker-01", "exit_code": 1, "failure_kind": "EXECUTION_FAILURE",
                     }
                 elif "COUNT(*) AS rec_cnt" in s:
                     self._all = [{"run_id": run_id, "rec_cnt": len(all_chunks), "max_seq": 224}]
@@ -894,8 +894,8 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         svc.list_environments = lambda limit=100, include_deleted=False: (
             calls.__setitem__("list_env", calls["list_env"] + 1) or {
                 "runtimes": [
-                    {"profile_id": "py-env", "worker_id": "linux-211", "python_path": "/data/envs/a/bin/python", "python_version": "3.13.9", "node_path": None, "node_version": None, "enabled": True, "created_at": "2026-11-26T00:00:00Z"},
-                    {"profile_id": "nd-env", "worker_id": "linux-207", "python_path": None, "python_version": None, "node_path": "/opt/node/bin/node", "node_version": "18.20.7", "enabled": True, "created_at": "2026-11-26T00:00:00Z"},
+                    {"profile_id": "py-env", "worker_id": "linux-worker-01", "python_path": "/data/envs/a/bin/python", "python_version": "3.13.9", "node_path": None, "node_version": None, "enabled": True, "created_at": "2026-11-26T00:00:00Z"},
+                    {"profile_id": "nd-env", "worker_id": "master-node-01", "python_path": None, "python_version": None, "node_path": "/opt/node/bin/node", "node_version": "18.20.7", "enabled": True, "created_at": "2026-11-26T00:00:00Z"},
                 ],
             }
         )
@@ -906,7 +906,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         svc._latest_entity_map = lambda et: (calls.__setitem__("node_map", calls["node_map"] + (1 if et == "node" else 0)) or {})
         svc._probe_live_pip_packages = lambda pid, rt, node_ent_map=None: calls["pip_probe"].append(pid) or []
         svc._probe_live_npm_packages = lambda pid, rt: calls["npm_probe"].append(pid) or []
-        svc._is_local_master_worker = lambda wid, *a, **k: wid == "linux-207"
+        svc._is_local_master_worker = lambda wid, *a, **k: wid == "master-node-01"
         svc.list_runtime_packages = lambda pid: (_ for _ in ()).throw(AssertionError("N+1 list_runtime_packages must not be called"))
         svc.list_runtime_npm_packages = lambda pid: (_ for _ in ()).throw(AssertionError("N+1 list_runtime_npm_packages must not be called"))
 
@@ -945,7 +945,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             svc_mod.os.environ["SPIDERPRO_PROMETHEUS_URL"] = "http://127.0.0.1:9090"
             urllib.request.build_opener = lambda *a, **k: _FakeOpener()
             svc_mod._sample_prometheus_workers_live(
-                [{"worker_id": "linux-207", "ips": {"192.0.2.10"}, "hostnames": {"linux-207"}, "is_local_master": True, "os": "linux"}],
+                [{"worker_id": "master-node-01", "ips": {"192.0.2.10"}, "hostnames": {"master-node-01"}, "is_local_master": True, "os": "linux"}],
                 force_fresh=True,
             )
         finally:
@@ -990,7 +990,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                     elif "FROM crawler.alert_events e" in s:
                         self._one = None
                     elif "FROM crawler.runs r LEFT JOIN crawler.run_attempts a" in s:
-                        self._all = [{"run_id": run_id, "worker_id": "linux-211"}]
+                        self._all = [{"run_id": run_id, "worker_id": "linux-worker-01"}]
                     elif "COUNT(*) AS rec_cnt" in s:
                         self._all = [{"run_id": run_id, "rec_cnt": 1, "max_seq": 0}]
                     elif "FROM crawler.stream_records" in s:
@@ -1073,7 +1073,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             "alert_id": "a1", "rule_id": "prod-gf-high-tech-fail", "rule_name": "高技术异常率",
             "condition_kind": "RUN_HIGH_TECH_FAIL_RATE", "status": "FIRING", "severity": "CRITICAL",
             "observed_value": 25, "threshold": 5, "summary": "观测值 25% / 阈值 5% -> FIRING",
-            "sample_run_id": "00000000-0000-4000-8000-000000000111", "sample_worker_id": "linux-211",
+            "sample_run_id": "00000000-0000-4000-8000-000000000111", "sample_worker_id": "linux-worker-01",
         }
         # 1st FIRING -> pushes immediately
         c1 = svc._patrol_dispatch_rule_alerts("patrol-daemon", "k-1", [fire_ev])
@@ -1109,7 +1109,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             "notification_config": {
                 "alert_patrol:cursor": {
                     "action": "UPSERT",
-                    "payload": {"initialized": True, "notified_run_ids": [], "offline_workers": ["linux-211"]},
+                    "payload": {"initialized": True, "notified_run_ids": [], "offline_workers": ["linux-worker-01"]},
                 }
             }
         }
@@ -1133,13 +1133,13 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         )
         svc._deleted_worker_ids = lambda: set()
         svc.list_workers = lambda: [
-            {"worker_id": "linux-207", "online": True},
-            {"worker_id": "linux-211", "online": True},  # recovered!
+            {"worker_id": "master-node-01", "online": True},
+            {"worker_id": "linux-worker-01", "online": True},  # recovered!
         ]
         svc.list_runs = lambda lim=40: [
-            {"run_id": "r-probe", "state": "FAILED", "worker_id": "linux-207", "project_version_id": "sp-node-env-probe@aaa"},
-            {"run_id": "r-healthy", "state": "FAILED", "worker_id": "linux-211", "project_version_id": "demo-spider-a@bbb"},
-            {"run_id": "r-broken", "state": "FAILED", "worker_id": "linux-207", "project_version_id": "demo-spider-a@bbb"},
+            {"run_id": "r-probe", "state": "FAILED", "worker_id": "master-node-01", "project_version_id": "sp-node-env-probe@aaa"},
+            {"run_id": "r-healthy", "state": "FAILED", "worker_id": "linux-worker-01", "project_version_id": "demo-spider-a@bbb"},
+            {"run_id": "r-broken", "state": "FAILED", "worker_id": "master-node-01", "project_version_id": "demo-spider-a@bbb"},
         ]
         svc._get_runs_telemetry_cached = lambda cur, ids, include_stderr=True: {
             "r-healthy": {
@@ -1163,7 +1163,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         self.assertIn("任务执行失败", dispatched[0][0])
         self.assertIn("健康率 15.00%", dispatched[0][1])
         self.assertIn("proxy 502", dispatched[0][1])
-        self.assertIn("节点恢复在线: linux-211", dispatched[1][0])
+        self.assertIn("节点恢复在线: linux-worker-01", dispatched[1][0])
         hist = store["notification_config"]["alert_history"]["payload"]["events"]
         statuses = {e["event_kind"]: e["status"] for e in hist}
         self.assertEqual(statuses.get("失败告警已降噪"), "SUPPRESSED")
@@ -1185,7 +1185,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                         "template_id": "tpl-demo-spider-a",
                         "backfill_template_id": "tpl-demo-spider-a-bf",
                         "active_schedule_id": "demo-spider-a",
-                        "worker_id": "linux-211",
+                        "worker_id": "linux-worker-01",
                         "backfill_configured_at": (now - timedelta(hours=1)).isoformat(),
                     },
                 }
@@ -1257,7 +1257,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         # Normal 62% -> silent
         c0 = svc._patrol_check_disk_watermarks(
             "patrol-daemon", "k-d0",
-            workers_overview=[{"worker_id": "linux-211", "telemetry": {"disk_percent": 62.0, "disk_used_gb": 62, "disk_total_gb": 100}}],
+            workers_overview=[{"worker_id": "linux-worker-01", "telemetry": {"disk_percent": 62.0, "disk_used_gb": 62, "disk_total_gb": 100}}],
         )
         self.assertEqual(c0, 0)
         self.assertEqual(len(dispatched), 0)
@@ -1265,7 +1265,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         # 87.5% -> WARNING push
         c1 = svc._patrol_check_disk_watermarks(
             "patrol-daemon", "k-d1",
-            workers_overview=[{"worker_id": "linux-211", "telemetry": {"disk_percent": 87.5, "disk_used_gb": 87.5, "disk_total_gb": 100}}],
+            workers_overview=[{"worker_id": "linux-worker-01", "telemetry": {"disk_percent": 87.5, "disk_used_gb": 87.5, "disk_total_gb": 100}}],
         )
         self.assertEqual(c1, 1)
         self.assertIn("WARNING", dispatched[0][0])
@@ -1273,14 +1273,14 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         # Still 88.2% within cooldown -> deduped
         c2 = svc._patrol_check_disk_watermarks(
             "patrol-daemon", "k-d2",
-            workers_overview=[{"worker_id": "linux-211", "telemetry": {"disk_percent": 88.2, "disk_used_gb": 88.2, "disk_total_gb": 100}}],
+            workers_overview=[{"worker_id": "linux-worker-01", "telemetry": {"disk_percent": 88.2, "disk_used_gb": 88.2, "disk_total_gb": 100}}],
         )
         self.assertEqual(c2, 0)
 
         # Escalate to 93.0% -> CRITICAL push immediately
         c3 = svc._patrol_check_disk_watermarks(
             "patrol-daemon", "k-d3",
-            workers_overview=[{"worker_id": "linux-211", "telemetry": {"disk_percent": 93.0, "disk_used_gb": 93.0, "disk_total_gb": 100}}],
+            workers_overview=[{"worker_id": "linux-worker-01", "telemetry": {"disk_percent": 93.0, "disk_used_gb": 93.0, "disk_total_gb": 100}}],
         )
         self.assertEqual(c3, 1)
         self.assertIn("CRITICAL", dispatched[1][0])
@@ -1288,7 +1288,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         # Drop to 72.0% (< 80% recovery threshold) -> recovery push
         c4 = svc._patrol_check_disk_watermarks(
             "patrol-daemon", "k-d4",
-            workers_overview=[{"worker_id": "linux-211", "telemetry": {"disk_percent": 72.0, "disk_used_gb": 72.0, "disk_total_gb": 100}}],
+            workers_overview=[{"worker_id": "linux-worker-01", "telemetry": {"disk_percent": 72.0, "disk_used_gb": 72.0, "disk_total_gb": 100}}],
         )
         self.assertEqual(c4, 1)
         self.assertIn("容量恢复", dispatched[2][0])
@@ -1375,7 +1375,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                     "payload": {
                         "id": "demo-spider-a-cron",
                         "project_id": "demo-spider-a",
-                        "worker_id": "linux-211",
+                        "worker_id": "linux-worker-01",
                         "env_id": "demo-spider-a-py311",
                         "template_id": "tpl-demo-spider-a-cron",
                         "command": "python run.py --fresh",
@@ -1471,7 +1471,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                     return TaskTemplate(
                         template_id="tpl-other",
                         project_version_id="other-proj@" + "a" * 64,
-                        worker_ids=("linux-207",),
+                        worker_ids=("master-node-01",),
                         task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 120},
                     )
                 return None
@@ -1511,7 +1511,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             self.assertEqual(r_tasks.json()["tasks"][0]["id"], "t1")
 
             # Out-of-scope project mutations MUST return 403
-            r_run = client.post("/api/v1/runs", json={"template_id": "tpl-other", "worker_id": "linux-207"}, headers=hdrs)
+            r_run = client.post("/api/v1/runs", json={"template_id": "tpl-other", "worker_id": "master-node-01"}, headers=hdrs)
             self.assertEqual(r_run.status_code, 403)
 
             r_cancel = client.post("/api/v1/runs/00000000-0000-4000-8000-000000000099/cancel", json={"reason": "test"}, headers=hdrs)
@@ -1519,7 +1519,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
 
             r_sched = client.post(
                 "/api/v1/schedules",
-                json={"schedule_id": "sch-new", "template_id": "tpl-other", "worker_id": "linux-207", "trigger_kind": "INTERVAL", "interval_seconds": 600},
+                json={"schedule_id": "sch-new", "template_id": "tpl-other", "worker_id": "master-node-01", "trigger_kind": "INTERVAL", "interval_seconds": 600},
                 headers=hdrs,
             )
             self.assertEqual(r_sched.status_code, 403)
@@ -1563,7 +1563,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         def make_svc(online_workers, active_cnt, overlap_policy="ALLOW", max_conc=2, strategy="LINUX_POOL", timeout_sec=7200):
             now_dt = datetime.now(timezone.utc)
             sched_row = {
-                "schedule_id": "sch-pool", "template_id": "tpl-pool", "worker_id": "linux-207",
+                "schedule_id": "sch-pool", "template_id": "tpl-pool", "worker_id": "master-node-01",
                 "trigger_kind": "CRON", "cron_expr": "0 2 * * *", "interval_seconds": None,
                 "once_at": None, "timezone": "Asia/Shanghai", "overlap_policy": overlap_policy,
                 "enabled": True, "status": "ACTIVE", "next_run_at": now_dt, "active_run_id": None,
@@ -1601,7 +1601,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             svc = object.__new__(ManagementService)
             svc.transaction = _tx
             svc.protocol = _FakeProto()
-            svc.deployments = _FakeDeps({("linux-211", ver_id), ("linux-207", ver_id)})
+            svc.deployments = _FakeDeps({("linux-worker-01", ver_id), ("master-node-01", ver_id)})
             svc.projects = _FakeProjs()
             svc._fetch_schedule = lambda cur, sid: dict(sched_row)
             svc.audit = lambda *a, **kw: None
@@ -1610,11 +1610,11 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                 {"t1": {"action": "UPSERT", "payload": {"active_schedule_id": "sch-pool", "node_strategy": strategy, "max_concurrency": max_conc}}}
                 if et == "task" else {}
             )
-            svc.resolve_task_worker_strategy = lambda strat, preferred_env_id="": ("linux-211", strat)
+            svc.resolve_task_worker_strategy = lambda strat, preferred_env_id="": ("linux-worker-01", strat)
             svc._resolve_template = lambda tid, cur=None: TaskTemplate(
                 template_id="tpl-pool",
                 project_version_id=ver_id,
-                worker_ids=("linux-207", "linux-211"),
+                worker_ids=("master-node-01", "linux-worker-01"),
                 task={
                     "entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."},
                     "timeout_sec": timeout_sec,
@@ -1622,16 +1622,16 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             )
             return svc
 
-        # 1) Offline linux-207 fails over to online linux-211 with lease_sec=3600 (NOT 120!)
-        svc1 = make_svc(online_workers={"linux-211"}, active_cnt=1, max_conc=2, timeout_sec=7200)
+        # 1) Offline master-node-01 fails over to online linux-worker-01 with lease_sec=3600 (NOT 120!)
+        svc1 = make_svc(online_workers={"linux-worker-01"}, active_cnt=1, max_conc=2, timeout_sec=7200)
         res1 = svc1.trigger_schedule("ops", "sch-pool", "key-pool-1")
         self.assertEqual(res1["outcome"], "TRIGGERED")
-        self.assertEqual(res1["worker_id"], "linux-211")
-        self.assertEqual(admitted_calls[-1]["worker_id"], "linux-211")
+        self.assertEqual(res1["worker_id"], "linux-worker-01")
+        self.assertEqual(admitted_calls[-1]["worker_id"], "linux-worker-01")
         self.assertEqual(admitted_calls[-1]["lease_sec"], 3600)
 
         # 2) Active runs == max_concurrency (2) triggers SKIPPED_OVERLAP even under overlap_policy=ALLOW
-        svc2 = make_svc(online_workers={"linux-211"}, active_cnt=2, max_conc=2, timeout_sec=7200)
+        svc2 = make_svc(online_workers={"linux-worker-01"}, active_cnt=2, max_conc=2, timeout_sec=7200)
         res2 = svc2.trigger_schedule("ops", "sch-pool", "key-pool-2")
         self.assertEqual(res2["outcome"], "SKIPPED_OVERLAP")
 
@@ -1748,14 +1748,14 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         meta_writes = []
 
         svc = object.__new__(ManagementService)
-        svc._default_worker_id = lambda: "linux-207"
+        svc._default_worker_id = lambda: "master-node-01"
         svc._latest_entity_map = lambda et: {
             "task-cron": {
                 "action": "UPSERT",
                 "payload": {
                     "project_id": "proj-x", "trigger_kind": "CRON", "cron_expr": "0 2 * * *",
                     "command": "python run.py --fresh", "backfill_command": "python run.py --no-fresh",
-                    "worker_id": "linux-211", "env_id": "py313", "timeout_sec": 7200, "max_concurrency": 1,
+                    "worker_id": "linux-worker-01", "env_id": "py313", "timeout_sec": 7200, "max_concurrency": 1,
                 },
             },
             "task-imm": {
@@ -1763,7 +1763,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                 "payload": {
                     "project_id": "proj-x", "trigger_kind": "IMMEDIATE",
                     "command": "python run.py", "backfill_command": "python run.py --bf",
-                    "worker_id": "linux-211", "env_id": "py313", "timeout_sec": 1800,
+                    "worker_id": "linux-worker-01", "env_id": "py313", "timeout_sec": 1800,
                 },
             },
         }
@@ -1863,7 +1863,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         inserts = []
         recent_dt = datetime.now(timezone.utc) - timedelta(minutes=5)
         old_dt = datetime.now(timezone.utc) - timedelta(minutes=45)
-        matched_rows = [{"run_id": "run-fail-1", "worker_id": "linux-207"}]
+        matched_rows = [{"run_id": "run-fail-1", "worker_id": "master-node-01"}]
 
         class _Cur:
             def __init__(self):
@@ -1909,14 +1909,14 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         self.assertEqual(len(inserts), 0)
 
         # 2. New failed sample_run_id -> persists immediately even within cooldown
-        matched_rows[0] = {"run_id": "run-fail-2", "worker_id": "linux-207"}
+        matched_rows[0] = {"run_id": "run-fail-2", "worker_id": "master-node-01"}
         ev2 = svc.evaluate_alert_rule("ops", "r-fire", "k-f2", persist_unchanged_ok=False)
         self.assertEqual(ev2["status"], "FIRING")
         self.assertTrue(ev2.get("persisted", True))
         self.assertEqual(len(inserts), 1)
 
         # 3. Same sample_run_id after cooldown expires (45m > 30m) -> persists again
-        matched_rows[0] = {"run_id": "run-fail-1", "worker_id": "linux-207"}
+        matched_rows[0] = {"run_id": "run-fail-1", "worker_id": "master-node-01"}
         rule_state["last_evaluated_at"] = old_dt
         ev3 = svc.evaluate_alert_rule("ops", "r-fire", "k-f3", persist_unchanged_ok=False)
         self.assertEqual(ev3["status"], "FIRING")
@@ -2036,7 +2036,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
     def test_upsert_taskpyro_task_create_before_retire_preserves_active_schedule_on_failure(self):
         """upsert_taskpyro_task creates replacement schedule BEFORE retiring old one; failure keeps old Cron active."""
         dummy_tpl = TaskTemplate(
-            "seed-tpl", "seed@" + ("0" * 64), ("linux-207",),
+            "seed-tpl", "seed@" + ("0" * 64), ("master-node-01",),
             {"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 60},
         )
         svc = ManagementService(lambda: None, (dummy_tpl,))
@@ -2044,13 +2044,13 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         created_tpls = [
             {
                 "template_id": "tpl-cron-job", "project_version_id": "demo@" + ("a" * 64),
-                "runtime_profile_id": "py313", "worker_ids": ["linux-207"],
+                "runtime_profile_id": "py313", "worker_ids": ["master-node-01"],
                 "script_path": "main.py", "script_args": [], "timeout_sec": 900,
             },
         ]
         schedules = [
             {
-                "schedule_id": "cron-job", "template_id": "tpl-cron-job", "worker_id": "linux-207",
+                "schedule_id": "cron-job", "template_id": "tpl-cron-job", "worker_id": "master-node-01",
                 "trigger_kind": "CRON", "cron_expr": "30 2 * * *", "interval_seconds": None,
                 "once_at": None, "overlap_policy": "SKIP", "enabled": True, "state": "ACTIVE",
             },
@@ -2061,7 +2061,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
                 "payload": {"active_schedule_id": "cron-job", "retired_schedule_ids": []},
             },
         }
-        svc.resolve_task_worker_strategy = lambda token, preferred_env_id="": ("linux-207", "SPECIFIC")
+        svc.resolve_task_worker_strategy = lambda token, preferred_env_id="": ("master-node-01", "SPECIFIC")
         svc.list_project_versions = lambda pid: {"versions": [{"project_version_id": f"{pid}@{'b'*64}", "archive_sha256": "b" * 64}]}
         svc.list_project_files = lambda pid, sha: {"files": [{"path": "main.py"}]}
         svc.list_template_catalog = lambda limit=100: {"templates": created_tpls}
@@ -2087,7 +2087,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         with self.assertRaises(ManagementError) as cm:
             svc.upsert_taskpyro_task(
                 "ops", "cron-job", command="python main.py", trigger_kind="CRON",
-                cron_expr="30 2 * * *", worker_id="linux-207", project_id="demo",
+                cron_expr="30 2 * * *", worker_id="master-node-01", project_id="demo",
                 env_id="py313", is_edit=True, key="k-fail-not-dep",
             )
         self.assertEqual(cm.exception.code, "MANAGEMENT_PROJECT_NOT_DEPLOYED")
@@ -2105,7 +2105,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         svc.create_schedule = _ok_create
         res = svc.upsert_taskpyro_task(
             "ops", "cron-job", command="python main.py", trigger_kind="CRON",
-            cron_expr="30 2 * * *", worker_id="linux-207", project_id="demo",
+            cron_expr="30 2 * * *", worker_id="master-node-01", project_id="demo",
             env_id="py313", is_edit=True, key="k-ok-dep",
         )
         self.assertEqual(events[0][0], "create_schedule")
@@ -2120,14 +2120,14 @@ class ProductionHardeningFixesTest(unittest.TestCase):
 
         sha = "d" * 64
         ver_id = f"proj-y@{sha}"
-        poll_counts = {"linux-207": 0, "linux-211": 0}
+        poll_counts = {"master-node-01": 0, "linux-worker-01": 0}
         upserts = []
 
         class _FakeDeps:
             def has_receipt(self, cur, wid, pvid):
                 poll_counts[wid] = poll_counts.get(wid, 0) + 1
-                # linux-207 reports INSTALLED on 2nd poll; linux-211 stays unready
-                return wid == "linux-207" and poll_counts[wid] >= 2
+                # master-node-01 reports INSTALLED on 2nd poll; linux-worker-01 stays unready
+                return wid == "master-node-01" and poll_counts[wid] >= 2
 
         @contextlib.contextmanager
         def _tx():
@@ -2138,20 +2138,20 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         svc.deployments = _FakeDeps()
         svc._DEPLOY_RECEIPT_WAIT_SEC = 0.06
         svc._DEPLOY_RECEIPT_POLL_SEC = 0.01
-        svc._default_worker_id = lambda: "linux-207"
+        svc._default_worker_id = lambda: "master-node-01"
         svc._latest_entity_map = lambda et: {
             "cron-207": {
                 "action": "UPSERT",
                 "payload": {
                     "project_id": "proj-y", "trigger_kind": "CRON", "cron_expr": "30 2 * * *",
-                    "command": "python run.py", "worker_id": "linux-207", "env_id": "py313",
+                    "command": "python run.py", "worker_id": "master-node-01", "env_id": "py313",
                 },
             },
             "cron-211": {
                 "action": "UPSERT",
                 "payload": {
                     "project_id": "proj-y", "trigger_kind": "CRON", "cron_expr": "0 2 * * *",
-                    "command": "python run.py", "worker_id": "linux-211", "env_id": "py313",
+                    "command": "python run.py", "worker_id": "linux-worker-01", "env_id": "py313",
                 },
             },
         }
@@ -2159,12 +2159,12 @@ class ProductionHardeningFixesTest(unittest.TestCase):
 
         synced = svc._auto_sync_project_tasks_version(
             "ops", "proj-y", ver_id, sha, "k-sync-wait-1",
-            deployed_worker_ids={"linux-207", "linux-211"},
+            deployed_worker_ids={"master-node-01", "linux-worker-01"},
         )
         self.assertEqual(synced, 1)
         self.assertEqual([u[0] for u in upserts], ["cron-207"])
-        self.assertGreaterEqual(poll_counts["linux-207"], 2)
-        self.assertGreaterEqual(poll_counts["linux-211"], 2)
+        self.assertGreaterEqual(poll_counts["master-node-01"], 2)
+        self.assertGreaterEqual(poll_counts["linux-worker-01"], 2)
 
     def test_cancel_run_immediately_cancels_unaccepted_leased_attempt_without_control_intent(self):
         import contextlib
@@ -2313,9 +2313,9 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         svc._telemetry_cache_lock = threading.Lock()
         svc._telemetry_cache_max = 16
 
-        line0 = "2026-12-01 15:26:02 | INFO | MainThread | 采集任务启动 | 目标=expedia_off | 航线数=5413\n".encode("utf-8")
-        line1 = "2026-12-01 15:26:10 | INFO | expedia-tab-1 | 采集成功 | 航线=ROC_LAX_20261209_20261215 | 航班数=5\n".encode("utf-8")
-        line2 = "2026-12-01 15:26:12 | INFO | expedia-tab-1 | HTTP入库批次成功 | 航班记录数=1 | 请求体=120 bytes\n".encode("utf-8")
+        line0 = "2026-12-01 15:26:02 | INFO | MainThread | 采集任务启动 | 目标=product_catalog | 航线数=5413\n".encode("utf-8")
+        line1 = "2026-12-01 15:26:10 | INFO | browser-tab-1 | 采集成功 | 航线=ROC_LAX_20261209_20261215 | 航班数=5\n".encode("utf-8")
+        line2 = "2026-12-01 15:26:12 | INFO | browser-tab-1 | HTTP入库批次成功 | 航班记录数=1 | 请求体=120 bytes\n".encode("utf-8")
         # Split line1 right across a multi-byte Chinese UTF-8 character between seq=0 and seq=1.
         split_at = len(line1) // 2 + 1
         rows_all = [

@@ -1,6 +1,6 @@
 # 系统设置、灾备演练、升级维护与 FAQ
 
-> **UI 入口**：左侧导航栏 **个人资料 / 系统设置 (`settings`)** | **核心脚本**：`deploy/scripts/{pg_backup_daily,pg_restore_drill,nightly_run_audit,management_increment,rotate_worker_mtls_cert}.py` | **预计阅读**：12 分钟
+> **UI 入口**：左侧导航栏 **个人资料 / 系统设置 (`settings`)** | **核心脚本**：`deploy/scripts/{pg_backup_daily.py,pg_restore_drill.py,nightly_run_audit.py,rotate_worker_mtls_cert.py,upgrade-master.sh,upgrade-worker.sh}` | **预计阅读**：12 分钟
 
 **此页内容**
 - [系统设置与全局环境变量](#系统设置与全局环境变量)
@@ -116,9 +116,9 @@ docker compose up -d --build
 持久化卷 `spiderpro_pgdata`、`spiderpro_redisdata` 与 `spiderpro_masterdata` 自动保留，`entrypoint.py` 会幂等执行新增的前向 SQL 迁移，既有 `admin` 改密与自签名 CA/证书完全保留。
 
 ### 2. 原生 Linux systemd 增量部署
-使用 `deploy/scripts/management_increment.py`：
-- `--mode readonly`：仅执行只读体检与配置/迁移状态核查；
-- `--mode deploy`：自动在升级前备份当前主控代码至带时间戳目录、按需应用前向迁移、平滑重启主控并执行回环健康检查；可选设置环境变量 `SPIDERPRO_EXPECTED_HOSTNAME=<target-host>` 防止误在错误主机执行部署。
+使用 `deploy/scripts/upgrade-master.sh`：
+- `--dry-run`：仅拉取/校验目标发布源码包结构与全部 SQL 迁移 SHA-256 完整性，不改动现网文件；
+- 正式执行（`sudo bash deploy/scripts/upgrade-master.sh`）：自动备份当前主控代码与配置快照、按需应用前向 SQL 迁移、平滑重启服务并经原生 HTTPS `/healthz` 验活，失败自动回滚。
 
 ---
 

@@ -27,13 +27,13 @@ class InMemoryEnvironmentLedgerService(ManagementService):
         tpl_py = TaskTemplate(
             template_id="linux-py-probe",
             project_version_id="preinstalled-v1",
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 30},
         )
         tpl_other = TaskTemplate(
             template_id="linux-other-probe",
             project_version_id="preinstalled-v1",
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/opt/custom/python", "main.py"], "workdir": "."}, "timeout_sec": 30},
         )
         super().__init__(lambda: None, (tpl_py, tpl_other))
@@ -66,7 +66,7 @@ class InMemoryEnvironmentLedgerService(ManagementService):
             elif "SELECT 1 FROM crawler.browser_profiles WHERE browser_id=" in s:
                 self._one = {"1": 1} if params[0] in self.svc.browsers_by_id else None
             elif "SELECT 1 FROM crawler.workers WHERE worker_id=" in s:
-                self._one = {"1": 1} if params[0] in {"linux-211", "windows-103"} else None
+                self._one = {"1": 1} if params[0] in {"linux-worker-01", "win-worker-02"} else None
             elif s.startswith("INSERT INTO crawler.browser_profiles("):
                 (
                     bid, wid, platform, kind, protocol, binary_path, version,
@@ -143,7 +143,7 @@ class InMemoryEnvironmentLedgerService(ManagementService):
             elif "FROM crawler.project_versions WHERE project_version_id=" in s:
                 self._one = None
             elif "FROM crawler.workers w JOIN crawler.worker_presence p" in s:
-                self._one = {"worker_id": params[0]} if params[0] in {"linux-211", "windows-103"} else None
+                self._one = {"worker_id": params[0]} if params[0] in {"linux-worker-01", "win-worker-02"} else None
             elif "FROM crawler.commit_dispatch_admission(" in s:
                 self._one = {"out_fencing_generation": 1}
             elif s.startswith("INSERT INTO crawler.runtime_profile_probes("):
@@ -207,7 +207,7 @@ class EnvironmentAPITests(unittest.TestCase):
             "/api/v1/environments/browsers",
             headers={**self.vw_headers, "Idempotency-Key": "k1"},
             json={
-                "browser_id": "b1", "worker_id": "linux-211", "platform": "linux",
+                "browser_id": "b1", "worker_id": "linux-worker-01", "platform": "linux",
                 "kind": "chromium", "protocol": "cdp", "binary_path": "/usr/bin/chromium",
                 "version": "130.0", "headful": False, "labels": ["headless"],
             },
@@ -221,7 +221,7 @@ class EnvironmentAPITests(unittest.TestCase):
             "/api/v1/environments/browsers",
             headers={**self.op_headers, "Idempotency-Key": "win-bad"},
             json={
-                "browser_id": "win-chrome", "worker_id": "windows-103", "platform": "windows",
+                "browser_id": "win-chrome", "worker_id": "win-worker-02", "platform": "windows",
                 "kind": "chrome", "protocol": "cdp", "binary_path": "C:/Chrome/chrome.exe",
                 "version": "130.0", "headful": True, "labels": ["desktop"],
             },
@@ -233,7 +233,7 @@ class EnvironmentAPITests(unittest.TestCase):
             "/api/v1/environments/browsers",
             headers={**self.op_headers, "Idempotency-Key": "win-ok"},
             json={
-                "browser_id": "win-chrome", "worker_id": "windows-103", "platform": "windows",
+                "browser_id": "win-chrome", "worker_id": "win-worker-02", "platform": "windows",
                 "kind": "chrome", "protocol": "cdp", "binary_path": "C:/Chrome/chrome.exe",
                 "version": "130.0", "headful": True, "labels": ["interactive"],
             },
@@ -244,7 +244,7 @@ class EnvironmentAPITests(unittest.TestCase):
             "/api/v1/environments/browsers",
             headers={**self.op_headers, "Idempotency-Key": "wd-bad"},
             json={
-                "browser_id": "linux-wd", "worker_id": "linux-211", "platform": "linux",
+                "browser_id": "linux-wd", "worker_id": "linux-worker-01", "platform": "linux",
                 "kind": "chromium", "protocol": "webdriver", "binary_path": "/usr/bin/chromium",
                 "version": "130.0", "headful": False, "labels": ["headless"],
             },
@@ -257,7 +257,7 @@ class EnvironmentAPITests(unittest.TestCase):
             "/api/v1/environments/browsers",
             headers={**self.op_headers, "Idempotency-Key": "br-linux-1"},
             json={
-                "browser_id": "linux-chromium", "worker_id": "linux-211", "platform": "linux",
+                "browser_id": "linux-chromium", "worker_id": "linux-worker-01", "platform": "linux",
                 "kind": "chromium", "protocol": "cdp", "binary_path": "/usr/bin/chromium",
                 "version": "130.0", "headful": False, "labels": ["headless"],
             },
@@ -268,7 +268,7 @@ class EnvironmentAPITests(unittest.TestCase):
             "/api/v1/environments/runtimes",
             headers={**self.op_headers, "Idempotency-Key": "rt-missing-br"},
             json={
-                "profile_id": "rt-bad", "worker_id": "linux-211", "os": "linux", "arch": "amd64",
+                "profile_id": "rt-bad", "worker_id": "linux-worker-01", "os": "linux", "arch": "amd64",
                 "python": {"version": "3.10", "path": "/usr/bin/python3"},
                 "browser_profiles": ["no-such-browser"], "max_concurrency": 4, "labels": ["python"],
             },
@@ -280,7 +280,7 @@ class EnvironmentAPITests(unittest.TestCase):
             "/api/v1/environments/runtimes",
             headers={**self.op_headers, "Idempotency-Key": "rt-mismatch-os"},
             json={
-                "profile_id": "rt-os-bad", "worker_id": "linux-211", "os": "windows", "arch": "amd64",
+                "profile_id": "rt-os-bad", "worker_id": "linux-worker-01", "os": "windows", "arch": "amd64",
                 "python": {"version": "3.10", "path": "/usr/bin/python3"},
                 "browser_profiles": ["linux-chromium"], "max_concurrency": 4, "labels": ["python"],
             },
@@ -289,7 +289,7 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertEqual(mismatch_os.json()["code"], "MANAGEMENT_ENVIRONMENT_PLATFORM_MISMATCH")
         # Valid Linux runtime -> 201 + replay
         rt_payload = {
-            "profile_id": "linux-211-py310", "worker_id": "linux-211", "os": "linux", "arch": "amd64",
+            "profile_id": "linux-worker-01-py310", "worker_id": "linux-worker-01", "os": "linux", "arch": "amd64",
             "python": {"version": "3.10.12", "path": "/usr/bin/python3", "requirements_hash": "sha256:" + "a" * 64},
             "browser_profiles": ["linux-chromium"], "max_concurrency": 4, "labels": ["python", "headless"],
         }
@@ -301,14 +301,14 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertTrue(rt_rep.json()["replayed"])
         # Disable runtime -> probe rejected with 409 MANAGEMENT_ENVIRONMENT_DISABLED
         dis = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-py310/state",
+            "/api/v1/environments/runtimes/linux-worker-01-py310/state",
             headers={**self.op_headers, "Idempotency-Key": "rt-state-dis"},
             json={"enabled": False},
         )
         self.assertEqual(dis.status_code, 200)
         self.assertEqual(dis.json()["status"], "DISABLED")
         pr_dis = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-py310/probe",
+            "/api/v1/environments/runtimes/linux-worker-01-py310/probe",
             headers={**self.op_headers, "Idempotency-Key": "rt-probe-dis"},
             json={},
         )
@@ -316,13 +316,13 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertEqual(pr_dis.json()["code"], "MANAGEMENT_ENVIRONMENT_DISABLED")
         # Re-enable runtime -> probe with mismatched template rejected with 409
         en = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-py310/state",
+            "/api/v1/environments/runtimes/linux-worker-01-py310/state",
             headers={**self.op_headers, "Idempotency-Key": "rt-state-en"},
             json={"enabled": True},
         )
         self.assertEqual(en.status_code, 200)
         pr_mismatch = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-py310/probe",
+            "/api/v1/environments/runtimes/linux-worker-01-py310/probe",
             headers={**self.op_headers, "Idempotency-Key": "rt-probe-bad-tpl"},
             json={"template_id": "linux-other-probe"},
         )
@@ -330,7 +330,7 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertEqual(pr_mismatch.json()["code"], "MANAGEMENT_ENVIRONMENT_ENTRYPOINT_MISMATCH")
         # Probe with auto-matched template -> 201
         pr_ok = self.client.post(
-            "/api/v1/environments/runtimes/linux-211-py310/probe",
+            "/api/v1/environments/runtimes/linux-worker-01-py310/probe",
             headers={**self.op_headers, "Idempotency-Key": "rt-probe-ok"},
             json={},
         )
@@ -338,7 +338,7 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertEqual(pr_ok.json()["template_id"], "linux-py-probe")
         self.assertIsNotNone(pr_ok.json()["run_id"])
         # Detail endpoint returns bound browser, probe history, and audit
-        detail = self.client.get("/api/v1/environments/runtimes/linux-211-py310", headers=self.vw_headers)
+        detail = self.client.get("/api/v1/environments/runtimes/linux-worker-01-py310", headers=self.vw_headers)
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(len(detail.json()["browsers"]), 1)
         self.assertEqual(len(detail.json()["probes"]), 1)
@@ -348,7 +348,7 @@ class EnvironmentAPITests(unittest.TestCase):
         tpl_retired = TaskTemplate(
             template_id="retired-static-207",
             project_version_id="old-proj@" + "b" * 64,
-            worker_ids=("windows-103",),
+            worker_ids=("win-worker-02",),
             task={"entrypoint": {"mode": "argv", "argv": ["C:/Python313/python.exe", "main.py"], "workdir": "."}, "timeout_sec": 30},
         )
         self.service.templates["retired-static-207"] = tpl_retired
@@ -357,7 +357,7 @@ class EnvironmentAPITests(unittest.TestCase):
             headers={**self.op_headers, "Idempotency-Key": "rt-win-direct"},
             json={
                 "profile_id": "win-103-py313",
-                "worker_id": "windows-103",
+                "worker_id": "win-worker-02",
                 "os": "windows",
                 "arch": "amd64",
                 "python": {"version": "3.13.14", "path": "C:/Python313/python.exe"},
@@ -415,7 +415,7 @@ class EnvironmentAPITests(unittest.TestCase):
             self.service._execute_true_runtime_uninstall(
                 "alice",
                 profile_id="sys-py",
-                worker_id="linux-211",
+                worker_id="linux-worker-01",
                 python_path="/usr/bin/python3",
                 python_version="3.10.12",
                 key="k-prot-del-1",
@@ -467,18 +467,18 @@ class EnvironmentAPITests(unittest.TestCase):
     def test_remote_probe_bootstrap_prefers_registered_linux_system_python(self):
         original = self.service.list_environments
         self.service.list_environments = lambda limit=50: {"runtimes": [
-            {"worker_id": "linux-207", "enabled": True, "python_path": "/root/miniconda3/bin/python", "labels": ["miniconda"]},
-            {"worker_id": "linux-207", "enabled": True, "python_path": "/usr/bin/python3", "labels": ["system"]},
+            {"worker_id": "master-node-01", "enabled": True, "python_path": "/root/miniconda3/bin/python", "labels": ["miniconda"]},
+            {"worker_id": "master-node-01", "enabled": True, "python_path": "/usr/bin/python3", "labels": ["system"]},
         ]}
         try:
-            self.assertEqual(self.service._resolve_worker_bootstrap_python("linux-207"), "/usr/bin/python3")
+            self.assertEqual(self.service._resolve_worker_bootstrap_python("master-node-01"), "/usr/bin/python3")
         finally:
             self.service.list_environments = original
 
     def test_env_shell_accepts_optional_workdir_and_timeout_and_rejects_traversal(self):
         from crawler_management.service import ManagementError
         with self.assertRaises(ManagementError) as ctx:
-            self.service.execute_env_shell_command("alice", "linux-207-py310", "python --version", workdir="../etc", key="k-sh-bad")
+            self.service.execute_env_shell_command("alice", "master-node-01-py310", "python --version", workdir="../etc", key="k-sh-bad")
         self.assertEqual(ctx.exception.code, "MANAGEMENT_REQUEST_INVALID")
 
     def test_agent_probe_run_shell_command_executes_and_masks_secrets(self):
@@ -532,7 +532,7 @@ class EnvironmentAPITests(unittest.TestCase):
         self.service._is_local_master_worker = lambda wid: False
         self.service._active_global_env_map = lambda: {"API_SECRET": "raw-secret", "APP_ENV": "prod"}
         self.service._fetch_runtime = lambda cur, pid: {
-            "profile_id": pid, "worker_id": "linux-211",
+            "profile_id": pid, "worker_id": "linux-worker-01",
             "python_path": "/opt/crawler-envs/demo/bin/python", "python_version": "3.11.8",
             "node_path": "/usr/bin/node", "node_version": "20.11.1",
         }
@@ -550,20 +550,20 @@ class EnvironmentAPITests(unittest.TestCase):
 
         self.service._run_remote_agent_env_discovery = fake_remote
         try:
-            res_rt = self.service.execute_env_shell_command("alice", "linux-211-py311", "pip list", key="k-rem-1")
+            res_rt = self.service.execute_env_shell_command("alice", "linux-worker-01-py311", "pip list", key="k-rem-1")
             self.assertEqual(res_rt["execution_mode"], "agent_realtime")
             self.assertEqual(res_rt["exit_code"], 0)
             self.assertEqual(res_rt["output"], "httpx 0.27.0")
             self.assertEqual(calls[-1]["shell_payload"]["command"], "pip list")
 
-            res_env = self.service.execute_env_shell_command("alice", "linux-211-py311", "env", key="k-rem-2")
+            res_env = self.service.execute_env_shell_command("alice", "linux-worker-01-py311", "env", key="k-rem-2")
             self.assertEqual(res_env["execution_mode"], "agent_realtime")
             self.assertNotIn("raw-secret", res_env["output"])
             self.assertIn("API_SECRET=••••••••", res_env["output"])
             self.assertIn("APP_ENV=prod", res_env["output"])
             self.assertIn("NODE_HOME=/opt/node", res_env["output"])
 
-            res_fb = self.service.execute_env_shell_command("alice", "linux-211-py311", "python --version", key="k-rem-3")
+            res_fb = self.service.execute_env_shell_command("alice", "linux-worker-01-py311", "python --version", key="k-rem-3")
             self.assertEqual(res_fb["execution_mode"], "ledger_fallback")
             self.assertEqual(res_fb["exit_code"], 0)
             self.assertIn("Python", res_fb["output"])
@@ -660,7 +660,7 @@ class EnvironmentAPITests(unittest.TestCase):
                         t = p["tasks"][0]
                         self.service.submit_worker_probe_result(
                             "win-102", "tpjoin_test_012345678901234567890123",
-                            t["request_id"], {"executed": True, "exit_code": 0, "output": "ok-from-win102"},
+                            t["request_id"], {"executed": True, "exit_code": 0, "output": "ok-from-win01"},
                             key="k-probe-res-1",
                         )
                         return
@@ -671,7 +671,7 @@ class EnvironmentAPITests(unittest.TestCase):
             th.start()
             res = self.service._run_portable_worker_probe("win-102", shell_payload={"command": "echo hi", "timeout_sec": 10})
             th.join(timeout=3)
-            self.assertEqual(res, {"executed": True, "exit_code": 0, "output": "ok-from-win102"})
+            self.assertEqual(res, {"executed": True, "exit_code": 0, "output": "ok-from-win01"})
             poll_after = self.service.poll_worker_tasks("win-102", "tpjoin_test_012345678901234567890123")
             self.assertEqual(poll_after["tasks"], [])
         finally:
@@ -692,18 +692,18 @@ class EnvironmentAPITests(unittest.TestCase):
 
     def test_duplicate_system_path_alias_can_be_deleted_without_hiding_canonical_scan(self):
         peers = [
-            {"profile_id": "linux-207-py310", "worker_id": "linux-207", "python_path": "/usr/bin/python3", "task_count": 2, "created_at": "2026-11-01T00:00:00Z"},
-            {"profile_id": "r62-dist-env", "worker_id": "linux-207", "python_path": "/usr/bin/python3", "task_count": 0, "created_at": "2026-11-02T00:00:00Z"},
+            {"profile_id": "master-node-01-py310", "worker_id": "master-node-01", "python_path": "/usr/bin/python3", "task_count": 2, "created_at": "2026-11-01T00:00:00Z"},
+            {"profile_id": "r62-dist-env", "worker_id": "master-node-01", "python_path": "/usr/bin/python3", "task_count": 0, "created_at": "2026-11-02T00:00:00Z"},
         ]
         self.assertTrue(
-            self.service._is_duplicate_env_alias("r62-dist-env", "linux-207", "/usr/bin/python3", 0, peers)
+            self.service._is_duplicate_env_alias("r62-dist-env", "master-node-01", "/usr/bin/python3", 0, peers)
         )
         self.assertFalse(
-            self.service._is_duplicate_env_alias("linux-207-py310", "linux-207", "/usr/bin/python3", 2, peers)
+            self.service._is_duplicate_env_alias("master-node-01-py310", "master-node-01", "/usr/bin/python3", 2, peers)
         )
         # Single owner of /usr/bin/python3 is NOT a duplicate alias
         self.assertFalse(
-            self.service._is_duplicate_env_alias("linux-207-py310", "linux-207", "/usr/bin/python3", 0, peers[:1])
+            self.service._is_duplicate_env_alias("master-node-01-py310", "master-node-01", "/usr/bin/python3", 0, peers[:1])
         )
 
     def test_shared_and_unprivileged_project_envs_deregister_and_exclude_cleanly(self):
@@ -715,11 +715,11 @@ class EnvironmentAPITests(unittest.TestCase):
         self.service._compute_env_active_task_count = lambda pid: 0
         self.service.list_distributed_environments = lambda: {"environments": []}
         self.service.list_environments = lambda limit=100, include_deleted=False: {"runtimes": [
-            {"profile_id": "win-miniconda-base", "worker_id": "windows-104", "python_path": r"C:\ProgramData\miniconda3\python.exe", "node_path": None, "enabled": True},
-            {"profile_id": "win-node-shared", "worker_id": "windows-104", "python_path": None, "node_path": r"C:\nvm4w\nodejs\node.exe", "enabled": True},
-            {"profile_id": "proj-venv-rootowned", "worker_id": "linux-207", "python_path": "/opt/crawler-envs/proj-demo/bin/python", "node_path": None, "enabled": True},
+            {"profile_id": "win-miniconda-base", "worker_id": "win-worker-03", "python_path": r"C:\ProgramData\miniconda3\python.exe", "node_path": None, "enabled": True},
+            {"profile_id": "win-node-shared", "worker_id": "win-worker-03", "python_path": None, "node_path": r"C:\nvm4w\nodejs\node.exe", "enabled": True},
+            {"profile_id": "proj-venv-rootowned", "worker_id": "master-node-01", "python_path": "/opt/crawler-envs/proj-demo/bin/python", "node_path": None, "enabled": True},
         ]}
-        self.service._is_local_master_worker = lambda wid: wid == "linux-207"
+        self.service._is_local_master_worker = lambda wid: wid == "master-node-01"
         self.service._run_remote_agent_env_discovery = lambda *a, **kw: {"removed": False, "reason": "RUNTIME_UNINSTALL_FAILED"}
         self.service.set_runtime_profile_state = lambda actor, pid, enabled, key: disabled_profiles.append(pid)
         self.service._exclude_worker_runtime_path = lambda actor, wid, exe, *, key: excluded_paths.append((wid, exe))
@@ -746,7 +746,7 @@ class EnvironmentAPITests(unittest.TestCase):
         res_shared_py = self.service._execute_true_runtime_uninstall(
             "alice",
             profile_id="win-miniconda-base",
-            worker_id="windows-104",
+            worker_id="win-worker-03",
             python_path=r"C:\ProgramData\miniconda3\python.exe",
             python_version="3.13.14",
             key="k-del-shared-py",
@@ -756,13 +756,13 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertEqual(res_shared_py["physical_skip_reason"], "HOST_SHARED_RUNTIME")
         self.assertIn("win-miniconda-base", admin_deletes)
         self.assertIn("win-miniconda-base", disabled_profiles)
-        self.assertIn(("windows-104", r"C:\ProgramData\miniconda3\python.exe"), excluded_paths)
+        self.assertIn(("win-worker-03", r"C:\ProgramData\miniconda3\python.exe"), excluded_paths)
 
         # 2. Host-shared Node.js on Windows -> deregisters cleanly without rmtree
         res_shared_nd = self.service._execute_true_runtime_uninstall(
             "alice",
             profile_id="win-node-shared",
-            worker_id="windows-104",
+            worker_id="win-worker-03",
             node_path=r"C:\nvm4w\nodejs\node.exe",
             node_version="22.20.0",
             key="k-del-shared-nd",
@@ -771,14 +771,14 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertTrue(res_shared_nd["unregistered_only"])
         self.assertEqual(res_shared_nd["physical_skip_reason"], "HOST_SHARED_RUNTIME")
         self.assertIn("win-node-shared", admin_deletes)
-        self.assertIn(("windows-104", r"C:\nvm4w\nodejs\node.exe"), excluded_paths)
+        self.assertIn(("win-worker-03", r"C:\nvm4w\nodejs\node.exe"), excluded_paths)
 
         # 3. Project isolated venv owned by root (PermissionError locally + agent fails) -> deregisters cleanly
         with patch("pathlib.Path.exists", return_value=True), patch("shutil.rmtree", side_effect=PermissionError(13, "denied")):
             res_proj = self.service._execute_true_runtime_uninstall(
                 "alice",
                 profile_id="proj-venv-rootowned",
-                worker_id="linux-207",
+                worker_id="master-node-01",
                 python_path="/opt/crawler-envs/proj-demo/bin/python",
                 python_version="3.13.0",
                 key="k-del-proj-venv",
@@ -787,7 +787,7 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertTrue(res_proj["unregistered_only"])
         self.assertEqual(res_proj["physical_skip_reason"], "RUNTIME_UNINSTALL_FAILED")
         self.assertIn("proj-venv-rootowned", admin_deletes)
-        self.assertIn(("linux-207", "/opt/crawler-envs/proj-demo/bin/python"), excluded_paths)
+        self.assertIn(("master-node-01", "/opt/crawler-envs/proj-demo/bin/python"), excluded_paths)
 
     def test_pyver_delete_checks_protection_before_writing_tombstone(self):
         """Deleting a protected /usr/bin/python3 pyver must fail with 409 without writing a DELETE tombstone."""
@@ -810,17 +810,17 @@ class EnvironmentAPITests(unittest.TestCase):
 
         self.service.transaction = _fake_tx
         self.service.list_environments = lambda limit=100, include_deleted=False: {"runtimes": [
-            {"profile_id": "linux-211-py310", "worker_id": "linux-211", "python_path": "/usr/bin/python3", "python_version": "3.10.12", "enabled": True},
+            {"profile_id": "linux-worker-01-py310", "worker_id": "linux-worker-01", "python_path": "/usr/bin/python3", "python_version": "3.10.12", "enabled": True},
         ]}
         self.service.list_distributed_environments = lambda: {"environments": [
-            {"profile_id": "linux-211-py310", "worker_id": "linux-211", "python_path": "/usr/bin/python3", "task_count": 0},
+            {"profile_id": "linux-worker-01-py310", "worker_id": "linux-worker-01", "python_path": "/usr/bin/python3", "task_count": 0},
         ]}
         self.service._compute_env_active_task_count = lambda pid: 0
 
         with self.assertRaises(ManagementError) as ctx:
             self.service.record_entity_lifecycle(
-                "alice", "pyver", "linux-211:3.10.12", "DELETE",
-                {"path": "/usr/bin/python3", "profile_id": "linux-211-py310"},
+                "alice", "pyver", "linux-worker-01:3.10.12", "DELETE",
+                {"path": "/usr/bin/python3", "profile_id": "linux-worker-01-py310"},
                 key="k-pyver-prot-1",
             )
         self.assertEqual(ctx.exception.code, "MANAGEMENT_ENVIRONMENT_PROTECTED")
@@ -840,8 +840,8 @@ class EnvironmentAPITests(unittest.TestCase):
             def fetchall(self):
                 return [
                     {"profile_id": "r62-dist-env", "action": "DELETE"},
-                    {"profile_id": "linux-211-default-env", "action": "DELETE"},
-                    {"profile_id": "linux-207-nodejs-v18", "action": "DELETE"},
+                    {"profile_id": "linux-worker-01-default-env", "action": "DELETE"},
+                    {"profile_id": "master-node-01-nodejs-v18", "action": "DELETE"},
                 ]
 
         @contextmanager
@@ -849,24 +849,24 @@ class EnvironmentAPITests(unittest.TestCase):
             yield _FakeCur()
 
         self.service.transaction = _fake_tx
-        self.service.list_workers = lambda: [{"worker_id": "linux-207"}, {"worker_id": "linux-211"}]
+        self.service.list_workers = lambda: [{"worker_id": "master-node-01"}, {"worker_id": "linux-worker-01"}]
         self.service._latest_entity_map = lambda et: {}
         self.service._excluded_worker_paths = lambda wid: set()
         self.service._is_local_master_worker = lambda wid: False
         self.service.record_entity_lifecycle = lambda *a, **kw: {}
         self.service.list_environments = lambda limit=100, include_deleted=False: {"runtimes": [
-            # Newer deleted duplicate alias appears BEFORE canonical active linux-207-py310
-            {"profile_id": "r62-dist-env", "worker_id": "linux-207", "python_path": "/usr/bin/python3", "node_path": None, "enabled": False},
-            {"profile_id": "linux-207-py310", "worker_id": "linux-207", "python_path": "/usr/bin/python3", "node_path": None, "enabled": True},
-            {"profile_id": "linux-207-nodejs-v18", "worker_id": "linux-207", "python_path": None, "node_path": "/root/.nvm/versions/node/v18.20.7/bin/node", "enabled": False},
-            {"profile_id": "linux-211-default-env", "worker_id": "linux-211", "python_path": "/usr/local/bin/python3", "node_path": None, "enabled": False},
+            # Newer deleted duplicate alias appears BEFORE canonical active master-node-01-py310
+            {"profile_id": "r62-dist-env", "worker_id": "master-node-01", "python_path": "/usr/bin/python3", "node_path": None, "enabled": False},
+            {"profile_id": "master-node-01-py310", "worker_id": "master-node-01", "python_path": "/usr/bin/python3", "node_path": None, "enabled": True},
+            {"profile_id": "master-node-01-nodejs-v18", "worker_id": "master-node-01", "python_path": None, "node_path": "/root/.nvm/versions/node/v18.20.7/bin/node", "enabled": False},
+            {"profile_id": "linux-worker-01-default-env", "worker_id": "linux-worker-01", "python_path": "/usr/local/bin/python3", "node_path": None, "enabled": False},
         ]}
         self.service._run_remote_agent_env_discovery = lambda actor, wid, *, key: (
             {
                 "os": "linux", "arch": "amd64", "hostname": wid,
                 "pythons": [{"path": "/usr/bin/python3", "version": "3.10.12", "tag": "system"}],
                 "nodes": [{"path": "/root/.nvm/versions/node/v18.20.7/bin/node", "version": "18.20.7"}],
-            } if wid == "linux-207" else {
+            } if wid == "master-node-01" else {
                 "os": "linux", "arch": "amd64", "hostname": wid,
                 "pythons": [{"path": "/usr/local/bin/python3", "version": "3.11.12", "tag": "system"}],
                 "nodes": [],
@@ -877,7 +877,7 @@ class EnvironmentAPITests(unittest.TestCase):
         self.service.list_distributed_environments = lambda: {"environments": [], "node_scans": {}}
 
         res = self.service.discover_worker_environments("alice", force_rescan=True, key="k-rescan-no-revive")
-        self.assertEqual(res["registered_profiles"], ["linux-207-py310"])
+        self.assertEqual(res["registered_profiles"], ["master-node-01-py310"])
         self.assertEqual(admin_calls, [])
         self.assertEqual(created_calls, [])
 

@@ -114,7 +114,7 @@ def main(argv=None):
             server.run()
         else:
             uvicorn.run(app, host="127.0.0.1", port=config["port"],
-                        access_log=False, proxy_headers=False, log_level="warning", limit_concurrency=32, timeout_keep_alive=5)
+                        access_log=False, proxy_headers=False, log_level="warning", limit_concurrency=128, timeout_keep_alive=5)
         return 0
     except Exception:
         print("MANAGEMENT_START_FAILED", file=sys.stderr)

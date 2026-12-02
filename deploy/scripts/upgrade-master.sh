@@ -280,6 +280,21 @@ PY
       atomic_install_file "$SRC_ROOT/deploy/scripts/${extra_scr}" "${APP_ROOT}/deploy/scripts/${extra_scr}" 0750
     fi
   done
+  if [[ "$SKIP_RESTART" -eq 0 && -d "${APP_ROOT}/worker-bins" ]] && command -v go >/dev/null 2>&1 && [[ -f "$SRC_ROOT/go.mod" ]]; then
+    echo "[3a/5] 检测到本机 Go 工具链，正在从源码交叉编译 Worker 二进制 (worker-bins/)..."
+    (
+      cd "$SRC_ROOT"
+      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$WORK_DIR/worker-agent-linux-amd64" ./worker/cmd/worker-agent
+      CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$WORK_DIR/worker-agent-linux-arm64" ./worker/cmd/worker-agent
+      CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$WORK_DIR/worker-agent-windows-amd64.exe" ./worker/cmd/worker-agent
+      CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$WORK_DIR/interactive-runner-windows-amd64.exe" ./worker/cmd/interactive-runner
+    ) && {
+      atomic_install_file "$WORK_DIR/worker-agent-linux-amd64" "${APP_ROOT}/worker-bins/worker-agent-linux-amd64" 0755
+      atomic_install_file "$WORK_DIR/worker-agent-linux-arm64" "${APP_ROOT}/worker-bins/worker-agent-linux-arm64" 0755
+      atomic_install_file "$WORK_DIR/worker-agent-windows-amd64.exe" "${APP_ROOT}/worker-bins/worker-agent-windows-amd64.exe" 0755
+      atomic_install_file "$WORK_DIR/interactive-runner-windows-amd64.exe" "${APP_ROOT}/worker-bins/interactive-runner-windows-amd64.exe" 0755
+    } || echo "[WARN] 源码编译 worker-bins 跳过，保留现有文件。" >&2
+  fi
   find "${APP_ROOT}/app" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
   if [[ -n "$APP_OWNER" ]]; then
     chown -R "$APP_OWNER" "${APP_ROOT}/app"

@@ -49,7 +49,7 @@ SpiderPro 将 Web UI 的网络安全与认证边界下沉到最前端入口 `pub
 
 ### 细粒度资源范围隔离
 为 `user` / `readonly` 账号配置以下字段即可实现多业务线租户级隔离：
-- **`allowed_projects`**：仅允许查看与操作指定项目 ID 列表（如 `["flight-eu", "hotel-apac"]`）；
+- **`allowed_projects`**：仅允许查看与操作指定项目 ID 列表（如 `["ecommerce-crawler", "news-archive"]`）；
 - **`allowed_environments`**：仅允许使用或管理指定虚拟环境 Profile；
 - **`allowed_paths`**：按需收紧可访问的导航页面模块。
 

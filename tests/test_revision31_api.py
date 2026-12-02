@@ -17,7 +17,7 @@ from crawler_management.service import ManagementService, TaskTemplate
 
 
 RUNTIME = {
-    "profile_id": "linux-211-py310", "worker_id": "linux-211", "os": "linux", "arch": "amd64",
+    "profile_id": "linux-worker-01-py310", "worker_id": "linux-worker-01", "os": "linux", "arch": "amd64",
     "python_version": "3.10", "python_path": "/usr/bin/python3", "requirements_hash": None,
     "node_version": "20.11.0", "node_path": "/usr/bin/node", "lock_hash": None,
     "max_concurrency": 4, "browser_profiles": [], "labels": ["python"],
@@ -33,13 +33,13 @@ class Revision31Service(ManagementService):
         tpl = TaskTemplate(
             template_id="linux-py-probe",
             project_version_id="preinstalled-v1",
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/python3", "main.py"], "workdir": "."}, "timeout_sec": 30},
         )
         node = TaskTemplate(
             template_id="linux-node-probe",
             project_version_id="preinstalled-v1",
-            worker_ids=("linux-211",),
+            worker_ids=("linux-worker-01",),
             task={"entrypoint": {"mode": "argv", "argv": ["/usr/bin/node", "main.js"], "workdir": "."}, "timeout_sec": 30},
         )
         super().__init__(lambda: None, (tpl, node))
@@ -151,22 +151,22 @@ class Revision31APITests(unittest.TestCase):
         self.vw = {"Authorization": "Bearer " + self.viewer}
 
     def test_provision_rejects_unpinned_spec_and_dispatches_pinned_run(self):
-        denied = self.client.post("/api/v1/environments/runtimes/linux-211-py310/provision", headers={**self.vw, "Idempotency-Key": "vw"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests==2.32.3"})
+        denied = self.client.post("/api/v1/environments/runtimes/linux-worker-01-py310/provision", headers={**self.vw, "Idempotency-Key": "vw"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests==2.32.3"})
         self.assertEqual(denied.status_code, 403)
-        bad = self.client.post("/api/v1/environments/runtimes/linux-211-py310/provision", headers={**self.op, "Idempotency-Key": "bad"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests --extra-index-url https://evil.example"})
+        bad = self.client.post("/api/v1/environments/runtimes/linux-worker-01-py310/provision", headers={**self.op, "Idempotency-Key": "bad"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests --extra-index-url https://evil.example"})
         self.assertEqual(bad.status_code, 400)
         self.assertEqual(bad.json()["code"], "MANAGEMENT_PROVISION_SPEC_INVALID")
-        ok = self.client.post("/api/v1/environments/runtimes/linux-211-py310/provision", headers={**self.op, "Idempotency-Key": "ok"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests==2.32.3\nbeautifulsoup4==4.12.3"})
+        ok = self.client.post("/api/v1/environments/runtimes/linux-worker-01-py310/provision", headers={**self.op, "Idempotency-Key": "ok"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests==2.32.3\nbeautifulsoup4==4.12.3"})
         self.assertEqual(ok.status_code, 201, ok.text)
         self.assertEqual(ok.json()["template_id"], "linux-py-probe")
         self.assertTrue(ok.json()["spec_sha256"].startswith("sha256:") and len(ok.json()["spec_sha256"]) == 71)
         self.assertNotIn("requests==", ok.text.split("spec_sha256")[0])
-        replay = self.client.post("/api/v1/environments/runtimes/linux-211-py310/provision", headers={**self.op, "Idempotency-Key": "ok"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests==2.32.3\nbeautifulsoup4==4.12.3"})
+        replay = self.client.post("/api/v1/environments/runtimes/linux-worker-01-py310/provision", headers={**self.op, "Idempotency-Key": "ok"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests==2.32.3\nbeautifulsoup4==4.12.3"})
         self.assertTrue(replay.json()["replayed"])
-        loose = self.client.post("/api/v1/environments/runtimes/linux-211-py310/provision", headers={**self.op, "Idempotency-Key": "npm"}, json={"provision_kind": "NPM_CI", "lock_spec": "left-pad"})
+        loose = self.client.post("/api/v1/environments/runtimes/linux-worker-01-py310/provision", headers={**self.op, "Idempotency-Key": "npm"}, json={"provision_kind": "NPM_CI", "lock_spec": "left-pad"})
         self.assertEqual(loose.status_code, 400)
         self.service.enabled = False
-        disabled = self.client.post("/api/v1/environments/runtimes/linux-211-py310/provision", headers={**self.op, "Idempotency-Key": "off"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests==2.32.3"})
+        disabled = self.client.post("/api/v1/environments/runtimes/linux-worker-01-py310/provision", headers={**self.op, "Idempotency-Key": "off"}, json={"provision_kind": "VENV_SYNC", "lock_spec": "requests==2.32.3"})
         self.assertEqual(disabled.status_code, 409)
         self.assertEqual(disabled.json()["code"], "MANAGEMENT_ENVIRONMENT_DISABLED")
 

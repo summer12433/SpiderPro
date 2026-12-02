@@ -446,7 +446,7 @@ def build_service_configs(
             "staging_root": str(staging_root),
             "helper_binary": str(helper_path),
             "helper_sha256": _file_sha256(helper_path),
-            "max_versions": 100,
+            "max_versions": 5000,
         },
         "management_https": {
             "host": "127.0.0.1",

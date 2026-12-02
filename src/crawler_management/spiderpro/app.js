@@ -13711,6 +13711,26 @@ function renderTpTasksFromCache() {
         progBox.appendChild(bar);
       }
       main.appendChild(progBox);
+    } else {
+      const idleBox = document.createElement("div");
+      idleBox.className = "tp-crawl-progress-box is-idle";
+      const idleHead = document.createElement("div");
+      idleHead.className = "tp-crawl-progress-head";
+      const idleTitle = document.createElement("span");
+      idleTitle.className = "tp-crawl-progress-title";
+      idleTitle.textContent = it.active ? "今日待运行" : "任务已暂停";
+      const idleSub = document.createElement("span");
+      idleSub.className = "tp-crawl-progress-stats";
+      idleSub.textContent = it.active ? "等待下次计划触发或手动运行" : "恢复调度或手动点击运行后展示实时统计";
+      idleHead.appendChild(idleTitle);
+      idleHead.appendChild(idleSub);
+      const idleBar = document.createElement("progress");
+      idleBar.className = "tp-crawl-progress-bar is-idle";
+      idleBar.max = 100;
+      idleBar.value = 0;
+      idleBox.appendChild(idleHead);
+      idleBox.appendChild(idleBar);
+      main.appendChild(idleBox);
     }
 
     const metaCols = document.createElement("div");
@@ -13754,7 +13774,7 @@ function renderTpTasksFromCache() {
         }
         throw err;
       }
-    }, true, "primary-button tp-dark-btn"));
+    }, true, "primary-button tp-dark-btn tp-task-act-pill"));
     if (it.backfillTemplateId) {
       const bfBtn = button("🔄 补采", async () => {
         try {
@@ -13769,7 +13789,7 @@ function renderTpTasksFromCache() {
           }
           throw err;
         }
-      }, true, "secondary-button");
+      }, true, "secondary-button tp-task-act-pill");
       bfBtn.title = "手动触发一次断点补采:\n" + (it.backfillCommand || it.backfillTemplateId);
       acts.appendChild(bfBtn);
     }
@@ -13778,16 +13798,21 @@ function renderTpTasksFromCache() {
         await post("/api/v1/runs/" + segment(it.activeRunId) + "/cancel", {});
         showToast("已强制终止运行实例 " + short(it.activeRunId, 10));
         await Promise.all([loadRuns(), loadTpTasksList()]);
-      }, true, "danger-button tp-icon-act-btn"));
+      }, true, "danger-button tp-icon-act-btn tp-task-act-pill"));
     }
     const hBtn = button("🕒", () => openTpTaskHistoryModal(it), false, "secondary-button tp-icon-act-btn");
     hBtn.title = "执行历史";
     acts.appendChild(hBtn);
-    if (it.lastRun) {
-      const lBtn = button("▤", () => openTpLogDrawer(it.lastRun.run_id, it.id), false, "secondary-button tp-icon-act-btn");
+    const lBtn = button("▤", () => {
+      if (it.lastRun && it.lastRun.run_id) openTpLogDrawer(it.lastRun.run_id, it.id);
+    }, false, "secondary-button tp-icon-act-btn");
+    if (it.lastRun && it.lastRun.run_id) {
       lBtn.title = "查看运行日志";
-      acts.appendChild(lBtn);
+    } else {
+      lBtn.disabled = true;
+      lBtn.title = "暂无运行日志";
     }
+    acts.appendChild(lBtn);
     const eBtn = button("✎", () => openTpCreateTaskModal(it), true, "secondary-button tp-icon-act-btn");
     eBtn.title = "编辑任务";
     acts.appendChild(eBtn);

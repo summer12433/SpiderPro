@@ -1,0 +1,68 @@
+name: Publish Source Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish notes for (e.g. v1.0.15)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG}"
+          if [ -z "${TAG}" ] && [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          fi
+          if [ -z "${TAG}" ]; then
+            echo "ERROR: could not resolve release tag" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Create or update source-only GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "${TAG}" <<'PY'
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pat = re.compile(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pat.search(changelog)
+          body = m.group(1).strip() if m else f"Release {tag}."
+          notes = f"## SpiderPro {tag}\n\n{body}\n"
+          pathlib.Path("/tmp/release_notes.md").write_text(notes, encoding="utf-8")
+          PY
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "SpiderPro ${TAG}" --notes-file /tmp/release_notes.md --latest
+          else
+            gh release create "${TAG}" --title "SpiderPro ${TAG}" --notes-file /tmp/release_notes.md --latest
+          fi
+          # Enforce source-only releases: remove any manually attached binary/checksum clutter
+          for rtag in $(gh release list --limit 25 --json tagName --jq '.[].tagName'); do
+            for asset in $(gh release view "${rtag}" --json assets --jq '.assets[].name'); do
+              gh release delete-asset "${rtag}" "${asset}" --yes
+            done
+          done

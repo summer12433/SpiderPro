@@ -13,14 +13,14 @@ class NightlyRunAuditTests(unittest.TestCase):
     def test_evaluate_cluster_readiness_ready_and_issue_detection(self):
         workers = {
             "workers": [
-                {"worker_id": "linux-207", "online": True, "telemetry": {"cpu_percent": 3.0, "mem_percent": 11.0, "disk_percent": 38.8}},
-                {"worker_id": "linux-211", "online": True, "telemetry": {"cpu_percent": 1.0, "mem_percent": 6.2, "disk_percent": 15.1}},
+                {"worker_id": "master-node-01", "online": True, "telemetry": {"cpu_percent": 3.0, "mem_percent": 11.0, "disk_percent": 38.8}},
+                {"worker_id": "linux-worker-01", "online": True, "telemetry": {"cpu_percent": 1.0, "mem_percent": 6.2, "disk_percent": 15.1}},
             ]
         }
         tasks = {
             "tasks": [
                 {
-                    "id": "demo-spider-daily", "worker_id": "linux-211", "trigger_kind": "CRON",
+                    "id": "demo-spider-daily", "worker_id": "linux-worker-01", "trigger_kind": "CRON",
                     "sched_rule": "Cron: 0 2 * * *", "next_run": "2026-11-27T02:00:00+08:00",
                     "active": True, "timeout_sec": 2400, "backfill_command": "python run.py --no-fresh",
                     "backfill_template_id": "tpl-bf",
@@ -32,8 +32,8 @@ class NightlyRunAuditTests(unittest.TestCase):
             "health": {"schema_version": 44},
             "capacity": {"pg_database_bytes": 240000000, "alert_events_count": 2260},
             "certificates": [
-                {"worker_id": "linux-207", "status": "VALID", "certificate_sha256": "a" * 64, "days_remaining": 364},
-                {"worker_id": "linux-211", "status": "VALID", "certificate_sha256": "b" * 64, "days_remaining": 364},
+                {"worker_id": "master-node-01", "status": "VALID", "certificate_sha256": "a" * 64, "days_remaining": 364},
+                {"worker_id": "linux-worker-01", "status": "VALID", "certificate_sha256": "b" * 64, "days_remaining": 364},
             ],
             "checkpoints": [
                 {"checkpoint_id": "pg-drill-1", "checkpoint_kind": "RECOVERY_DRILL", "created_at": "2026-11-26T15:15:00Z"},
