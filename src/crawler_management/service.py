@@ -466,19 +466,48 @@ def _build_worker_agent_config(
     return cfg
 
 
+def _master_root_candidates() -> list[Path]:
+    """Return candidate Master installation roots in priority order (env -> systemd -> docker/dev)."""
+    roots: list[Path] = []
+    env_root = os.environ.get("SPIDERPRO_MASTER_ROOT", "").strip()
+    if env_root:
+        roots.append(Path(env_root))
+    here = Path(__file__).resolve()
+    for idx in (3, 2):
+        if len(here.parents) > idx:
+            cand = here.parents[idx]
+            if cand not in roots:
+                roots.append(cand)
+    return roots
+
+
 def _read_master_public_ca_pem() -> bytes | None:
     """Read optional public CA / public-UI TLS cert PEM for client TLS verification (never private keys)."""
+    candidates: list[Path] = []
     for env_name in ("SPIDERPRO_PUBLIC_UI_CA_CERT", "SPIDERPRO_CA_CERT", "SPIDERPRO_WORKER_CA_CERT"):
         raw = os.environ.get(env_name, "").strip()
         if raw:
-            p = Path(raw)
-            if p.is_file():
-                try:
-                    data = p.read_bytes()
-                    if b"BEGIN CERTIFICATE" in data and b"PRIVATE KEY" not in data:
-                        return data
-                except Exception:
-                    pass
+            candidates.append(Path(raw))
+    for root in _master_root_candidates():
+        candidates.extend([
+            root / "secrets/public-ui/tls.crt",
+            root / "secrets/public-ui/public-ui.crt",
+            root / "pki/ca.crt",
+            root / "secrets/worker-ca/ca.pem",
+        ])
+    seen: set[str] = set()
+    for p in candidates:
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        if p.is_file():
+            try:
+                data = p.read_bytes()
+                if b"BEGIN CERTIFICATE" in data and b"PRIVATE KEY" not in data:
+                    return data
+            except Exception:
+                pass
     return None
 
 
@@ -503,6 +532,15 @@ def _maybe_provision_worker_mtls_bundle(
     ca_key_env = os.environ.get("SPIDERPRO_WORKER_CA_KEY", "").strip()
     ca_cert_path = Path(ca_cert_env) if ca_cert_env else None
     ca_key_path = Path(ca_key_env) if ca_key_env else None
+    if not (ca_cert_path and ca_key_path and ca_cert_path.is_file() and ca_key_path.is_file()):
+        for root in _master_root_candidates():
+            for crt_rel, key_rel in (("secrets/worker-ca/ca.pem", "secrets/worker-ca/ca.key"), ("pki/ca.crt", "pki/ca.key")):
+                c_p, k_p = root / crt_rel, root / key_rel
+                if c_p.is_file() and k_p.is_file():
+                    ca_cert_path, ca_key_path = c_p, k_p
+                    break
+            if ca_cert_path and ca_key_path and ca_cert_path.is_file() and ca_key_path.is_file():
+                break
     if sign_cert and ca_cert_path and ca_cert_path.is_file():
         try:
             raw_ca = ca_cert_path.read_bytes()
@@ -567,32 +605,48 @@ def _maybe_provision_worker_mtls_bundle(
             except Exception:
                 pass
     bin_dir_env = os.environ.get("SPIDERPRO_WORKER_BIN_DIR", "").strip()
+    bin_dirs: list[Path] = []
     if bin_dir_env:
-        bdir = Path(bin_dir_env)
-        if bdir.is_dir():
-            if os_name == "windows":
+        bin_dirs.append(Path(bin_dir_env))
+    for root in _master_root_candidates():
+        for rel in ("worker-bins", "app/worker-bins"):
+            cand_dir = root / rel
+            if cand_dir not in bin_dirs:
+                bin_dirs.append(cand_dir)
+    for bdir in bin_dirs:
+        if not bdir.is_dir():
+            continue
+        if os_name == "windows":
+            if out["agent_bin_bytes"] is None:
                 for cand in (f"worker-agent-windows-{arch}.exe", "worker-agent.exe"):
                     p = bdir / cand
                     if p.is_file():
                         out["agent_bin_name"] = "worker-agent.exe"
                         out["agent_bin_bytes"] = p.read_bytes()
                         break
+            if out["runner_bin_bytes"] is None:
                 for cand in (f"interactive-runner-windows-{arch}.exe", "interactive-runner.exe"):
                     p = bdir / cand
                     if p.is_file():
                         out["runner_bin_name"] = "interactive-runner.exe"
                         out["runner_bin_bytes"] = p.read_bytes()
                         break
-            else:
+            if out["agent_bin_bytes"] is not None and out["runner_bin_bytes"] is not None:
+                break
+        else:
+            if out["agent_bin_bytes"] is None:
                 for cand in (f"worker-agent-linux-{arch}", "worker-agent"):
                     p = bdir / cand
                     if p.is_file():
                         out["agent_bin_name"] = "worker-agent"
                         out["agent_bin_bytes"] = p.read_bytes()
                         break
+            if out["agent_arm64_bytes"] is None:
                 p_arm = bdir / "worker-agent-linux-arm64"
                 if arch == "amd64" and p_arm.is_file():
                     out["agent_arm64_bytes"] = p_arm.read_bytes()
+            if out["agent_bin_bytes"] is not None:
+                break
     return out
 
 
@@ -11582,6 +11636,19 @@ if __name__ == "__main__":
                 existing_ob_id = str(ob_row["onboarding_id"])
         if existing_ob_id:
             onboard_id = existing_ob_id
+            # Re-adding a previously deleted/disabled worker_id must re-activate crawler.workers.status='ACTIVE'
+            # so neither _verify_worker_join_token (HTTP 401) nor Gateway mTLS (WORKER_DISABLED) blocks it.
+            try:
+                with self.transaction() as cur:
+                    cur.execute("SELECT status FROM crawler.workers WHERE worker_id=%s", (clean_wid,))
+                    wrow = cur.fetchone()
+                    if wrow and str(wrow.get("status") or "").upper() != "ACTIVE":
+                        cur.execute(
+                            "SELECT crawler.set_worker_registry_status(%s, 'ACTIVE', %s, %s)",
+                            (clean_wid, actor, uuid4()),
+                        )
+            except Exception:
+                pass
         else:
             onboard_res = self.register_worker_onboarding(
                 actor, clean_wid, resolved_os_fam, "amd64",
@@ -11753,6 +11820,7 @@ if __name__ == "__main__":
         )
         win_start_ps1 = (
             "$ErrorActionPreference = 'Stop'\n"
+            "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\n"
             "$dir = Split-Path -Parent $MyInvocation.MyCommand.Path\n"
             "$base = $dir.Replace('\\', '/')\n"
             "$curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n"
@@ -11899,12 +11967,25 @@ if __name__ == "__main__":
             "$outLog = Join-Path $dir 'worker_daemon.out.log'\n"
             "$errLog = Join-Path $dir 'worker_daemon.err.log'\n"
             "$dpId = Start-DetachedWorkerProcess -PyExe $py -WorkDir $dir -OutPath $outLog -ErrPath $errLog -Cmd @($py, '-u', (Join-Path $dir 'worker_daemon.py')) -BreakawayViaWmi:$useWmiDetached\n"
-            "Start-Sleep -Seconds 2\n"
-            "if (-not (Get-Process -Id $dpId -ErrorAction SilentlyContinue)) {\n"
-            "  $dErr = (Get-Content $errLog -Tail 20 -ErrorAction SilentlyContinue) -join \"`n\"\n"
-            "  throw (\"worker_daemon.py 启动后异常退出 (PID=\" + $dpId + \"): \" + $dErr)\n"
+            "$joinedOk = $false\n"
+            "$lastDiag = ''\n"
+            "for ($w = 0; $w -lt 12; $w++) {\n"
+            "  Start-Sleep -Milliseconds 500\n"
+            "  if (-not (Get-Process -Id $dpId -ErrorAction SilentlyContinue)) {\n"
+            "    $dErr = (Get-Content $errLog -Tail 20 -ErrorAction SilentlyContinue) -join \"`n\"\n"
+            "    throw (\"worker_daemon.py 启动后异常退出 (PID=\" + $dpId + \"): \" + $dErr)\n"
+            "  }\n"
+            "  $oTxt = (Get-Content $outLog -Tail 20 -ErrorAction SilentlyContinue) -join \"`n\"\n"
+            "  if ($oTxt -match 'Joined Master:') { $joinedOk = $true; break }\n"
+            "  if ($oTxt -match 'Heartbeat/Poll retry:') { $lastDiag = (($oTxt -split \"`n\") | Select-Object -Last 2) -join ' ' }\n"
             "}\n"
-            "Write-Host (\"[OK] 环境探针进程已在后台常驻运行 (PID=\" + $dpId + \")\") -ForegroundColor Green\n"
+            "if ($joinedOk) {\n"
+            "  Write-Host (\"[OK] 环境探针已成功连接 Master 并在后台常驻运行 (PID=\" + $dpId + \")\") -ForegroundColor Green\n"
+            "} else {\n"
+            "  $eTxt = (Get-Content $errLog -Tail 10 -ErrorAction SilentlyContinue) -join ' '\n"
+            "  Write-Host (\"[ERROR] 环境探针进程运行中 (PID=\" + $dpId + \")，但尚未成功连接 Master: \" + $lastDiag + ' ' + $eTxt) -ForegroundColor Red\n"
+            "  exit 1\n"
+            "}\n"
             "Get-Content $outLog -Tail 5 -ErrorAction SilentlyContinue\n"
             "Get-Content $errLog -Tail 5 -ErrorAction SilentlyContinue\n"
         )
@@ -12089,7 +12170,7 @@ if __name__ == "__main__":
             "        return out, np\n"
             "    except Exception:\n"
             "        return '', ''\n\n"
-            "def _build_ssl_context():\n"
+            "def _build_ssl_context(check_hostname=True):\n"
             "    ca_env = (os.environ.get('MASTER_CA_CERT') or '').strip()\n"
             "    candidates = []\n"
             "    if ca_env:\n"
@@ -12102,10 +12183,14 @@ if __name__ == "__main__":
             "        if cand and os.path.isfile(cand):\n"
             "            ctx = ssl.create_default_context(cafile=cand)\n"
             "            ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n"
-            "            return ctx\n"
+            "            ctx.verify_flags &= ~getattr(ssl, 'VERIFY_X509_STRICT', 0)\n"
+            "            if not check_hostname:\n"
+            "                ctx.check_hostname = False\n"
+            "                ctx.verify_mode = ssl.CERT_REQUIRED\n"
+            "            return ctx, True\n"
             "    ctx = ssl.create_default_context()\n"
             "    ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n"
-            "    return ctx\n\n"
+            "    return ctx, False\n\n"
             "def _post_json(path, payload, timeout=15):\n"
             "    if not MASTER_URL:\n"
             "        raise RuntimeError('MASTER_URL is required; set it in .env or the shell environment')\n"
@@ -12118,9 +12203,21 @@ if __name__ == "__main__":
             "        headers={'Content-Type': 'application/json', 'Host': parsed_master.netloc, 'Idempotency-Key': 'sp-' + uuid.uuid4().hex},\n"
             "        method='POST',\n"
             "    )\n"
-            "    ssl_ctx = _build_ssl_context() if parsed_master.scheme == 'https' else None\n"
-            "    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:\n"
-            "        return json.loads(resp.read().decode('utf-8') or '{}')\n\n"
+            "    if parsed_master.scheme != 'https':\n"
+            "        with urllib.request.urlopen(req, timeout=timeout) as resp:\n"
+            "            return json.loads(resp.read().decode('utf-8') or '{}')\n"
+            "    ssl_ctx, has_pinned_ca = _build_ssl_context(check_hostname=True)\n"
+            "    try:\n"
+            "        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:\n"
+            "            return json.loads(resp.read().decode('utf-8') or '{}')\n"
+            "    except Exception as exc:\n"
+            "        reason = getattr(exc, 'reason', exc)\n"
+            "        if has_pinned_ca and isinstance(reason, ssl.SSLCertVerificationError):\n"
+            "            # Still enforces CERT_REQUIRED against the bundled private Master CA/cert when accessed via NAT/VPN/secondary IP.\n"
+            "            ssl_ctx2, _ = _build_ssl_context(check_hostname=False)\n"
+            "            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx2) as resp:\n"
+            "                return json.loads(resp.read().decode('utf-8') or '{}')\n"
+            "        raise\n\n"
             "def join_once():\n"
             "    os_name = 'windows' if platform.system().lower().startswith('win') else 'linux'\n"
             "    arch_name = 'arm64' if any(a in platform.machine().lower() for a in ('arm', 'aarch64')) else 'amd64'\n"
@@ -12330,43 +12427,100 @@ if __name__ == "__main__":
             except Exception:
                 pass
         default_pid = f"{clean_wid}-default-env"[:64]
+        visible_rts = self.list_environments(100, include_deleted=False).get("runtimes", [])
         existing_rts = self.list_environments(100, include_deleted=True).get("runtimes", [])
+        visible_pids = {r["profile_id"] for r in visible_rts}
         existing_pids = {r["profile_id"] for r in existing_rts}
-        if default_pid not in existing_pids and python_path:
-            py_obj = {"version": python_version or "3.11", "path": python_path}
-            try:
-                self.create_runtime_profile(
-                    tok_row["actor_id"], default_pid, clean_wid, os_name, clean_arch,
-                    python=py_obj, node=None,
-                    labels=["auto-joined", tok_row["deploy_mode"]],
-                    enabled=True, key=f"{key[:96]}-defenv",
+        active_default_pid = default_pid
+        if python_path:
+            norm_py = python_path.replace("\\", "/").strip().lower()
+            w_vis_rts = [r for r in visible_rts if r.get("worker_id") == clean_wid]
+            enabled_py_match = next(
+                (r for r in w_vis_rts if r.get("enabled") and str(r.get("python_path") or "").replace("\\", "/").strip().lower() == norm_py),
+                None,
+            )
+            if enabled_py_match:
+                active_default_pid = enabled_py_match["profile_id"]
+            else:
+                # Re-enable a visible (non-tombstoned) disabled profile if it points to the exact same Python executable.
+                disabled_py_match = next(
+                    (r for r in sorted(w_vis_rts, key=lambda x: (0 if x.get("profile_id") == default_pid else 1, x.get("profile_id") or ""))
+                     if str(r.get("python_path") or "").replace("\\", "/").strip().lower() == norm_py),
+                    None,
                 )
-            except ManagementError:
-                pass
+                if disabled_py_match:
+                    active_default_pid = disabled_py_match["profile_id"]
+                    try:
+                        self.set_runtime_profile_state(
+                            tok_row["actor_id"], active_default_pid, True, f"{key[:88]}-reenpy"[:128],
+                        )
+                    except ManagementError:
+                        pass
+                else:
+                    ver_slug = re.sub(r"[^0-9]", "", (python_version or "3.11").strip())[:3] or "311"
+                    cand_pids = [
+                        default_pid,
+                        re.sub(r"[^A-Za-z0-9._-]", "-", f"{clean_wid}-{tok_row['deploy_mode']}-py{ver_slug}")[:64],
+                        re.sub(r"[^A-Za-z0-9._-]", "-", f"{clean_wid}-py{ver_slug}-{digest(norm_py.encode('utf-8'))[:6]}")[:64],
+                    ]
+                    target_pid = next((cp for cp in cand_pids if cp not in existing_pids), "")
+                    if target_pid:
+                        py_obj = {"version": python_version or "3.11", "path": python_path}
+                        try:
+                            self.create_runtime_profile(
+                                tok_row["actor_id"], target_pid, clean_wid, os_name, clean_arch,
+                                python=py_obj, node=None,
+                                labels=["auto-joined", tok_row["deploy_mode"]],
+                                enabled=True, key=f"{key[:96]}-defenv",
+                            )
+                            active_default_pid = target_pid
+                            existing_pids.add(target_pid)
+                            visible_pids.add(target_pid)
+                        except ManagementError:
+                            pass
         if node_path:
             norm_np = node_path.replace("\\", "/").strip()
             if os_name == "windows" and norm_np.lower().endswith(".exe"):
                 norm_np = norm_np[:-4] + ".exe"
-            already_nd = any(
-                r.get("worker_id") == clean_wid
-                and not r.get("python_path")
-                and str(r.get("node_path") or "").replace("\\", "/").strip().lower() == norm_np.lower()
-                for r in existing_rts
+            norm_np_low = norm_np.lower()
+            w_vis_rts = [r for r in visible_rts if r.get("worker_id") == clean_wid]
+            enabled_nd_match = next(
+                (r for r in w_vis_rts if r.get("enabled") and not r.get("python_path")
+                 and str(r.get("node_path") or "").replace("\\", "/").strip().lower() == norm_np_low),
+                None,
             )
-            if not already_nd:
-                major_v = (node_version or "20").strip().lstrip("v").split(".", 1)[0] or "20"
-                node_pid = re.sub(r"[^A-Za-z0-9._-]", "-", f"{clean_wid}-nodejs-v{major_v}")[:64]
-                if node_pid not in existing_pids:
+            if not enabled_nd_match:
+                disabled_nd_match = next(
+                    (r for r in w_vis_rts if not r.get("python_path")
+                     and str(r.get("node_path") or "").replace("\\", "/").strip().lower() == norm_np_low),
+                    None,
+                )
+                if disabled_nd_match:
                     try:
-                        self.create_runtime_profile(
-                            tok_row["actor_id"], node_pid, clean_wid, os_name, "amd64",
-                            python=None, node={"version": node_version or "20.11", "path": node_path},
-                            labels=["auto-joined", "nodejs", tok_row["deploy_mode"]],
-                            enabled=True, key=f"{key[:92]}-defnode",
+                        self.set_runtime_profile_state(
+                            tok_row["actor_id"], disabled_nd_match["profile_id"], True, f"{key[:88]}-reennd"[:128],
                         )
                     except ManagementError:
                         pass
-        return {"joined": True, "worker_id": clean_wid, "deploy_mode": tok_row["deploy_mode"], "default_env": default_pid, "bootstrap": res}
+                else:
+                    major_v = (node_version or "20").strip().lstrip("v").split(".", 1)[0] or "20"
+                    node_cands = [
+                        re.sub(r"[^A-Za-z0-9._-]", "-", f"{clean_wid}-nodejs-v{major_v}")[:64],
+                        re.sub(r"[^A-Za-z0-9._-]", "-", f"{clean_wid}-{tok_row['deploy_mode']}-nodejs-v{major_v}")[:64],
+                        re.sub(r"[^A-Za-z0-9._-]", "-", f"{clean_wid}-nodejs-v{major_v}-{digest(norm_np_low.encode('utf-8'))[:6]}")[:64],
+                    ]
+                    node_pid = next((cp for cp in node_cands if cp not in existing_pids), "")
+                    if node_pid:
+                        try:
+                            self.create_runtime_profile(
+                                tok_row["actor_id"], node_pid, clean_wid, os_name, clean_arch,
+                                python=None, node={"version": node_version or "20.11", "path": node_path},
+                                labels=["auto-joined", "nodejs", tok_row["deploy_mode"]],
+                                enabled=True, key=f"{key[:92]}-defnode",
+                            )
+                        except ManagementError:
+                            pass
+        return {"joined": True, "worker_id": clean_wid, "deploy_mode": tok_row["deploy_mode"], "default_env": active_default_pid, "bootstrap": res}
 
     # ------------------------------------------------------------------
     # r50: 100% SpiderPro Full Parity Suite (All 10 Remaining Items)
@@ -16507,6 +16661,35 @@ if __name__ == "__main__":
                         pass
         except Exception:
             pass
+        disabled_environments: list[str] = []
+        try:
+            rts = self.list_environments(100, include_deleted=True).get("runtimes", [])
+            for rt in rts:
+                if rt.get("worker_id") == clean_wid and rt.get("enabled"):
+                    pid = str(rt.get("profile_id") or "")
+                    if not pid:
+                        continue
+                    try:
+                        self.set_runtime_profile_state(
+                            actor, pid, False, f"delwenv:{key[:28]}:{digest(pid.encode('utf-8'))[:12]}"[:128],
+                        )
+                        disabled_environments.append(pid)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # Clear stale per-node environment scan cache & excluded paths so re-adding this worker_id starts clean.
+        try:
+            self.record_entity_lifecycle(
+                actor, "node", f"env_excluded:{clean_wid}"[:128], "UPSERT",
+                {"paths": []}, key=f"delwex:{key[:48]}"[:128],
+            )
+            self.record_entity_lifecycle(
+                actor, "node", f"envscan:{clean_wid}"[:128], "DELETE",
+                {}, key=f"delwsc:{key[:48]}"[:128],
+            )
+        except Exception:
+            pass
         hb_mem = getattr(self, "_portable_heartbeats", None)
         if isinstance(hb_mem, dict):
             hb_mem.pop(clean_wid, None)
@@ -16516,6 +16699,7 @@ if __name__ == "__main__":
                 "deleted_at": datetime.now(timezone.utc).isoformat(),
                 "revoked_certificates": revoked_certs,
                 "paused_schedules": paused_schedules,
+                "disabled_environments": disabled_environments,
             },
             key=key,
         )
@@ -16524,6 +16708,7 @@ if __name__ == "__main__":
             "worker_id": clean_wid,
             "revoked_certificates": revoked_certs,
             "paused_schedules": paused_schedules,
+            "disabled_environments": disabled_environments,
         }
 
     def _resolve_worker_bootstrap_python(self, worker_id: str) -> str:
@@ -16541,7 +16726,7 @@ if __name__ == "__main__":
             for r in candidates:
                 p = str(r["python_path"])
                 labels = {str(label).lower() for label in (r.get("labels") or [])}
-                if p == "/usr/bin/python3" or "system" in labels:
+                if p in ("/usr/local/bin/python3", "/usr/bin/python3") or "system" in labels:
                     return p
         else:
             for r in candidates:

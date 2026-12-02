@@ -414,7 +414,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertEqual(paused, [("sch-on-del", False)])
         self.assertNotIn("node-del-1", svc._portable_heartbeats)
         self.assertTrue(any("decommission_worker_node" in s for s in executed_sql))
-        self.assertEqual(len(lifecycle_calls), 1)
+        self.assertEqual([c[0][2] for c in lifecycle_calls], ["env_excluded:node-del-1", "envscan:node-del-1", "node-del-1"])
 
     def test_onboard_worker_node_cli_config_matches_go_schema(self):
         spec = importlib.util.spec_from_file_location("onboard_worker_node", CODE / "deploy/scripts/onboard_worker_node.py")
@@ -586,6 +586,140 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertNotIn('"cpu_percent": 6.5', dw_txt)
         self.assertIn("def detect_cpu_percent", dw_txt)
         self.assertIn("except ImportError:", dw_txt)
+        self.assertIn("VERIFY_X509_STRICT", dw_txt)
+        self.assertIn("SSLCertVerificationError", dw_txt)
+
+    def test_windows_102_onboarding_fixes_autodiscover_reactivate_and_honest_ps1(self):
+        from crawler_management.service import _maybe_provision_worker_mtls_bundle, _read_master_public_ca_pem
+
+        # 1. Auto-discover public-ui cert, worker-ca, and worker-bins from SPIDERPRO_MASTER_ROOT without explicit env vars
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "secrets/public-ui").mkdir(parents=True)
+            (root / "secrets/public-ui/tls.crt").write_bytes(b"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+            (root / "worker-bins").mkdir(parents=True)
+            (root / "worker-bins/worker-agent-windows-amd64.exe").write_bytes(b"MZ-AGENT")
+            (root / "worker-bins/interactive-runner-windows-amd64.exe").write_bytes(b"MZ-RUNNER")
+            clean_env = {
+                "SPIDERPRO_MASTER_ROOT": str(root),
+                "SPIDERPRO_PUBLIC_UI_CA_CERT": "",
+                "SPIDERPRO_CA_CERT": "",
+                "SPIDERPRO_WORKER_CA_CERT": "",
+                "SPIDERPRO_WORKER_CA_KEY": "",
+                "SPIDERPRO_WORKER_BIN_DIR": "",
+            }
+            with patch.dict("os.environ", clean_env, clear=False):
+                pub = _read_master_public_ca_pem()
+                self.assertIsNotNone(pub)
+                self.assertIn(b"BEGIN CERTIFICATE", pub)
+                bundle = _maybe_provision_worker_mtls_bundle("win-102", "windows", "amd64", 365, sign_cert=False)
+                self.assertEqual(bundle["agent_bin_bytes"], b"MZ-AGENT")
+                self.assertEqual(bundle["runner_bin_bytes"], b"MZ-RUNNER")
+
+        # 2. Re-adding a previously DISABLED worker_id re-activates crawler.workers.status='ACTIVE'
+        svc = object.__new__(ManagementService)
+        svc.list_package_mirrors = lambda: {"pypi": [], "npm": []}
+        svc.record_entity_lifecycle = lambda *a, **kw: None
+        sql_calls: list[str] = []
+
+        class _Cur:
+            def __init__(self):
+                self._last = ""
+            def execute(self, sql, params=None):
+                self._last = sql
+                sql_calls.append(sql)
+            def fetchone(self):
+                if "FROM crawler.worker_onboarding_records" in self._last:
+                    return {"onboarding_id": "11111111-1111-4111-8111-111111111111"}
+                if "SELECT status FROM crawler.workers" in self._last:
+                    return {"status": "DISABLED"}
+                return None
+
+        @contextmanager
+        def fake_tx():
+            yield _Cur()
+
+        svc.transaction = fake_tx
+        res = svc.issue_worker_join_token(
+            "admin", "windows-102", "windows_exe", "windows",
+            host_hint="192.0.2.102", key="k-reactivate-102",
+            request_host="192.0.2.55:18446", request_proto="https",
+        )
+        self.assertTrue(any("set_worker_registry_status" in s for s in sql_calls), sql_calls)
+
+        # 3. Generated start_worker.ps1 sets UTF-8 console encoding and verifies Joined Master before returning 0
+        raw_zip = base64.b64decode(res["windows_bundle_base64"])
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+            ps1_txt = zf.read("start_worker.ps1").decode("utf-8-sig")
+            self.assertIn("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8", ps1_txt)
+            self.assertIn("Joined Master:", ps1_txt)
+            self.assertIn("exit 1", ps1_txt)
+            daemon_txt = zf.read("worker_daemon.py").decode("utf-8")
+            self.assertIn("VERIFY_X509_STRICT", daemon_txt)
+            self.assertIn("SSLCertVerificationError", daemon_txt)
+            self.assertIn("ctx.verify_mode = ssl.CERT_REQUIRED", daemon_txt)
+
+    def test_delete_worker_disables_stale_envs_and_rejoin_creates_new_docker_python_env(self):
+        # 1. delete_worker_node disables stale runtimes & clears stale env_excluded/envscan
+        svc = object.__new__(ManagementService)
+        svc._is_local_master_worker = lambda wid: False
+        svc.list_workers_overview = lambda: {"workers": [{"worker_id": "linux-211", "active_runs": 0}]}
+        svc.operations_audit = lambda *a, **kw: None
+        svc.list_environments = lambda limit=100, include_deleted=False: {
+            "runtimes": [
+                {"profile_id": "linux-211-miniconda-py313", "worker_id": "linux-211", "enabled": True, "python_path": "/root/miniconda3/bin/python"},
+                {"profile_id": "linux-211-nodejs-v18", "worker_id": "linux-211", "enabled": True, "node_path": "/root/.nvm/bin/node"},
+            ]
+        }
+        disabled_pids: list[str] = []
+        svc.set_runtime_profile_state = lambda actor, pid, enabled, key: disabled_pids.append(f"{pid}:{enabled}")
+        lifecycle_ops: list[tuple[str, str, str]] = []
+        svc.record_entity_lifecycle = lambda actor, et, eid, action, payload, *, key: lifecycle_ops.append((et, eid, action))
+
+        class _DelCur:
+            def execute(self, sql, params=None):
+                pass
+            def fetchone(self):
+                return {"revoked": 1}
+            def fetchall(self):
+                return []
+
+        @contextmanager
+        def del_tx():
+            yield _DelCur()
+
+        svc.transaction = del_tx
+        del_res = svc.delete_worker_node("admin", "linux-211", key="k-del-211")
+        self.assertEqual(del_res["disabled_environments"], ["linux-211-miniconda-py313", "linux-211-nodejs-v18"])
+        self.assertIn("linux-211-miniconda-py313:False", disabled_pids)
+        self.assertIn(("node", "env_excluded:linux-211", "UPSERT"), lifecycle_ops)
+        self.assertIn(("node", "envscan:linux-211", "DELETE"), lifecycle_ops)
+
+        # 2. Re-joining linux-211 as Docker with /usr/local/bin/python3 when linux-211-default-env is tombstoned (hidden in include_deleted=False)
+        svc2 = object.__new__(ManagementService)
+        svc2._verify_worker_join_token = lambda wid, tok: {"worker_id": "linux-211", "deploy_mode": "docker", "actor_id": "admin"}
+        svc2.complete_worker_bootstrap = lambda *a, **kw: {"status": "BOOTSTRAP_TELEMETRY_RECORDED"}
+        svc2._record_portable_heartbeat = lambda *a, **kw: None
+        svc2._latest_entity_map = lambda et: {}
+        svc2.record_entity_lifecycle = lambda *a, **kw: None
+        svc2.list_environments = lambda limit=100, include_deleted=False: {
+            "runtimes": (
+                [{"profile_id": "linux-211-default-env", "worker_id": "linux-211", "enabled": False, "python_path": "/usr/local/bin/python3"}]
+                if include_deleted else []
+            )
+        }
+        created_profiles: list[tuple[str, str | None, str | None]] = []
+        svc2.create_runtime_profile = lambda actor, pid, wid, osn, arch, python=None, node=None, **kw: created_profiles.append(
+            (pid, (python or {}).get("path"), (node or {}).get("path"))
+        )
+        jres = svc2.join_worker_with_token(
+            "linux-211", "tpjoin_" + "x" * 32, "11111111-1111-4111-8111-111111111111", "a" * 64,
+            "linux", "docker-host", python_version="3.11.9", python_path="/usr/local/bin/python3",
+            node_version="20.20.2", node_path="/usr/bin/node", key="k-join-211-docker",
+        )
+        self.assertEqual(jres["default_env"], "linux-211-docker-py311")
+        self.assertIn(("linux-211-docker-py311", "/usr/local/bin/python3", None), created_profiles)
+        self.assertIn(("linux-211-nodejs-v20", None, "/usr/bin/node"), created_profiles)
 
 
 if __name__ == "__main__":

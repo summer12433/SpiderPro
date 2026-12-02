@@ -138,7 +138,7 @@ def detect_node() -> tuple[str, str]:
         return "", ""
 
 
-def _build_ssl_context() -> ssl.SSLContext:
+def _build_ssl_context(check_hostname: bool = True) -> tuple[ssl.SSLContext, bool]:
     ca_env = (os.environ.get("MASTER_CA_CERT") or "").strip()
     candidates = []
     if ca_env:
@@ -151,10 +151,14 @@ def _build_ssl_context() -> ssl.SSLContext:
         if cand and os.path.isfile(cand):
             ctx = ssl.create_default_context(cafile=cand)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            return ctx
+            ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+            if not check_hostname:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_REQUIRED
+            return ctx, True
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    return ctx
+    return ctx, False
 
 
 def _post_json(path: str, payload: dict, timeout: int = 15) -> dict:
@@ -173,9 +177,20 @@ def _post_json(path: str, payload: dict, timeout: int = 15) -> dict:
         },
         method="POST",
     )
-    ssl_ctx = _build_ssl_context() if parsed_master.scheme == "https" else None
-    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
-        return json.loads(resp.read().decode("utf-8") or "{}")
+    if parsed_master.scheme != "https":
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    ssl_ctx, has_pinned_ca = _build_ssl_context(check_hostname=True)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except Exception as exc:
+        reason = getattr(exc, "reason", exc)
+        if has_pinned_ca and isinstance(reason, ssl.SSLCertVerificationError):
+            ssl_ctx2, _ = _build_ssl_context(check_hostname=False)
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx2) as resp:
+                return json.loads(resp.read().decode("utf-8") or "{}")
+        raise
 
 
 def join_and_heartbeat() -> None:

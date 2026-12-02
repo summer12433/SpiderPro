@@ -10500,12 +10500,17 @@ if ($("tp-an-generate-btn")) {
         description: desc,
       });
       tpLastIssuedNodeBundle = res;
-      if ($("tp-an-result-title")) $("tp-an-result-title").textContent = "✅ 节点「" + wid + "」双模接入包已就绪";
+      const bundledOk = !!(res.mtls_ready && (tpAddNodeMode === "docker" ? res.docker_agent_bundled : res.windows_agent_bundled));
+      if ($("tp-an-result-title")) {
+        $("tp-an-result-title").textContent = bundledOk
+          ? "✅ 节点「" + wid + "」完整 mTLS 一键接入包已就绪（含证书与可执行程序）"
+          : "⚠️ 节点「" + wid + "」仅生成探针包（Master 未配置在线 CA 或 Worker 二进制，无法执行任务）";
+      }
       if ($("tp-an-token-label")) $("tp-an-token-label").textContent = "JOIN_TOKEN: " + short(res.join_token, 24) + "… (已内置到下载包 .env 中)";
       if ($("tp-an-result-box")) $("tp-an-result-box").hidden = false;
       setTpAddNodeMode(tpAddNodeMode);
       if ($("tp-an-status")) $("tp-an-status").textContent = "";
-      showToast("已生成节点 " + wid + " 的 Docker 与 Windows 绿色双模部署包");
+      showToast(bundledOk ? ("已生成节点 " + wid + " 的完整 mTLS 一键部署包") : ("已生成节点 " + wid + " 的探针包（请先在 Master 配置 CA 与 worker-bins）"), bundledOk ? "ok" : "warn");
       await loadWorkers();
     } catch (err) {
       fail(err, $("tp-an-status"));

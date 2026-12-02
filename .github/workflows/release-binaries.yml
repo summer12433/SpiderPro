@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach release binaries to (e.g. v1.0.10)"
+        description: "Existing release tag to build and attach release binaries to (e.g. v1.0.11)"
         required: true
         type: string
 
@@ -46,7 +46,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Cross-compile static release binaries & package source archive
+      - name: Cross-compile static release binaries
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -56,20 +56,6 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/interactive-runner-windows-amd64.exe ./worker/cmd/interactive-runner
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/gateway-daemon-linux-amd64 ./gateway/cmd/gateway-daemon
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/gateway-daemon-linux-arm64 ./gateway/cmd/gateway-daemon
-          python3 - <<'PY'
-          import pathlib, zipfile
-          root = pathlib.Path(".")
-          out = root / "dist" / "crawler-monitor.zip"
-          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for p in sorted(root.rglob("*")):
-                  if not p.is_file():
-                      continue
-                  rel = p.relative_to(root)
-                  if rel.parts[0] in {".git", "dist", "__pycache__"} or "__pycache__" in rel.parts:
-                      continue
-                  zf.write(p, f"crawler-monitor/{rel.as_posix()}")
-          print(f"PACKAGED: {out} ({out.stat().st_size} bytes)")
-          PY
           cd dist
           BINS=(
             worker-agent-linux-amd64
@@ -118,7 +104,6 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           gh release upload "${TAG}" \
-            dist/crawler-monitor.zip \
             dist/worker-agent-linux-amd64 \
             dist/worker-agent-linux-amd64.sha256 \
             dist/worker-agent-linux-arm64 \
