@@ -109,7 +109,7 @@ func TestLiveJournalCompactsAckedPrefixBeyondLegacyChunkLimit(t *testing.T) {
 	badWM.AckedBytes = int64(badWM.AckedCount)*int64(maxSpoolChunkBytes) + 1
 	badRec.Compacted["STDOUT"] = badWM
 	img.Records[id] = badRec
-	badPath := filepath.Join(t.TempDir(), "corrupt-watermark.json")
+	badPath := filepath.Join(journalTemp(t), "corrupt-watermark.json")
 	rawBad, err := json.Marshal(img)
 	if err != nil {
 		t.Fatal(err)
