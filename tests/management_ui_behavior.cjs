@@ -1776,8 +1776,12 @@ test("full-audit UI fixes: remote dashboard ring telemetry, native Linux subtitl
   const taskCards = s.nodes.get("tp-unified-tasks-list").children;
   assert.equal(taskCards.length, 1);
   const cardDump = JSON.stringify(taskCards[0]);
-  assert.match(cardDump, /局部无直达/);
+  assert.match(cardDump, /局部空结果/);
+  assert.doesNotMatch(cardDump, /无直达/);
   assert.match(cardDump, /自动补采/);
+  // Verify inferWorkerOs does not hardcode host suffix "103" as Windows
+  assert.equal(s.run(`inferWorkerOs("linux-node-103")`), "linux");
+  assert.equal(s.run(`inferWorkerOs("win-worker-01")`), "windows");
 });
 
 test("SpiderPro rebrand, task edit concurrency/backfill restoration, 24h timeout, and one-click backfill trigger", async () => {
@@ -2098,4 +2102,82 @@ test("task cards hide tag chips and show progress/rates only for today (CST) or 
   assert.match(lDump, /python -u run\.py --live/);
   assert.match(lDump, /采集进度 22\/100/);
   assert.match(lDump, /运行中/);
+});
+
+test("log drawer backtrack expands visible window so earlier history is immediately visible and preserves split UTF-8 lines", async () => {
+  const runId = "00000000-0000-4000-8000-000000000999";
+  const attId = "00000000-0000-4000-8000-000000000aaa";
+  const tailLines = [];
+  for (let i = 1; i <= 1600; i += 1) tailLines.push("2026-12-01 16:50:00 | INFO | tail-line-" + i);
+  const splitUtf8 = Buffer.from("2026-12-01 15:26:02 | INFO | 航线任务首条历史日志-UTF8跨块完整\n", "utf8");
+  const cut = Math.floor(splitUtf8.length / 2) + 1;
+  const s = setup((url) => {
+    if (url.includes("/runs/" + runId + "/logs")) {
+      if (url.includes("stream=STDERR")) return { records: [], next_after: -1, has_earlier: false, has_more: false };
+      if (url.includes("before=100")) {
+        return {
+          records: [
+            { seq: 0, data_base64: splitUtf8.subarray(0, cut).toString("base64") },
+            { seq: 1, data_base64: splitUtf8.subarray(cut).toString("base64") },
+          ],
+          first_seq: 0, next_after: 1, has_earlier: false, has_more: false,
+        };
+      }
+      return {
+        records: [{ seq: 100, data_base64: Buffer.from(tailLines.join("\n"), "utf8").toString("base64") }],
+        first_seq: 100, next_after: 100, has_earlier: true, has_more: false,
+      };
+    }
+    if (url.endsWith("/runs/" + runId)) {
+      return {
+        run_id: runId, attempt_id: attId, worker_id: "windows-104", state: "RUNNING",
+        project_version_id: "expedia_off@abc", created_at: "2026-12-01T07:26:00Z",
+      };
+    }
+    return { runs: [] };
+  });
+
+  await s.run(`openTpLogDrawer("${runId}", "expedia_off")`);
+  const outEl = s.nodes.get("tp-log-drawer-output");
+  assert.equal(outEl.children.length, 1501);
+
+  await s.run("loadMoreTpLogDrawer()");
+  const renderedText = outEl.children.map((c) => c.textContent).join("\n");
+  assert.match(renderedText, /航线任务首条历史日志-UTF8跨块完整/, "backtracked earlier line must be visible without needing search filter");
+  assert.doesNotMatch(renderedText, /\uFFFD/, "UTF-8 characters split across chunks must decode cleanly");
+});
+
+test("distribution node cards distinguish portable_probe from mTLS online and edit warns on paused schedule", async () => {
+  const s = setup((url, opts) => {
+    if (url.includes("/api/v1/spiderpro/tasks") && opts && opts.method === "POST") {
+      return { task_id: "paused-job", schedule_enabled: false, schedule_paused_warning: true };
+    }
+    return { tasks: [], schedules: [], runs: [] };
+  });
+  s.run(`
+    cache.workersOverview = [
+      { worker_id: "node-mtls", os: "linux", status: "ACTIVE", online: true, mtls_online: true, connection_mode: "mtls", telemetry: {} },
+      { worker_id: "node-probe", os: "windows", status: "ACTIVE", online: true, mtls_online: false, connection_mode: "portable_probe", telemetry: {} },
+    ];
+    cache.workerOnboardingRecords = [];
+    renderTpDistributionNodes();
+  `);
+  const dump = JSON.stringify(s.nodes.get("tp-dist-node-cards").children);
+  assert.match(dump, /● 已连接/);
+  assert.match(dump, /◐ 仅探针在线 \(未连 mTLS\)/);
+
+  s.run(`
+    globalThis.__lastToastMsg = "";
+    const origShowToast = showToast;
+    showToast = (msg, kind) => { globalThis.__lastToastMsg = String(msg || ""); return origShowToast(msg, kind); };
+    cache.projects = [{ project_id: "proj-a" }];
+    cache.environments = { runtimes: [{ profile_id: "env-a", worker_id: "node-mtls", enabled: true }] };
+    openTpCreateTaskModal({
+      id: "paused-job", projectId: "proj-a", workerId: "node-mtls", envId: "env-a",
+      command: "python main.py", triggerKind: "CRON", cronExpr: "0 3 * * *",
+    });
+  `);
+  await s.nodes.get("tp-ct-submit").click();
+  const toastDump = s.run("globalThis.__lastToastMsg");
+  assert.match(toastDump, /已暂停/);
 });

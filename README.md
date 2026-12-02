@@ -49,7 +49,7 @@ bash install-master.sh
 What happens automatically:
 1. Generates a private `chmod 600` `.env` with cryptographically random PostgreSQL 17 and Redis 7 passwords.
 2. Starts **PostgreSQL 17** and **Redis 7** on an isolated `internal: true` Docker network (**zero host ports exposed**).
-3. Applies forward-only migrations `0001`–`0045` and creates least-privilege non-superuser login roles (`crawler_management_login`, `crawler_gateway_login`, `crawler_relay_login`).
+3. Applies forward-only migrations `0001`–`0047` and creates least-privilege non-superuser login roles (`crawler_management_login`, `crawler_gateway_login`, `crawler_relay_login`).
 4. Issues a self-signed root CA + service TLS/mTLS certificates, runs four-binary `--check-config` preflights, and launches all 5 Master services under a non-root `spiderpro (uid=10001)` container.
 5. Opens SpiderPro at `https://<your-host>:18446/spiderpro` with initial administrator **`admin`** / **`admin123`** (please update in **Profile → Change Password** after first login — custom passwords are preserved across all restarts and upgrades).
 
@@ -80,7 +80,7 @@ See [deploy/quickstart/README.md](deploy/quickstart/README.md) for `.env` option
 - `deploy/quickstart/`: One-command Docker Compose Master deployment (`install-master.sh`, `docker-compose.yml`, `Dockerfile`, `entrypoint.py`)
 - `src/crawler_management/`: FastAPI management plane, scheduler/patrol daemon, RBAC, and `/spiderpro` Web UI
 - `gateway/` & `worker/`: Go mTLS Edge router, Gateway daemon, and Linux/Windows Worker agent
-- `migrations/`: Frozen forward-only PostgreSQL 17 migrations (`0001`–`0045`) and SHA-256 `manifest.json`
+- `migrations/`: Frozen forward-only PostgreSQL 17 migrations (`0001`–`0047`) and SHA-256 `manifest.json`
 - `proto/` & `schemas/`: gRPC/Protobuf and JSON Schema contracts
 - `sdk/`: Zero-dependency `spiderpro_telemetry.py` crawler telemetry reporter
 - `deploy/scripts/`: HTTPS UI proxy, incremental deployer, PG17 backup & isolated DR drill, mTLS cert rotation, and readiness audit CLI

@@ -92,7 +92,7 @@ SpiderPro 提供了面向多节点集群的 **Python / Node.js 虚拟环境统�
 | 配置字段 | 说明 | 示例 |
 | --- | --- | --- |
 | **环境标识 (`profile_id`)** | 唯一英文标识，供任务模板与定时任务绑定 | `flight-spider-py311` |
-| **名称与描述** | 便于团队识别的中文说明与标签 | `航班采集专用环境 (curl_cffi + feapder)` |
+| **名称与描述** | 便于团队识别的中文说明与标签 | `高频协议采集环境 (curl_cffi + feapder)` |
 | **运行语言与解释器** | Python（指定目标版本/路径）或 Node.js | `Python 3.11` |
 | **初始依赖列表** | `requirements.txt` 风格逐行指定包与版本约束 | `curl_cffi==0.7.4`<br>`feapder==1.8.8` |
 | **目标节点分布** | 不选默认本机；可多选多个在线 Worker | `worker-linux-01`, `worker-linux-02` |

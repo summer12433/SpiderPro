@@ -143,6 +143,7 @@ func TestJournalCompactionNeverEvictsUncommittedOrSameRunRecords(t *testing.T) {
 		o.Envelope.AttemptId, _ = newMessageID()
 		o.Envelope.MessageId, _ = newMessageID()
 		acc, _ := workerMessage(o.Envelope, &v2.WorkerTaskMessage_TaskAccepted{TaskAccepted: &v2.TaskAccepted{WorkerId: "worker-01"}})
+		acc.Envelope.CreatedAt = o.Envelope.CreatedAt
 		j2.image.Records[o.Envelope.DispatchId] = journalRecord{
 			Digest:    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			TokenHash: tokenHash(o.Envelope.LeaseToken),
@@ -286,5 +287,84 @@ func TestAgentSessionPrunesCommittedAttemptsPastQuotaInSingleSession(t *testing.
 	}
 	if calls.Load() != total {
 		t.Fatalf("calls=%d want %d", calls.Load(), total)
+	}
+}
+
+func TestJournalPrunesAndEvictsStaleExecutingOnlyAfterTTL(t *testing.T) {
+	j, _ := openTestJournal(t)
+	staleOffer := testOffer()
+	staleOffer.Envelope.DispatchId, _ = newMessageID()
+	staleOffer.Envelope.RunId, _ = newMessageID()
+	staleOffer.Envelope.AttemptId, _ = newMessageID()
+	staleOffer.Envelope.CreatedAt = timestamppb.New(time.Now().UTC().Add(-72 * time.Hour))
+	staleAcc, _ := workerMessage(staleOffer.Envelope, &v2.WorkerTaskMessage_TaskAccepted{TaskAccepted: &v2.TaskAccepted{WorkerId: "worker-01"}})
+	staleAcc.Envelope.CreatedAt = timestamppb.New(time.Now().UTC().Add(-72 * time.Hour))
+	if err := j.admit(context.Background(), staleOffer, staleAcc); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.executing(context.Background(), staleOffer.Envelope.DispatchId); err != nil {
+		t.Fatal(err)
+	}
+
+	freshOffer := testOffer()
+	freshOffer.Envelope.DispatchId, _ = newMessageID()
+	freshOffer.Envelope.RunId, _ = newMessageID()
+	freshOffer.Envelope.AttemptId, _ = newMessageID()
+	freshOffer.Envelope.CreatedAt = timestamppb.New(time.Now().UTC().Add(-2 * time.Hour))
+	freshAcc, _ := workerMessage(freshOffer.Envelope, &v2.WorkerTaskMessage_TaskAccepted{TaskAccepted: &v2.TaskAccepted{WorkerId: "worker-01"}})
+	if err := j.admit(context.Background(), freshOffer, freshAcc); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.executing(context.Background(), freshOffer.Envelope.DispatchId); err != nil {
+		t.Fatal(err)
+	}
+
+	pruned, err := j.PruneStaleExecuting(context.Background(), 36*time.Hour)
+	if err != nil || pruned != 1 {
+		t.Fatalf("expected 1 stale EXECUTING pruned, got pruned=%d err=%v", pruned, err)
+	}
+	if _, found, _ := j.record(context.Background(), staleOffer.Envelope.DispatchId); found {
+		t.Fatal("stale EXECUTING record survived startup prune")
+	}
+	if _, found, _ := j.record(context.Background(), freshOffer.Envelope.DispatchId); !found {
+		t.Fatal("fresh EXECUTING record was wrongly pruned")
+	}
+
+	// Verify fallback eviction on journalFits reserve quota (5 * 4MiB + overhead fits 24MiB;
+	// a 6th ADMITTED/EXECUTING exceeds 24MiB) evicts stale >48h EXECUTING zombies so the
+	// worker never bricks, while fresh <48h EXECUTING records remain protected.
+	j2, _ := openTestJournal(t)
+	var staleID string
+	for i := 0; i < 5; i++ {
+		o := testOffer()
+		o.Envelope.DispatchId, _ = newMessageID()
+		o.Envelope.RunId, _ = newMessageID()
+		o.Envelope.AttemptId, _ = newMessageID()
+		o.Envelope.MessageId, _ = newMessageID()
+		if i == 0 {
+			o.Envelope.CreatedAt = timestamppb.New(time.Now().UTC().Add(-72 * time.Hour))
+			staleID = o.Envelope.DispatchId
+		} else {
+			o.Envelope.CreatedAt = timestamppb.New(time.Now().UTC().Add(-1 * time.Hour))
+		}
+		acc, _ := workerMessage(o.Envelope, &v2.WorkerTaskMessage_TaskAccepted{TaskAccepted: &v2.TaskAccepted{WorkerId: "worker-01"}})
+		acc.Envelope.CreatedAt = o.Envelope.CreatedAt
+		j2.image.Records[o.Envelope.DispatchId] = journalRecord{
+			Digest:    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			TokenHash: tokenHash(o.Envelope.LeaseToken),
+			Phase:     "EXECUTING",
+			Accepted:  redactedWire(acc),
+		}
+	}
+	nextOffer := testOffer()
+	nextOffer.Envelope.DispatchId, _ = newMessageID()
+	nextOffer.Envelope.RunId, _ = newMessageID()
+	nextOffer.Envelope.AttemptId, _ = newMessageID()
+	nextAcc, _ := workerMessage(nextOffer.Envelope, &v2.WorkerTaskMessage_TaskAccepted{TaskAccepted: &v2.TaskAccepted{WorkerId: "worker-01"}})
+	if err := j2.admit(context.Background(), nextOffer, nextAcc); err != nil {
+		t.Fatalf("expected stale >48h EXECUTING fallback eviction to admit new task, got err=%v", err)
+	}
+	if _, found, _ := j2.record(context.Background(), staleID); found {
+		t.Fatal("stale >48h EXECUTING record was not evicted on quota")
 	}
 }

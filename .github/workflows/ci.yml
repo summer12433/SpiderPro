@@ -53,6 +53,7 @@ jobs:
               ("WECOM_KEY", re.compile(rb"qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=([0-9a-fA-F-]{20,})")),
               ("PRIVATE_KEY", re.compile(rb"-----BEGIN (?:EC |RSA |OPENSSH )?PRIVATE KEY-----")),
               ("INTERNAL_PROD_IP", re.compile(rb"\b10\.178\.121\.\d+\b")),
+              ("INTERNAL_WIN_IP", re.compile(rb"\b10\.178\.128\.\d+\b")),
               ("INTERNAL_BASTION_IP", re.compile(rb"\b10\.(?:177\.9|181\.126)\.\d+\b")),
           ]
           bad = []
@@ -160,6 +161,47 @@ jobs:
           assert d["deploy_mode"] == "docker", d
           print("CHECK_OK: live GitHub update API verified:", d["github_repo"], d["current_version"], "->", d["latest_version"], "source=" + d.get("source", ""))
           ' "${UPD_BODY}"
+
+          # 6c. Verify Worker Join-Token (>8 MiB proxy pass-through + valid Windows/Docker ZIPs) & >4KB probe-result
+          JOIN_JSON="/tmp/spiderpro_join_token.json"
+          JOIN_CODE="$(curl -sk -b "${COOKIE_JAR}" -o "${JOIN_JSON}" -w '%{http_code}' \
+            -X POST https://127.0.0.1:18446/api/v1/workers/join-tokens \
+            -H 'Content-Type: application/json' \
+            -H 'Idempotency-Key: ci-join-token-check-1' \
+            -d '{"worker_id":"ci-smoke-win","deploy_mode":"windows_exe","os_family":"windows"}')"
+          test "${JOIN_CODE}" = "201"
+          python3 - "${JOIN_JSON}" <<'PY'
+          import base64, io, json, pathlib, sys, zipfile
+          raw = pathlib.Path(sys.argv[1]).read_bytes()
+          assert len(raw) > 8 * 1024 * 1024, f"expected >8 MiB bundled response, got {len(raw)}"
+          d = json.loads(raw.decode("utf-8"))
+          assert d.get("mtls_ready") is True, d.get("mtls_ready")
+          assert d.get("docker_agent_bundled") is True, d.get("docker_agent_bundled")
+          assert d.get("windows_agent_bundled") is True, d.get("windows_agent_bundled")
+          with zipfile.ZipFile(io.BytesIO(base64.b64decode(d["windows_bundle_base64"]))) as wz:
+              names = set(wz.namelist())
+              assert "bin/worker-agent.exe" in names and "bin/interactive-runner.exe" in names, names
+              assert "etc/worker.json" in names, names
+              ps1 = wz.read("start_worker.ps1")
+              assert ps1.startswith(b"\xef\xbb\xbf"), "start_worker.ps1 missing UTF-8 BOM"
+              assert b"Start-DetachedWorkerProcess" in ps1 and b"icacls" in ps1
+          with zipfile.ZipFile(io.BytesIO(base64.b64decode(d["docker_bundle_base64"]))) as dz:
+              dnames = set(dz.namelist())
+              assert "bin/worker-agent" in dnames and "etc/worker.json" in dnames, dnames
+              cfg = json.loads(dz.read("etc/worker.json").decode("utf-8"))
+              assert "/usr/bin/python3" not in cfg.get("runtime_executables", []), cfg.get("runtime_executables")
+              sh_txt = dz.read("start_worker.sh").decode("utf-8")
+              assert "chmod 0700 /data" in sh_txt and "wait -n" in sh_txt
+          print(f"CHECK_OK: worker join-tokens >8 MiB proxy pass-through ({len(raw)} bytes) & Windows/Docker ZIPs verified")
+          PY
+          PROBE_CODE="$(python3 -c 'import json; print(json.dumps({"join_token":"tpjoin_"+"a"*32,"request_id":"ci-req-1","result":{"pkgs":["pkg==1.0"]*1000}}))' | \
+            curl -sk -o /dev/null -w '%{http_code}' \
+              -X POST https://127.0.0.1:18446/api/v1/workers/ci-smoke-win/probe-result \
+              -H 'Content-Type: application/json' \
+              -H 'Idempotency-Key: ci-probe-big-1' \
+              --data-binary @-)"
+          test "${PROBE_CODE}" != "413"
+          echo "CHECK_OK: >4KB /probe-result accepted past BodyBounds (HTTP ${PROBE_CODE}, not 413)"
 
           # 7. Verify logout invalidates session token server-side immediately
           LOGOUT_CODE="$(curl -sk -b "${COOKIE_JAR}" -o /dev/null -w '%{http_code}' \

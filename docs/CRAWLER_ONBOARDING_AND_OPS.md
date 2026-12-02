@@ -15,7 +15,7 @@
      rep.start()
      for job in jobs:
          # 成功: rep.record_success(job.id, items=len(rows))
-         # 业务无数据: rep.record_empty(job.id, reason="首屏未解析到直达航班")
+         # 业务无数据: rep.record_empty(job.id, reason="目标页面暂无数据")
          # 网络/解析失败: rep.record_tech_failure(job.id, reason="网络请求失败: timeout")
          pass
      rep.record_stored(records=saved_count, payload_bytes=body_bytes)

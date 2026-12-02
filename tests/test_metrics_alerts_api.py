@@ -267,6 +267,53 @@ class MetricsAndAlertsAPITests(unittest.TestCase):
         self.assertEqual(ack_dup.status_code, 409)
         self.assertEqual(ack_dup.json()["code"], "MANAGEMENT_ALERT_ALREADY_ACKNOWLEDGED")
 
+    def test_native_scrapy_feapder_logging_loguru_print_telemetry_parsing(self):
+        parse = self.service._parse_run_telemetry
+        # 1. Scrapy stats on STDERR
+        scrapy_logs = (
+            "2026-11-17 15:50:00 [scrapy.core.engine] DEBUG: Crawled (200) <GET https://example.com>\n"
+            "2026-11-17 15:50:01 [scrapy.statscollectors] INFO: Dumping Scrapy stats:\n"
+            "{'downloader/response_status_count/200': 15,\n"
+            " 'downloader/response_status_count/403': 2,\n"
+            " 'downloader/exception_count': 1,\n"
+            " 'downloader/response_bytes': 45000,\n"
+            " 'item_scraped_count': 12,\n"
+            " 'item_dropped_count': 1,\n"
+            " 'retry/count': 3,\n"
+            " 'spider_exceptions/ValueError': 1}\n"
+        ).encode("utf-8")
+        sc = parse([{"stream": "STDERR", "data": scrapy_logs}])
+        self.assertEqual(sc["requests_succeeded"], 15)
+        self.assertEqual(sc["requests_failed"], 3)
+        self.assertEqual(sc["items_succeeded"], 12)
+        self.assertEqual(sc["items_failed"], 1)
+        self.assertEqual(sc["requests_retried"], 3)
+        self.assertEqual(sc["parse_errors"], 1)
+        self.assertEqual(sc["bytes_crawled"], 45000)
+
+        # 2. Feapder loguru/batch logs
+        feapder_logs = (
+            "2026-11-17 15:51:00 | INFO | feapder.db: 共插入 25 条数据\n"
+            "2026-11-17 15:51:01 | INFO | feapder: 成功请求数: 28\n"
+            "2026-11-17 15:51:02 | ERROR | feapder: 入库失败 2 条\n"
+        ).encode("utf-8")
+        fp = parse([{"stream": "STDERR", "data": feapder_logs}])
+        self.assertEqual(fp["items_succeeded"], 25)
+        self.assertEqual(fp["items_failed"], 2)
+        self.assertEqual(fp["stored_succeeded"], 25)
+        self.assertEqual(fp["requests_succeeded"], 28)
+        self.assertEqual(fp["requests_failed"], 2)
+
+        # 3. Plain Python logging / loguru / httpx / print logs
+        plain_stdout = (
+            'INFO:urllib3.connectionpool:HTTP/1.1" 200\n'
+            '2026-11-17 15:52:00 | INFO | status_code=200 ok\n'
+            '2026-11-17 15:52:01 | ERROR | status_code=503 upstream busy\n'
+        ).encode("utf-8")
+        pl = parse([{"stream": "STDOUT", "data": plain_stdout}])
+        self.assertEqual(pl["requests_succeeded"], 2)
+        self.assertEqual(pl["requests_failed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

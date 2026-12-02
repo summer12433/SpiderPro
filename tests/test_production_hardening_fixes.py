@@ -2302,6 +2302,75 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         self.assertTrue(any("ROLLBACK TO SAVEPOINT sp_cancel_unaccepted_leased" in s for s in executed_sql))
         self.assertTrue(any("enqueue_operator_cancel_intent" in s for s in executed_sql))
 
+    def test_incremental_telemetry_cache_fetches_only_delta_and_matches_full_parse(self):
+        """Per-stream signature enables O(delta) telemetry updates across UTF-8/line splits and matches full parse."""
+        from collections import OrderedDict
+        import threading
+        from crawler_management.service import ManagementService
+
+        svc = object.__new__(ManagementService)
+        svc._telemetry_cache = OrderedDict()
+        svc._telemetry_cache_lock = threading.Lock()
+        svc._telemetry_cache_max = 16
+
+        line0 = "2026-12-01 15:26:02 | INFO | MainThread | 采集任务启动 | 目标=expedia_off | 航线数=5413\n".encode("utf-8")
+        line1 = "2026-12-01 15:26:10 | INFO | expedia-tab-1 | 采集成功 | 航线=ROC_LAX_20261209_20261215 | 航班数=5\n".encode("utf-8")
+        line2 = "2026-12-01 15:26:12 | INFO | expedia-tab-1 | HTTP入库批次成功 | 航班记录数=1 | 请求体=120 bytes\n".encode("utf-8")
+        # Split line1 right across a multi-byte Chinese UTF-8 character between seq=0 and seq=1.
+        split_at = len(line1) // 2 + 1
+        rows_all = [
+            {"run_id": "run-inc", "stream": "STDOUT", "seq": 0, "data": line0 + line1[:split_at]},
+            {"run_id": "run-inc", "stream": "STDOUT", "seq": 1, "data": line1[split_at:]},
+            {"run_id": "run-inc", "stream": "STDOUT", "seq": 2, "data": line2},
+        ]
+        fetch_log = []
+
+        class _PgStreamCur:
+            def __init__(self, visible_rows):
+                self.visible_rows = visible_rows
+                self._res = []
+
+            def execute(self, sql, params=None):
+                if "COUNT(*) AS rec_cnt" in sql:
+                    by_st = {}
+                    for r in self.visible_rows:
+                        cur_cnt, cur_max = by_st.get(r["stream"], (0, -1))
+                        by_st[r["stream"]] = (cur_cnt + 1, max(cur_max, r["seq"]))
+                    self._res = [
+                        {"run_id": "run-inc", "stream": st, "rec_cnt": cnt, "max_seq": mseq}
+                        for st, (cnt, mseq) in by_st.items()
+                    ]
+                elif "AND seq > %s" in sql:
+                    rid, st, old_max = params
+                    fetch_log.append(("delta", st, old_max))
+                    self._res = [r for r in self.visible_rows if r["run_id"] == rid and r["stream"] == st and r["seq"] > old_max]
+                else:
+                    fetch_log.append(("full", len(self.visible_rows)))
+                    self._res = list(self.visible_rows)
+
+            def fetchall(self):
+                return self._res
+
+        # 1. Cold start with seq 0..1 (line1 split across chunks) -> full load once.
+        t1 = svc._get_runs_telemetry_cached(_PgStreamCur(rows_all[:2]), ["run-inc"])["run-inc"]
+        self.assertEqual(t1, ManagementService._parse_run_telemetry(rows_all[:2]))
+        self.assertEqual(t1["progress_total"], 5413)
+        self.assertEqual(t1["routes_succeeded"], 1)
+        self.assertEqual(t1["items_succeeded"], 5)
+        self.assertEqual(fetch_log, [("full", 2)])
+
+        # 2. Unchanged signature -> zero payload queries.
+        t2 = svc._get_runs_telemetry_cached(_PgStreamCur(rows_all[:2]), ["run-inc"])["run-inc"]
+        self.assertEqual(t2, t1)
+        self.assertEqual(fetch_log, [("full", 2)])
+
+        # 3. New seq=2 arrives -> MUST fetch only delta (seq > 1), never full stream.
+        t3 = svc._get_runs_telemetry_cached(_PgStreamCur(rows_all), ["run-inc"])["run-inc"]
+        self.assertEqual(t3, ManagementService._parse_run_telemetry(rows_all))
+        self.assertEqual(t3["stored_succeeded"], 1)
+        self.assertEqual(t3["bytes_crawled"], 120)
+        self.assertEqual(fetch_log, [("full", 2), ("delta", "STDOUT", 1)])
+
 
 if __name__ == "__main__":
     unittest.main()

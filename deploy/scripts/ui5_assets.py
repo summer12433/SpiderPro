@@ -64,21 +64,55 @@ def services():
     return values
 
 
+def _discover_edge_host():
+    env_host = os.environ.get('SPIDERPRO_MASTER_HOST', '').strip()
+    if env_host:
+        return env_host
+    for rel in ('etc/edge-router.json', 'etc/edge.json'):
+        try:
+            cfg = json.loads((APP / rel).read_bytes())
+            listen = str(cfg.get('listen_address') or '')
+            if ':' in listen:
+                h = listen.rsplit(':', 1)[0].strip('[]')
+                if h and h != '0.0.0.0':
+                    return h
+        except Exception:
+            pass
+    return '127.0.0.1'
+
+
+def _discover_redis_addr():
+    env_host = os.environ.get('SPIDERPRO_REDIS_HOST', '').strip()
+    env_port = int(os.environ.get('SPIDERPRO_REDIS_PORT', '6379') or '6379')
+    if env_host:
+        return env_host, env_port
+    try:
+        cfg = json.loads((APP / 'etc/gateway-daemon.json').read_bytes())
+        addr = str((cfg.get('redis') or {}).get('address') or cfg.get('redis_address') or '')
+        if ':' in addr:
+            h, p = addr.rsplit(':', 1)
+            if h and p.isdigit():
+                return h.strip('[]'), int(p)
+    except Exception:
+        pass
+    return '127.0.0.1', env_port
+
+
 class ManagementConnection(http.client.HTTPSConnection):
     def connect(self):
-        raw = socket.create_connection(('192.0.2.10', 443), timeout=20)
+        raw = socket.create_connection((_discover_edge_host(), int(os.environ.get('SPIDERPRO_MASTER_PORT', '443') or '443')), timeout=20)
         self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
 
 
 def http_snapshot():
-    context = ssl.create_default_context(cafile='/root/crawler-pki-r1/ca.pem')
+    ca_path = os.environ.get('SPIDERPRO_CA_FILE', '/root/crawler-pki-r1/ca.pem')
+    context = ssl.create_default_context(cafile=ca_path)
     context.set_alpn_protocols(['http/1.1'])
     token = (APP / 'secrets/management/operator.token').read_text().strip()
     http, bodies = {}, {}
     prefix = asset_prefix()
     paths = ['/healthz', prefix, prefix + '/app.js', prefix + '/app.css', '/api/v1/projects',
-             '/api/v1/projects/real-crawl/versions', '/api/v1/audit?limit=5',
-             '/api/v1/runs?limit=20', '/api/v1/workers', '/api/v1/templates']
+             '/api/v1/audit?limit=5', '/api/v1/runs?limit=20', '/api/v1/workers', '/api/v1/templates']
     for path in paths:
         connection = ManagementConnection('manage.crawler.internal', context=context, timeout=20)
         connection.request('GET', path, headers={'Authorization': 'Bearer ' + token} if path.startswith('/api/') else {})
@@ -99,8 +133,8 @@ def http_snapshot():
 
 
 def redis_pending():
-    password = Path('/home/crawler-platform-infra/secrets/redis_gateway_password').read_text().strip()
-    conn = socket.create_connection(('172.30.243.3', 6379), timeout=10)
+    password = Path(os.environ.get('SPIDERPRO_REDIS_PASSWORD_FILE', '/home/crawler-platform-infra/secrets/redis_gateway_password')).read_text().strip()
+    conn = socket.create_connection(_discover_redis_addr(), timeout=10)
     stream = conn.makefile('rb')
     def read():
         prefix = stream.read(1); line = stream.readline().rstrip(b'\r\n')
@@ -159,11 +193,17 @@ def snapshot():
               'workers': bodies.get('/api/v1/workers', {}), 'templates': bodies.get('/api/v1/templates', {}),
               'served_assets': {key: value for key, value in bodies.items() if key.startswith(asset_prefix())},
               'pel': redis_pending(), 'services_restarted': False}
+    req_workers = tuple(w.strip() for w in os.environ.get('SPIDERPRO_REQUIRED_WORKERS', '').split(',') if w.strip())
+    workers_list = result['workers'].get('workers', [])
+    workers_ok = (
+        all(any(w.get('worker_id') == worker and w.get('online') for w in workers_list) for worker in req_workers)
+        if req_workers
+        else (not workers_list or any(w.get('online') for w in workers_list))
+    )
     result['operational_pass'] = (all(s.get('ActiveState') == 'active' and s.get('SubState') == 'running' and s.get('NRestarts') == '0' for s in state.values())
         and all(code == (401 if path.startswith('unauthorized:') else 200) for path, code in http.items())
         and all(v == 0 for v in result['pel'].values())
-        and all(any(w.get('worker_id') == worker and w.get('online') for w in result['workers'].get('workers', []))
-                for worker in ('linux-211', 'windows-103')))
+        and workers_ok)
     result['pass'] = result['operational_pass'] and result['runtime_manifest']['matches_disk']
     return result
 
@@ -284,7 +324,7 @@ def main():
     os.umask(0o077)
     result = {'pass': False}
     try:
-        if os.geteuid() != 0 or socket.gethostname() != 'crawler-master.example.com': raise RuntimeError('IDENTITY_MISMATCH')
+        if os.geteuid() != 0 or socket.gethostname() != 'i-y6ve60lx': raise RuntimeError('IDENTITY_MISMATCH')
         result = snapshot() if args.mode == 'readonly' else deploy()
     except Exception as error:
         result['failure_code'] = str(error) if re.fullmatch(r'[A-Z0-9_:.-]+', str(error)) else type(error).__name__

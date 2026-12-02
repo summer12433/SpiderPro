@@ -102,7 +102,7 @@ func (c *Client) Run(ctx context.Context, req workerexec.Request) (workerexec.Re
 	if id == 0 || id > MaxRequestID {
 		return result, ErrFrameBudget
 	}
-	frame := RequestFrame{RequestID: id, Argv: req.Argv, Dir: req.Dir, Env: req.Env, Stdin: req.Stdin, TimeoutMS: req.Timeout.Milliseconds(), MaxOutput: req.MaxOutputBytes, Interactive: true, Session: "interactive", Streaming: req.OnOutput != nil}
+	frame := RequestFrame{RequestID: id, Argv: req.Argv, Dir: req.Dir, Env: req.Env, Stdin: req.Stdin, TimeoutMS: req.Timeout.Milliseconds(), MaxOutput: req.MaxOutputBytes, Interactive: true, Session: "interactive", Streaming: req.OnOutput != nil, DropExcessOutput: req.DropExcessOutput}
 	if err = validateRequest(frame, ready.SessionID); err != nil {
 		return result, err
 	}

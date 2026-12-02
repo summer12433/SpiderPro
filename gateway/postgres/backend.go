@@ -1293,29 +1293,36 @@ func (b *Backend) CommitDataBatch(ctx context.Context, p identity.Principal, m *
 			}
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT seq,record_sha256 FROM crawler.stream_records WHERE run_id=$1 AND attempt_id=$2 AND stream=$3 ORDER BY seq`, e.RunId, e.AttemptId, stream)
-	if err != nil {
+	var cnt, minSeq, maxSeq int64
+	if err = tx.QueryRow(ctx, `SELECT COUNT(*), COALESCE(MIN(seq), -1), COALESCE(MAX(seq), -1) FROM crawler.stream_records WHERE run_id=$1 AND attempt_id=$2 AND stream=$3`, e.RunId, e.AttemptId, stream).Scan(&cnt, &minSeq, &maxSeq); err != nil {
 		return none, safe(err)
 	}
 	through := int64(-1)
 	boundary := ""
-	for rows.Next() {
-		var seq int64
-		var recordDigest string
-		if err = rows.Scan(&seq, &recordDigest); err != nil {
-			rows.Close()
+	switch {
+	case cnt == 0 || minSeq > 0:
+		// No contiguous prefix starting at seq=0 yet.
+	case minSeq == 0 && maxSeq < math.MaxInt64 && cnt == maxSeq+1:
+		// Contiguous 0..maxSeq with no gaps (PK enforces unique non-negative seq).
+		if err = tx.QueryRow(ctx, `SELECT record_sha256 FROM crawler.stream_records WHERE run_id=$1 AND attempt_id=$2 AND stream=$3 AND seq=$4`, e.RunId, e.AttemptId, stream, maxSeq).Scan(&boundary); err != nil {
 			return none, safe(err)
 		}
-		if seq == through+1 {
-			through = seq
-			boundary = recordDigest
-		} else if seq > through+1 {
-			break
+		through = maxSeq
+	default:
+		// Gap exists after seq=0: compute the highest contiguous prefix in SQL
+		// so long-running high-volume streams never stream O(N) rows to Go.
+		err = tx.QueryRow(ctx, `SELECT seq, record_sha256 FROM (
+ SELECT seq, record_sha256, ROW_NUMBER() OVER (ORDER BY seq) - 1 AS expected
+ FROM crawler.stream_records
+ WHERE run_id=$1 AND attempt_id=$2 AND stream=$3
+) t WHERE seq = expected ORDER BY seq DESC LIMIT 1`, e.RunId, e.AttemptId, stream).Scan(&through, &boundary)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return none, safe(err)
 		}
-	}
-	rows.Close()
-	if err = rows.Err(); err != nil {
-		return none, safe(err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			through = -1
+			boundary = ""
+		}
 	}
 	commitID, err := uuid()
 	if err != nil {

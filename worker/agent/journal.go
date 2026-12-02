@@ -27,12 +27,28 @@ var errEffectUnknown = errors.New("WORKER_AGENT_EFFECT_UNKNOWN")
 // Only redacted protocol frames and task output are durable. Open holds an
 // exclusive OS lock for the complete lifetime of the Worker process.
 type Journal struct {
-	mu               sync.Mutex
-	path             string
-	image            journalImage
-	unlock           func() error
-	closed, poisoned bool
-	persist          func(string, []byte) error
+	mu                    sync.Mutex
+	path                  string
+	image                 journalImage
+	unlock                func() error
+	closed, poisoned      bool
+	persist               func(string, []byte) error
+	liveStreamByteLimit   int64
+	liveStreamRecordLimit uint64
+}
+
+func (j *Journal) maxLiveBytes() int64 {
+	if j != nil && j.liveStreamByteLimit > 0 {
+		return j.liveStreamByteLimit
+	}
+	return maxLiveStreamBytes
+}
+
+func (j *Journal) maxLiveStreamChunks() uint64 {
+	if j != nil && j.liveStreamRecordLimit > 0 {
+		return j.liveStreamRecordLimit
+	}
+	return maxLiveStreamRecords
 }
 type journalImage struct {
 	Version int                      `json:"version"`
@@ -40,17 +56,18 @@ type journalImage struct {
 	Records map[string]journalRecord `json:"records"`
 }
 type journalRecord struct {
-	Digest       string        `json:"offer_digest"`
-	TokenHash    string        `json:"token_hash"`
-	Phase        string        `json:"phase"` // ADMITTED, EXECUTING (ambiguous), RESULT
-	Accepted     []byte        `json:"accepted"`
-	Started      []byte        `json:"started,omitempty"`
-	Data         []journalData `json:"data,omitempty"`
-	Terminal     []byte        `json:"terminal,omitempty"`
-	TerminalSent bool          `json:"terminal_sent,omitempty"`
-	TerminalAck  bool          `json:"terminal_ack,omitempty"`
-	Chunked      bool          `json:"chunked,omitempty"` // v2 RESULT; false retains v1 seq0 frames unchanged
-	Live         bool          `json:"live,omitempty"`    // v3 EXECUTING/RESULT/SUPERSEDED partial output
+	Digest       string                     `json:"offer_digest"`
+	TokenHash    string                     `json:"token_hash"`
+	Phase        string                     `json:"phase"` // ADMITTED, EXECUTING (ambiguous), RESULT
+	Accepted     []byte                     `json:"accepted"`
+	Started      []byte                     `json:"started,omitempty"`
+	Data         []journalData              `json:"data,omitempty"`
+	Compacted    map[string]streamWatermark `json:"compacted,omitempty"`
+	Terminal     []byte                     `json:"terminal,omitempty"`
+	TerminalSent bool                       `json:"terminal_sent,omitempty"`
+	TerminalAck  bool                       `json:"terminal_ack,omitempty"`
+	Chunked      bool                       `json:"chunked,omitempty"` // v2 RESULT; false retains v1 seq0 frames unchanged
+	Live         bool                       `json:"live,omitempty"`    // v3 EXECUTING/RESULT/SUPERSEDED partial output
 }
 type journalData struct {
 	Wire  []byte `json:"wire"`
@@ -230,25 +247,19 @@ func (j *Journal) change(ctx context.Context, id string, apply func(*journalReco
 	return j.changeWithCompaction(ctx, id, "", apply)
 }
 
+const staleExecutingEvictAge = 48 * time.Hour
+
 type journalEvictCandidate struct {
 	id        string
 	createdAt time.Time
+	tier      int // 0 = committed RESULT, 1 = stale expired EXECUTING (>48h)
 }
 
 func evictableCommittedCandidates(records map[string]journalRecord, excludeDispatchID, excludeRunID string) []journalEvictCandidate {
 	var candidates []journalEvictCandidate
+	now := time.Now().UTC()
 	for key, rec := range records {
-		if key == excludeDispatchID || rec.Phase != "RESULT" || !rec.TerminalAck {
-			continue
-		}
-		allAcked := true
-		for _, d := range rec.Data {
-			if !d.Acked {
-				allAcked = false
-				break
-			}
-		}
-		if !allAcked {
+		if key == excludeDispatchID {
 			continue
 		}
 		m, err := decodeJournalFrame(rec.Accepted)
@@ -259,15 +270,90 @@ func evictableCommittedCandidates(records map[string]journalRecord, excludeDispa
 		if m.Envelope.CreatedAt != nil && m.Envelope.CreatedAt.IsValid() {
 			ts = m.Envelope.CreatedAt.AsTime()
 		}
-		candidates = append(candidates, journalEvictCandidate{id: key, createdAt: ts})
+		if rec.Phase == "RESULT" && rec.TerminalAck {
+			allAcked := true
+			for _, d := range rec.Data {
+				if !d.Acked {
+					allAcked = false
+					break
+				}
+			}
+			if allAcked {
+				candidates = append(candidates, journalEvictCandidate{id: key, createdAt: ts, tier: 0})
+			}
+			continue
+		}
+		// An EXECUTING entry older than 48h (double the 24h max task timeout) cannot
+		// lawfully hold an active PG lease anymore; allow fallback eviction behind
+		// committed RESULT records so dead zombies never brick the journal quota.
+		if rec.Phase == "EXECUTING" && !ts.IsZero() && now.Sub(ts) > staleExecutingEvictAge {
+			candidates = append(candidates, journalEvictCandidate{id: key, createdAt: ts, tier: 1})
+		}
 	}
 	sort.Slice(candidates, func(i, k int) bool {
+		if candidates[i].tier != candidates[k].tier {
+			return candidates[i].tier < candidates[k].tier
+		}
 		if !candidates[i].createdAt.Equal(candidates[k].createdAt) {
 			return candidates[i].createdAt.Before(candidates[k].createdAt)
 		}
 		return candidates[i].id < candidates[k].id
 	})
 	return candidates
+}
+
+// PruneStaleExecuting removes orphaned EXECUTING journal entries older than
+// maxAge (>= 26h, safely past the 24h maximum task timeout). Intended to be
+// called on fresh agent startup before any task is running in this process.
+func (j *Journal) PruneStaleExecuting(ctx context.Context, maxAge time.Duration) (int, error) {
+	if maxAge < 26*time.Hour {
+		maxAge = 26 * time.Hour
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.usable(ctx); err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	var staleIDs []string
+	for key, rec := range j.image.Records {
+		if rec.Phase != "EXECUTING" {
+			continue
+		}
+		m, err := decodeJournalFrame(rec.Accepted)
+		if err != nil || m.Envelope == nil || m.Envelope.CreatedAt == nil || !m.Envelope.CreatedAt.IsValid() {
+			continue
+		}
+		if now.Sub(m.Envelope.CreatedAt.AsTime()) > maxAge {
+			staleIDs = append(staleIDs, key)
+		}
+	}
+	if len(staleIDs) == 0 {
+		return 0, nil
+	}
+	next := journalImage{Version: journalVersion, Worker: j.image.Worker, Records: map[string]journalRecord{}}
+	staleSet := make(map[string]bool, len(staleIDs))
+	for _, id := range staleIDs {
+		staleSet[id] = true
+	}
+	for key, r := range j.image.Records {
+		if !staleSet[key] {
+			next.Records[key] = cloneRecord(r)
+		}
+	}
+	if err := validateImage(next, next.Worker); err != nil {
+		return 0, errors.New("WORKER_JOURNAL_TRANSITION_INVALID")
+	}
+	raw, err := json.Marshal(next)
+	if err != nil || !journalFits(next, len(raw)) {
+		return 0, errors.New("WORKER_JOURNAL_QUOTA")
+	}
+	if err = j.persist(j.path, raw); err != nil {
+		j.poisoned = true
+		return 0, errors.New("WORKER_JOURNAL_COMMIT_FAILED")
+	}
+	j.image = next
+	return len(staleIDs), nil
 }
 
 func (j *Journal) changeWithCompaction(ctx context.Context, id, compactForRunID string, apply func(*journalRecord) error) error {
@@ -455,9 +541,12 @@ func (j *Journal) ackData(ctx context.Context, id string, ack *v2.DurableAck) er
 		if r.Phase != "RESULT" && !(r.Live && r.Phase == "EXECUTING") {
 			return errors.New("WORKER_JOURNAL_RESULT_REQUIRED")
 		}
-		indices, err := ackPrefix(r.Data, ack)
+		indices, noop, err := ackPrefixWithWatermarks(r.Data, r.Compacted, ack)
 		if err != nil {
 			return err
+		}
+		if noop {
+			return nil
 		}
 		for _, i := range indices {
 			d := &r.Data[i]
@@ -470,8 +559,62 @@ func (j *Journal) ackData(ctx context.Context, id string, ack *v2.DurableAck) er
 			b.Records[0].Data = nil
 			d.Wire = redactedWire(m)
 		}
-		return nil
+		return compactLiveAckedPrefix(r, ack.Stream)
 	})
+}
+
+func compactLiveAckedPrefix(r *journalRecord, stream v2.StreamKind) error {
+	if !r.Live {
+		return nil
+	}
+	streamName, ok := streamKindName(stream)
+	if !ok {
+		return nil
+	}
+	var ackedIdx []int
+	for i, d := range r.Data {
+		m, err := decodeJournalFrame(d.Wire)
+		if err != nil {
+			return err
+		}
+		if m.GetDataBatch().Stream != stream {
+			continue
+		}
+		if !d.Acked {
+			break
+		}
+		ackedIdx = append(ackedIdx, i)
+	}
+	if len(ackedIdx) <= liveAckRetainWindow {
+		return nil
+	}
+	dropCount := len(ackedIdx) - liveAckRetainWindow
+	dropSet := make(map[int]bool, dropCount)
+	wm := r.Compacted[streamName]
+	for _, idx := range ackedIdx[:dropCount] {
+		d := r.Data[idx]
+		m, err := decodeJournalFrame(d.Wire)
+		if err != nil {
+			return err
+		}
+		rec := m.GetDataBatch().Records[0]
+		wm.AckedCount++
+		wm.AckedBytes += int64(d.Bytes)
+		wm.BoundarySha = rec.Sha256
+		dropSet[idx] = true
+	}
+	if r.Compacted == nil {
+		r.Compacted = map[string]streamWatermark{}
+	}
+	r.Compacted[streamName] = wm
+	kept := make([]journalData, 0, len(r.Data)-dropCount)
+	for i, d := range r.Data {
+		if !dropSet[i] {
+			kept = append(kept, d)
+		}
+	}
+	r.Data = kept
+	return nil
 }
 func (j *Journal) ackTerminal(ctx context.Context, id string, ack *v2.TerminalCommitted) error {
 	return j.change(ctx, id, func(r *journalRecord) error {
@@ -600,6 +743,9 @@ func validateImage(image journalImage, worker string) error {
 			}
 			ids[m.Envelope.MessageId] = true
 		}
+		if len(r.Compacted) > 0 && (image.Version < 3 || !r.Live || !r.Chunked || len(r.Started) == 0) {
+			return bad()
+		}
 		limit := maxSpoolChunks
 		if r.Live {
 			limit = maxLiveRecords
@@ -608,8 +754,23 @@ func validateImage(image journalImage, worker string) error {
 			return bad()
 		}
 		nextSeq := map[v2.StreamKind]uint64{}
+		uncompactedCount := map[v2.StreamKind]int{}
 		unacked := map[v2.StreamKind]bool{}
-		streamBytes := map[v2.StreamKind]int{}
+		streamBytes := map[v2.StreamKind]int64{}
+		for name, wm := range r.Compacted {
+			kind, ok := parseStreamKindName(name)
+			if !ok || wm.AckedCount == 0 || wm.AckedCount > maxLiveStreamRecords ||
+				wm.AckedBytes <= 0 || wm.AckedBytes > maxLiveStreamBytes ||
+				wm.AckedBytes > int64(wm.AckedCount)*int64(maxSpoolChunkBytes) ||
+				len(wm.BoundarySha) != 64 || wm.BoundarySha != strings.ToLower(wm.BoundarySha) {
+				return bad()
+			}
+			if _, err := hex.DecodeString(wm.BoundarySha); err != nil {
+				return bad()
+			}
+			nextSeq[kind] = wm.AckedCount
+			streamBytes[kind] = wm.AckedBytes
+		}
 		for _, d := range r.Data {
 			m, err := check(d.Wire)
 			if err != nil {
@@ -635,25 +796,29 @@ func validateImage(image journalImage, worker string) error {
 				return bad()
 			}
 			nextSeq[b.Stream]++
-			streamLimit := maxSpoolStreamBytes / maxSpoolChunkBytes
+			uncompactedCount[b.Stream]++
 			if r.Live {
-				streamLimit = maxLiveRecords / 2
-			}
-			if r.Chunked && (len(v.Data) > maxSpoolChunkBytes || nextSeq[b.Stream] > uint64(streamLimit)) {
-				return bad()
+				if len(v.Data) > maxSpoolChunkBytes || uncompactedCount[b.Stream] > maxLiveRecords/2 || nextSeq[b.Stream] > maxLiveStreamRecords {
+					return bad()
+				}
+			} else if r.Chunked {
+				streamLimit := maxSpoolStreamBytes / maxSpoolChunkBytes
+				if len(v.Data) > maxSpoolChunkBytes || nextSeq[b.Stream] > uint64(streamLimit) {
+					return bad()
+				}
 			}
 			if r.Live {
 				if d.Bytes <= 0 || d.Bytes > maxSpoolChunkBytes || (!d.Acked && d.Bytes != len(v.Data)) {
 					return bad()
 				}
-				streamBytes[b.Stream] += d.Bytes
+				streamBytes[b.Stream] += int64(d.Bytes)
 			} else {
 				if d.Bytes != 0 {
 					return bad()
 				}
-				streamBytes[b.Stream] += len(v.Data)
+				streamBytes[b.Stream] += int64(len(v.Data))
 			}
-			streamByteLimit := maxSpoolStreamBytes
+			streamByteLimit := int64(maxSpoolStreamBytes)
 			if r.Live {
 				streamByteLimit = maxLiveStreamBytes
 			}

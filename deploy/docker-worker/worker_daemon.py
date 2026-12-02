@@ -6,6 +6,7 @@ import os
 import platform
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -97,15 +98,63 @@ def detect_memory_mb() -> tuple[int, int]:
     return 1024, 8192
 
 
+def detect_cpu_percent() -> float:
+    try:
+        if os.path.isfile("/proc/stat"):
+            def _read_stat():
+                with open("/proc/stat", "r", encoding="utf-8") as fh:
+                    vals = [int(x) for x in fh.readline().split()[1:9]]
+                idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+                return sum(vals), idle
+            t1, i1 = _read_stat()
+            time.sleep(0.15)
+            t2, i2 = _read_stat()
+            dt = max(1, t2 - t1)
+            return round(max(0.0, min(100.0, (dt - max(0, i2 - i1)) * 100.0 / dt)), 1)
+        if os.name == "nt":
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command",
+                 "(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average"],
+                text=True, timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).strip()
+            if out:
+                return round(max(0.0, min(100.0, float(out))), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
 def detect_node() -> tuple[str, str]:
     np = shutil.which("node") or ""
     if not np:
         return "", ""
     try:
-        out = subprocess.check_output([np, "--version"], text=True, timeout=5).strip().lstrip("v")
+        out = subprocess.check_output(
+            [np, "--version"], text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        ).strip().lstrip("v")
         return out, np
     except Exception:
         return "", ""
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    ca_env = (os.environ.get("MASTER_CA_CERT") or "").strip()
+    candidates = []
+    if ca_env:
+        candidates.append(ca_env if os.path.isabs(ca_env) else os.path.join(_BASE_DIR, ca_env))
+    candidates.extend([
+        os.path.join(_BASE_DIR, "master_ui_ca.pem"),
+        os.path.join(_BASE_DIR, "tls", "ca.pem"),
+    ])
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            ctx = ssl.create_default_context(cafile=cand)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            return ctx
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
 
 
 def _post_json(path: str, payload: dict, timeout: int = 15) -> dict:
@@ -120,25 +169,29 @@ def _post_json(path: str, payload: dict, timeout: int = 15) -> dict:
         headers={
             "Content-Type": "application/json",
             "Host": parsed_master.netloc,
-            "Idempotency-Key": "tp-" + uuid.uuid4().hex,
+            "Idempotency-Key": "sp-" + uuid.uuid4().hex,
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    ssl_ctx = _build_ssl_context() if parsed_master.scheme == "https" else None
+    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
 
 
 def join_and_heartbeat() -> None:
     os_name = "windows" if platform.system().lower().startswith("win") else "linux"
+    arch_name = "arm64" if any(a in platform.machine().lower() for a in ("arm", "aarch64")) else "amd64"
     install_dir, envs_dir, projects_dir = resolve_worker_dirs()
     du = shutil.disk_usage(envs_dir)
     mem_used_mb, mem_total_mb = detect_memory_mb()
+    cpu_pct = detect_cpu_percent()
     nv, np = detect_node()
     payload = {
         "join_token": JOIN_TOKEN,
         "onboarding_id": ONBOARDING_ID,
         "certificate_sha256": CERT_SHA256,
         "os": os_name,
+        "arch": arch_name,
         "worker_hostname": socket.gethostname(),
         "python_version": platform.python_version(),
         "python_path": sys.executable,
@@ -147,21 +200,35 @@ def join_and_heartbeat() -> None:
         "install_dir": install_dir,
         "envs_dir": envs_dir,
         "projects_dir": projects_dir,
-        "cpu_percent": 6.5,
+        "cpu_percent": cpu_pct,
         "mem_used_mb": mem_used_mb,
         "mem_total_mb": mem_total_mb,
         "disk_used_gb": round(du.used / (1024**3), 2),
         "disk_total_gb": round(du.total / (1024**3), 2),
     }
     res = _post_json(f"/api/v1/workers/{WORKER_ID}/join", payload, timeout=15)
-    print("[TaskPyro Worker] Connected:", json.dumps(res, ensure_ascii=False))
+    print("[SpiderPro Worker] Connected:", json.dumps(res, ensure_ascii=False), flush=True)
 
 
 def _execute_probe_task(task: dict) -> dict:
-    import sp_discover
     resolve_worker_dirs()
     mode = task.get("mode") or "discover"
     payload = task.get("payload") or {}
+    try:
+        import sp_discover
+    except ImportError:
+        if mode == "discover":
+            nv, np = detect_node()
+            return {
+                "os": "windows" if os.name == "nt" else "linux",
+                "arch": "arm64" if any(a in platform.machine().lower() for a in ("arm", "aarch64")) else "amd64",
+                "hostname": socket.gethostname(),
+                "pythons": [{"path": sys.executable, "resolved_path": os.path.realpath(sys.executable),
+                             "prefix": sys.prefix, "version": platform.python_version(),
+                             "tag": "system", "kind_label": "Python", "packages": [], "all_packages": []}],
+                "nodes": ([{"path": np, "resolved_path": os.path.realpath(np), "version": nv, "npm_version": ""}] if np else []),
+            }
+        return {"error": "SP_DISCOVER_NOT_BUNDLED"}
     if mode == "create_env":
         return sp_discover.create_managed_venv(payload)
     if mode == "shell":
@@ -198,7 +265,7 @@ if __name__ == "__main__":
                 break
             poll_once()
         except Exception as exc:
-            print("[TaskPyro Worker] Retry:", exc)
+            print("[SpiderPro Worker] Retry:", exc, flush=True)
         if os.environ.get("JOIN_ONCE_EXIT") == "1":
             break
         tick += 1

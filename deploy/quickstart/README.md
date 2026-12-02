@@ -11,7 +11,7 @@ bash install-master.sh
 
 | Component | Network | Host Port | Notes |
 | --- | --- | --- | --- |
-| `postgres` (`postgres:17.11-alpine3.23`) | `spiderpro_internal` (`internal: true`) | **None** | Append-only ledger (`0001`–`0045` applied automatically), least-privilege non-superuser login roles (`crawler_management_login`, `crawler_gateway_login`, `crawler_relay_login`) |
+| `postgres` (`postgres:17.11-alpine3.23`) | `spiderpro_internal` (`internal: true`) | **None** | Append-only ledger (`0001`–`0047` applied automatically), least-privilege non-superuser login roles (`crawler_management_login`, `crawler_gateway_login`, `crawler_relay_login`) |
 | `redis` (`redis:7.4-alpine`) | `spiderpro_internal` (`internal: true`) | **None** | Dedicated Redis 7 Streams (`AOF` enabled, password protected, never shared with business Redis) |
 | `master` (Go + Python non-root `uid=10001`) | `spiderpro_internal` + `spiderpro_public` | `${SPIDERPRO_UI_PORT:-18446}`, `${SPIDERPRO_EDGE_PORT:-18443}` | Auto-generates self-signed CA & TLS/mTLS certs, runs `management-https`, `worker-artifacts`, `gateway-daemon`, `edge-router`, and `public-ui-proxy` (`--require-auth`, HTTP→HTTPS `308`) |
 

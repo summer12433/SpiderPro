@@ -78,6 +78,9 @@ main() {
 
   local BIN_PATH="${WORKER_ROOT}/bin/worker-agent"
   local CFG_PATH="${WORKER_ROOT}/etc/worker-agent.json"
+  if [[ ! -f "$CFG_PATH" && -f "${WORKER_ROOT}/etc/worker.json" ]]; then
+    CFG_PATH="${WORKER_ROOT}/etc/worker.json"
+  fi
   local PREFLIGHT_PATH="${WORKER_ROOT}/deploy/preflight/crawler-platform-worker-worker.sh"
 
   if [[ ! -f "$BIN_PATH" ]]; then
@@ -203,8 +206,20 @@ main() {
     local MAIN_PID
     MAIN_PID="$(systemctl show "$SERVICE_UNIT" -p MainPID --value 2>/dev/null || echo "0")"
     if [[ "$MAIN_PID" =~ ^[0-9]+$ && "$MAIN_PID" -gt 1 ]]; then
-      local CHILDREN_FILE="/proc/${MAIN_PID}/task/${MAIN_PID}/children"
-      if [[ -r "$CHILDREN_FILE" && -n "$(tr -d '[:space:]' < "$CHILDREN_FILE" 2>/dev/null || true)" ]]; then
+      local HAS_CHILDREN=0
+      local CHILD_FILE
+      for CHILD_FILE in /proc/"${MAIN_PID}"/task/*/children; do
+        if [[ -r "$CHILD_FILE" && -n "$(tr -d '[:space:]' < "$CHILD_FILE" 2>/dev/null || true)" ]]; then
+          HAS_CHILDREN=1
+          break
+        fi
+      done
+      if [[ "$HAS_CHILDREN" -eq 0 ]] && command -v pgrep >/dev/null 2>&1; then
+        if pgrep -P "$MAIN_PID" >/dev/null 2>&1; then
+          HAS_CHILDREN=1
+        fi
+      fi
+      if [[ "$HAS_CHILDREN" -eq 1 ]]; then
         echo "[WARN] 检测到 worker-agent (PID=${MAIN_PID}) 存在运行中的采集子进程，拒绝中断任务；请等待任务结束后重试或追加 --force。" >&2
         exit 42
       fi

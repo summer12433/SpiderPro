@@ -21,15 +21,17 @@ func TestSpoolAckCropDoesNotRestoreLiveStreamQuotaAfterRestart(t *testing.T) {
 	liveStart(t, j, o)
 
 	chunk := make([]byte, maxSpoolChunkBytes)
-	totalBlocks := maxLiveStreamBytes / maxSpoolChunkBytes
+	const testByteCap int64 = 4 << 20
+	j.liveStreamByteLimit = testByteCap
+	totalBlocks := int(testByteCap / maxSpoolChunkBytes)
 	frames := make([]*v2.WorkerTaskMessage, 0, totalBlocks)
 	for i := 0; i < totalBlocks; i++ {
 		f := liveAppend(t, j, o, v2.StreamKind_STDOUT, chunk)
 		frames = append(frames, f)
-		if len(frames)%32 == 0 || i == totalBlocks-1 {
-			batchStart := len(frames) - 32
-			if i == totalBlocks-1 && len(frames)%32 != 0 {
-				batchStart = len(frames) - (len(frames) % 32)
+		if len(frames)%16 == 0 || i == totalBlocks-1 {
+			batchStart := len(frames) - 16
+			if i == totalBlocks-1 && len(frames)%16 != 0 {
+				batchStart = len(frames) - (len(frames) % 16)
 			}
 			if batchStart < 0 {
 				batchStart = 0
@@ -43,17 +45,22 @@ func TestSpoolAckCropDoesNotRestoreLiveStreamQuotaAfterRestart(t *testing.T) {
 	}
 
 	beforeRestart := spoolRecord(t, j, id)
-	if len(beforeRestart.Data) != len(frames) {
-		t.Fatalf("crop removed dedup identities: got %d records", len(beforeRestart.Data))
+	wm := beforeRestart.Compacted["STDOUT"]
+	if len(beforeRestart.Data) != liveAckRetainWindow {
+		t.Fatalf("compacted journal should retain exactly %d tail acks, got %d", liveAckRetainWindow, len(beforeRestart.Data))
+	}
+	if wm.AckedCount != uint64(totalBlocks-liveAckRetainWindow) || wm.AckedBytes != int64(totalBlocks-liveAckRetainWindow)*maxSpoolChunkBytes {
+		t.Fatalf("unexpected compacted watermark: %+v", wm)
 	}
 	for i, d := range beforeRestart.Data {
+		origIdx := totalBlocks - liveAckRetainWindow + i
 		stored := spoolFrame(d).GetRecords()[0]
-		if !d.Acked || len(stored.GetData()) != 0 || stored.GetSeq() != uint64(i) || d.Bytes != maxSpoolChunkBytes {
-			t.Fatalf("crop lost stable identity or lifetime accounting at %d: %#v", i, d)
+		if !d.Acked || len(stored.GetData()) != 0 || stored.GetSeq() != uint64(origIdx) || d.Bytes != maxSpoolChunkBytes {
+			t.Fatalf("crop lost stable identity or lifetime accounting at %d: %#v", origIdx, d)
 		}
-		if stored.GetSha256() != frames[i].GetDataBatch().GetRecords()[0].GetSha256() ||
+		if stored.GetSha256() != frames[origIdx].GetDataBatch().GetRecords()[0].GetSha256() ||
 			beforeRestart.Data[i].Wire == nil {
-			t.Fatalf("crop lost digest/frame at %d", i)
+			t.Fatalf("crop lost digest/frame at %d", origIdx)
 		}
 	}
 
@@ -64,15 +71,17 @@ func TestSpoolAckCropDoesNotRestoreLiveStreamQuotaAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen cropped journal: %v", err)
 	}
+	next.liveStreamByteLimit = testByteCap
 	reopened := spoolRecord(t, next, id)
-	if len(reopened.Data) != len(frames) {
-		t.Fatalf("restart changed retained record count: %d", len(reopened.Data))
+	if len(reopened.Data) != liveAckRetainWindow || reopened.Compacted["STDOUT"] != wm {
+		t.Fatalf("restart changed retained window or watermark: data=%d wm=%+v want=%+v", len(reopened.Data), reopened.Compacted["STDOUT"], wm)
 	}
 	for i, d := range reopened.Data {
+		origIdx := totalBlocks - liveAckRetainWindow + i
 		stored := spoolFrame(d).GetRecords()[0]
-		if !d.Acked || d.Bytes != maxSpoolChunkBytes || stored.GetSeq() != uint64(i) ||
-			stored.GetSha256() != frames[i].GetDataBatch().GetRecords()[0].GetSha256() {
-			t.Fatalf("restart lost ACK cursor, digest, or quota at %d: %#v", i, d)
+		if !d.Acked || d.Bytes != maxSpoolChunkBytes || stored.GetSeq() != uint64(origIdx) ||
+			stored.GetSha256() != frames[origIdx].GetDataBatch().GetRecords()[0].GetSha256() {
+			t.Fatalf("restart lost ACK cursor, digest, or quota at %d: %#v", origIdx, d)
 		}
 	}
 	if got := liveErrAppend(next, o, v2.StreamKind_STDOUT, []byte("must stay capped")); got != "WORKER_LIVE_QUOTA" {

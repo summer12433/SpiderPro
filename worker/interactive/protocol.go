@@ -24,7 +24,7 @@ const ProtocolVersion = 1
 const (
 	MaxMessageBytes           = 4 << 20
 	MaxFrameOverhead          = 8
-	MaxChunksPerRun           = 1 << 20
+	MaxChunksPerRun           = 1 << 24
 	MaxArgvCount              = 256
 	MaxArgLength              = 32768
 	MaxEnvCount               = 256
@@ -134,7 +134,8 @@ type RequestFrame struct {
 	// Streaming selects the synchronous dual-stream delivery mode: the Runner
 	// forwards every stdout/stderr byte as OUTPUT_CHUNK and FINISHED carries
 	// only byte counts, never a second copy of the log body.
-	Streaming bool `json:"streaming"`
+	Streaming        bool `json:"streaming"`
+	DropExcessOutput bool `json:"drop_excess_output,omitempty"`
 }
 
 type StartedFrame struct {

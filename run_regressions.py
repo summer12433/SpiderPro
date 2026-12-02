@@ -43,6 +43,7 @@ def _run_secret_scan() -> int:
         ("WECOM_KEY", re.compile(rb"qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=([0-9a-fA-F-]{20,})")),
         ("PRIVATE_KEY", re.compile(rb"-----BEGIN (?:EC |RSA |OPENSSH )?PRIVATE KEY-----")),
         ("INTERNAL_PROD_IP", re.compile(rb"\b10\.178\.121\.\d+\b")),
+        ("INTERNAL_WIN_IP", re.compile(rb"\b10\.178\.128\.\d+\b")),
         ("INTERNAL_BASTION_IP", re.compile(rb"\b10\.(?:177\.9|181\.126)\.\d+\b")),
     ]
     bad: list[str] = []

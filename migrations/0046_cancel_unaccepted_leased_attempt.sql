@@ -8,7 +8,7 @@ CREATE OR REPLACE FUNCTION crawler.cancel_unaccepted_leased_attempt(
     p_dispatch uuid, p_actor_id text, p_message uuid, p_commit uuid, p_reason text
 ) RETURNS TABLE(out_cancelled boolean, out_message uuid)
 LANGUAGE plpgsql SECURITY DEFINER
-SET search_path=pg_catalog,crawler AS 
+SET search_path=pg_catalog,crawler AS $$
 DECLARE
     v_run uuid;
     v_attempt uuid;
@@ -81,7 +81,7 @@ BEGIN
     VALUES(p_commit, clock_timestamp(), 'operator', p_actor_id, 'dispatch.cancel.requested', 'accepted',
         v_worker, v_run, v_attempt, p_dispatch, v_generation, v_payload_hash);
     RETURN QUERY SELECT true, p_message;
-END ;
+END $$;
 
 REVOKE ALL ON FUNCTION crawler.cancel_unaccepted_leased_attempt(uuid,text,uuid,uuid,text)
     FROM PUBLIC, crawler_migrator, crawler_gateway, crawler_relay, crawler_registry;

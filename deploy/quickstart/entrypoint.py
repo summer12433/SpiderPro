@@ -1,6 +1,6 @@
 """SpiderPro quickstart Master entrypoint and supervisor.
 
-Idempotently initializes PostgreSQL 17 migrations (0001..0046), least-privilege
+Idempotently initializes PostgreSQL 17 migrations (0001..0047), least-privilege
 non-superuser database login roles, self-signed TLS/mTLS PKI, strict private
 configurations, and supervises all five Master processes:
   1. management_api.py --management-https (127.0.0.1:18445)
@@ -463,6 +463,7 @@ def build_service_configs(
         "hello_timeout_seconds": 10,
         "idle_timeout_seconds": 60,
         "max_sessions": 64,
+        "max_concurrent_offers": 4,
         "runtime_profiles_file": str(runtime_profiles_file),
         "browser_profiles_file": str(browser_profiles_file),
         "connect_timeout_seconds": 5,
@@ -707,6 +708,13 @@ def main() -> int:
     child_env["PYTHONPATH"] = str(APP_ROOT / "src")
     child_env["SPIDERPRO_MASTER_TLS_PORT"] = edge_port_ext
     child_env["SPIDERPRO_UI_PORT"] = ui_port_ext
+    child_env["SPIDERPRO_TRUST_DOMAIN"] = trust_domain
+    child_env.setdefault("SPIDERPRO_WORKER_CA_CERT", str(pki["ca_crt"].resolve()))
+    child_env.setdefault("SPIDERPRO_WORKER_CA_KEY", str(pki["ca_key"].resolve()))
+    child_env.setdefault("SPIDERPRO_PUBLIC_UI_CA_CERT", str(pki["ca_crt"].resolve()))
+    worker_bins_dir = APP_ROOT / "worker-bins"
+    if worker_bins_dir.is_dir():
+        child_env.setdefault("SPIDERPRO_WORKER_BIN_DIR", str(worker_bins_dir.resolve()))
     if public_host:
         first_host = public_host.split(",")[0].strip()
         if first_host:

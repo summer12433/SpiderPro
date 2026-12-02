@@ -16,4 +16,4 @@
 - [ ] UI behavior tests passed: `node --test tests/management_ui_behavior.cjs`
 - [ ] Or ran unified runner: `python run_regressions.py`
 - [ ] No secrets, private keys, internal IPs, or real webhook keys committed
-- [ ] Existing migrations (`0001`–`0045`) were not modified (new schema changes use a new forward-only migration)
+- [ ] Existing migrations (`0001`–`0047`) were not modified (new schema changes use a new forward-only migration)

@@ -44,7 +44,19 @@ class BodyBounds:
         upload = scope["method"] == "POST" and re.fullmatch(
             r"/api/v1/projects/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/versions", scope["path"])
         large_json = scope["method"] == "POST" and re.fullmatch(
-            r"/api/v1/(?:projects/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/(?:versions/from-edits|debug-run)|environments/runtimes/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/(?:debug-code|admin)|files|(?:spiderpro|taskpyro)/workflows/save)",
+            r"/api/v1/(?:"
+            r"projects/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/(?:versions/from-edits|debug-run)|"
+            r"projects/git-sync|"
+            r"environments/runtimes/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/(?:debug-code|admin|provision|shell)|"
+            r"environments/distributed|"
+            r"workers/[A-Za-z0-9._-]{1,128}/(?:probe-result|bootstrap-complete)|"
+            r"templates/catalog|"
+            r"workflows(?:/hooks/[A-Za-z0-9_-]{20,128})?|"
+            r"ai/chat|"
+            r"settings/env-vars|"
+            r"files|"
+            r"(?:spiderpro|taskpyro)/(?:workflows/save|tasks|entities)"
+            r")",
             scope["path"],
         )
         cap = MAX_UPLOAD_BYTES if upload else (2 * 1024 * 1024 if large_json else 4096)
@@ -691,6 +703,7 @@ class WorkerTokenJoinRequest(BaseModel):
     onboarding_id: str
     certificate_sha256: str
     os: Literal["linux", "windows"]
+    arch: Literal["amd64", "arm64"] = "amd64"
     worker_hostname: str
     python_version: str = ""
     python_path: str = ""
@@ -1500,7 +1513,8 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         return service.issue_worker_join_token(
             p.actor_id, body.worker_id, body.deploy_mode, body.os_family,
             body.host_hint, body.description, body.ttl_hours, key=idempotency_key,
-            request_host=(request.headers.get("host") or ""),
+            request_host=(request.headers.get("x-forwarded-host") or request.headers.get("host") or ""),
+            request_proto=(request.headers.get("x-forwarded-proto") or ""),
         )
 
     @app.post("/api/v1/workers/{worker_id}/join", status_code=201)
@@ -1516,6 +1530,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             body.python_version, body.python_path, body.node_version, body.node_path,
             float(body.cpu_percent), body.mem_used_mb, body.mem_total_mb,
             float(body.disk_used_gb), float(body.disk_total_gb),
+            arch=body.arch,
             install_dir=body.install_dir, envs_dir=body.envs_dir, projects_dir=body.projects_dir,
             key=idempotency_key,
         )
@@ -2756,7 +2771,9 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             p.actor_id, body.worker_id, body.os, body.arch,
             body.worker_host, body.probe_port, body.install_dir,
             body.validity_days, idempotency_key,
-            certificate_sha256=body.certificate_sha256)
+            certificate_sha256=body.certificate_sha256,
+            request_host=(request.headers.get("x-forwarded-host") or request.headers.get("host") or ""),
+        )
 
     @app.post("/api/v1/workers/{worker_id}/bootstrap-complete", status_code=201)
     def complete_worker_bootstrap(worker_id: str, body: WorkerBootstrapCompleteRequest, request: Request,

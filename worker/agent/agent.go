@@ -886,10 +886,12 @@ func (a *Agent) pruneCommittedAttempts(incomingRunID string, active map[string]*
 	type candidate struct {
 		id        string
 		createdAt time.Time
+		tier      int
 	}
+	now := time.Now().UTC()
 	var evictable []candidate
 	for id, old := range a.attempts {
-		if old == nil || active[id] == old || old.phase != "COMMITTED" {
+		if old == nil || active[id] == old {
 			continue
 		}
 		if old.offer == nil || old.offer.Envelope == nil || old.offer.Envelope.RunId == incomingRunID {
@@ -899,9 +901,16 @@ func (a *Agent) pruneCommittedAttempts(incomingRunID string, active map[string]*
 		if old.offer.Envelope.CreatedAt != nil && old.offer.Envelope.CreatedAt.IsValid() {
 			ts = old.offer.Envelope.CreatedAt.AsTime()
 		}
-		evictable = append(evictable, candidate{id: id, createdAt: ts})
+		if old.phase == "COMMITTED" {
+			evictable = append(evictable, candidate{id: id, createdAt: ts, tier: 0})
+		} else if old.phase == "UNKNOWN" && !ts.IsZero() && now.Sub(ts) > staleExecutingEvictAge {
+			evictable = append(evictable, candidate{id: id, createdAt: ts, tier: 1})
+		}
 	}
 	sort.Slice(evictable, func(i, j int) bool {
+		if evictable[i].tier != evictable[j].tier {
+			return evictable[i].tier < evictable[j].tier
+		}
 		if !evictable[i].createdAt.Equal(evictable[j].createdAt) {
 			return evictable[i].createdAt.Before(evictable[j].createdAt)
 		}

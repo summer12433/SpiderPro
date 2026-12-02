@@ -76,6 +76,34 @@ func TestNativeDataBatchHoleDoesNotFabricateAck(t *testing.T) {
 	}
 }
 
+func TestNativeDataBatchContiguousPrefixHandlesGapAndBackfill(t *testing.T) {
+	f := native(t)
+	o := prepareStartedAttempt(t, f, "native-data-gap-backfill")
+	m0 := dataBatchMessage(o, v2.StreamKind_STDOUT, 0, []byte("chunk-0"), nil)
+	m1 := dataBatchMessage(o, v2.StreamKind_STDOUT, 1, []byte("chunk-1"), nil)
+	m3 := dataBatchMessage(o, v2.StreamKind_STDOUT, 3, []byte("chunk-3"), nil)
+	m2 := dataBatchMessage(o, v2.StreamKind_STDOUT, 2, []byte("chunk-2"), nil)
+
+	c0, err := f.backend.CommitDataBatch(context.Background(), f.principal, m0)
+	if err != nil || c0.AckThrough == nil || *c0.AckThrough != 0 || c0.BoundarySHA256 != m0.GetDataBatch().Records[0].Sha256 {
+		t.Fatalf("seq0 commit=%+v err=%v", c0, err)
+	}
+	c1, err := f.backend.CommitDataBatch(context.Background(), f.principal, m1)
+	if err != nil || c1.AckThrough == nil || *c1.AckThrough != 1 || c1.BoundarySHA256 != m1.GetDataBatch().Records[0].Sha256 {
+		t.Fatalf("seq1 commit=%+v err=%v", c1, err)
+	}
+	// Introduce gap at seq=2; prefix must stay pinned at seq=1.
+	c3, err := f.backend.CommitDataBatch(context.Background(), f.principal, m3)
+	if err != nil || c3.AckThrough == nil || *c3.AckThrough != 1 || c3.BoundarySHA256 != m1.GetDataBatch().Records[0].Sha256 {
+		t.Fatalf("gap commit=%+v err=%v", c3, err)
+	}
+	// Backfill seq=2; contiguous prefix must jump cleanly to seq=3.
+	c2, err := f.backend.CommitDataBatch(context.Background(), f.principal, m2)
+	if err != nil || c2.AckThrough == nil || *c2.AckThrough != 3 || c2.BoundarySHA256 != m3.GetDataBatch().Records[0].Sha256 {
+		t.Fatalf("backfill commit=%+v err=%v", c2, err)
+	}
+}
+
 func TestNativeEventBatchBindsEventIdentityAndRejectsConflict(t *testing.T) {
 	f := native(t)
 	o := prepareStartedAttempt(t, f, "native-event-batch")

@@ -274,6 +274,12 @@ PY
   if [[ -f "$SRC_ROOT/deploy/scripts/upgrade-worker.sh" && -d "${APP_ROOT}/deploy/scripts" ]]; then
     atomic_install_file "$SRC_ROOT/deploy/scripts/upgrade-worker.sh" "${APP_ROOT}/deploy/scripts/upgrade-worker.sh" 0755
   fi
+  local extra_scr
+  for extra_scr in onboard_worker_node.py rotate_worker_mtls_cert.py; do
+    if [[ -f "$SRC_ROOT/deploy/scripts/${extra_scr}" && -d "${APP_ROOT}/deploy/scripts" ]]; then
+      atomic_install_file "$SRC_ROOT/deploy/scripts/${extra_scr}" "${APP_ROOT}/deploy/scripts/${extra_scr}" 0750
+    fi
+  done
   find "${APP_ROOT}/app" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
   if [[ -n "$APP_OWNER" ]]; then
     chown -R "$APP_OWNER" "${APP_ROOT}/app"
@@ -337,6 +343,7 @@ PY
   "$PYTHON_BIN" -I -B "${APP_ROOT}/app/migrate_database.py" --plan >/dev/null
   if [[ -n "${SPIDERPRO_PG_DSN:-}" ]]; then
     "$PYTHON_BIN" -I -B - "${APP_ROOT}/app" <<'PY'
+from contextlib import contextmanager
 import os, sys
 from pathlib import Path
 app_dir = Path(sys.argv[1])
@@ -344,17 +351,26 @@ sys.path.insert(0, str(app_dir / "src"))
 import psycopg
 from crawler_storage.migrations import apply_migrations, load_migrations
 
+class _Tx:
+    def __init__(self, conn):
+        self._conn = conn
+    def query(self, sql, params=None):
+        with self._conn.cursor() as cur:
+            cur.execute(sql, params)
+            if cur.description is None:
+                return []
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+    def exec(self, sql):
+        self._conn.execute(sql)
+
 class _Adapter:
     def __init__(self, conn):
         self._conn = conn
-    def execute(self, sql, params=()):
-        with self._conn.cursor() as cur:
-            cur.execute(sql, params)
-            return cur.fetchall() if cur.description else []
-    def commit(self):
-        self._conn.commit()
-    def rollback(self):
-        self._conn.rollback()
+    @contextmanager
+    def transaction(self):
+        with self._conn.transaction():
+            yield _Tx(self._conn)
 
 with psycopg.connect(os.environ["SPIDERPRO_PG_DSN"], autocommit=False) as conn:
     res = apply_migrations(_Adapter(conn), load_migrations(app_dir / "migrations"))
@@ -409,6 +425,9 @@ PY
   if [[ "$SKIP_RESTART" -eq 0 ]]; then
     echo "[5/5] 正在平滑重启管理服务并经 HTTPS 核验健康状态..."
     systemctl restart crawler-platform-master-management-https.service
+    if systemctl list-unit-files crawler-platform-master-worker-artifacts.service >/dev/null 2>&1; then
+      systemctl restart crawler-platform-master-worker-artifacts.service || true
+    fi
     systemctl restart crawler-platform-master-public-ui.service
     local UI_PORT="${SPIDERPRO_UI_PORT:-18446}"
     local MGMT_PORT="${SPIDERPRO_MGMT_PORT:-18445}"

@@ -17,6 +17,7 @@ import (
 
 const DefaultMaxOutputBytes int64 = 1 << 20
 const MaxAllowedOutputBytes int64 = 64 << 20
+const MaxAllowedStreamingOutputBytes int64 = 1 << 30
 const MaxStdinBytes = 8 << 20
 
 var (
@@ -133,7 +134,11 @@ func (r Request) validate() error {
 			return ErrInvalidEnv
 		}
 	}
-	if r.MaxOutputBytes < 0 || r.MaxOutputBytes > MaxAllowedOutputBytes || len(r.Stdin) > MaxStdinBytes || r.Timeout < 0 {
+	maxAllowed := MaxAllowedOutputBytes
+	if r.OnOutput != nil {
+		maxAllowed = MaxAllowedStreamingOutputBytes
+	}
+	if r.MaxOutputBytes < 0 || r.MaxOutputBytes > maxAllowed || len(r.Stdin) > MaxStdinBytes || r.Timeout < 0 {
 		return ErrInvalidLimit
 	}
 	return nil

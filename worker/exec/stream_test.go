@@ -132,3 +132,38 @@ func TestStreamingOnStartedFailureNeverCallsOutput(t *testing.T) {
 		t.Fatalf("started gate err=%v output=%d", err, output)
 	}
 }
+
+func TestStreamingAllowsHighOutputCapAndDropExcessOutputDoesNotFail(t *testing.T) {
+	nonStream := streamingRequest(t, "import sys;sys.stdout.write('ok')")
+	nonStream.MaxOutputBytes = MaxAllowedOutputBytes + 1
+	if _, err := Run(context.Background(), nonStream); !errors.Is(err, ErrInvalidLimit) {
+		t.Fatalf("non-streaming above MaxAllowedOutputBytes err=%v want ErrInvalidLimit", err)
+	}
+
+	var got []byte
+	req := streamingRequest(t, "import sys;sys.stdout.write('ok')")
+	req.MaxOutputBytes = 512 << 20
+	req.OnOutput = func(_ context.Context, stream OutputStream, data []byte) error {
+		if stream == OutputStdout {
+			got = append(got, data...)
+		}
+		return nil
+	}
+	r, err := Run(context.Background(), req)
+	if err != nil || !r.Success() || string(got) != "ok" {
+		t.Fatalf("high streaming cap err=%v result=%s got=%q", err, r, got)
+	}
+
+	var streamed int
+	dropReq := streamingRequest(t, "import sys;sys.stdout.write('a'*4096)")
+	dropReq.MaxOutputBytes = 128
+	dropReq.DropExcessOutput = true
+	dropReq.OnOutput = func(_ context.Context, _ OutputStream, data []byte) error {
+		streamed += len(data)
+		return nil
+	}
+	dr, err := Run(context.Background(), dropReq)
+	if err != nil || dr.ExitCode != 0 || !dr.ExitCodeValid || !dr.StdoutTruncated || streamed != 128 {
+		t.Fatalf("drop excess output err=%v result=%s streamed=%d", err, dr, streamed)
+	}
+}

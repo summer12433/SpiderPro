@@ -1,5 +1,5 @@
 {
-  "execution_enabled": false,
+  "execution_enabled": true,
   "controls_enabled": true,
   "streaming_enabled": true,
   "journal_file": "/opt/crawler-worker/state/journal.json",
@@ -8,7 +8,7 @@
   "service_stop_seconds": 40,
   "worker_id": "linux-worker-01",
   "gateway_address": "master.example.invalid:443",
-  "server_name": "master.example.invalid",
+  "server_name": "worker.crawler.internal",
   "ca_cert_file": "/opt/crawler-worker/tls/ca.pem",
   "client_cert_file": "/opt/crawler-worker/tls/worker.pem",
   "client_key_file": "/opt/crawler-worker/tls/worker-key.pem",
@@ -16,11 +16,21 @@
   "project_root": "/opt/crawler-worker/projects",
   "project_versions_file": "/opt/crawler-worker/etc/versions.json",
   "run_root": "/opt/crawler-worker/runs",
-  "runtime_executables": ["/opt/crawler-worker/runtime/python/bin/python", "/opt/crawler-worker/runtime/node/bin/node"],
+  "runtime_executables": ["/usr/bin/python3", "/opt/crawler-worker/runtime/python/bin/python", "/opt/crawler-worker/runtime/node/bin/node"],
+  "managed_runtime_dir": "/opt/crawler-worker/envs",
+  "project_sync": {
+    "base_url": "https://master.example.invalid:443",
+    "server_name": "worker.crawler.internal",
+    "staging_root": "/opt/crawler-worker/data/staging",
+    "poll_seconds": 15,
+    "timeout_seconds": 120,
+    "max_versions": 100
+  },
   "heartbeat_seconds": 20,
   "backoff_initial_ms": 1000,
   "backoff_max_ms": 60000,
   "dial_seconds": 15,
   "accepted_seconds": 60,
+  "max_concurrent_tasks": 4,
   "max_reconnects": 0
 }

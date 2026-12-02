@@ -350,3 +350,63 @@ func TestFileStoreCrossProcessLockAndAbruptPendingRecovery(t *testing.T) {
 		t.Fatal("child PENDING automatically repeated effect")
 	}
 }
+
+func TestFileStoreEvictsOldestFinalRecordsOnQuota(t *testing.T) {
+	s, _ := openTestStore(t)
+	base := time.Now().UTC().Add(-time.Hour)
+	a := testAssignment()
+	mOld := controlMessage(a, "11111111-1111-4111-8111-000000000000", &agentv2.CancelTask{ReasonCode: "USER_CANCELLED"})
+	digOld, _ := messageDigest(mOld)
+	// Populate maxLedgerRecords completed FINAL records from older dispatches.
+	for i := 0; i < maxLedgerRecords; i++ {
+		id := strings.Replace(storageTestMessage, "bbbbbbbbbbbb", strings.Repeat("0", 12-len(strconvItoa(i)))+strconvItoa(i), 1)
+		rec := LedgerRecord{
+			Ack: Ack{
+				MessageID:         id,
+				RunID:             a.RunID,
+				AttemptID:         a.AttemptID,
+				DispatchID:        "99999999-9999-4999-8999-999999999999",
+				WorkerID:          a.WorkerID,
+				FencingGeneration: 1,
+				Kind:              KindCancel,
+				Status:            StatusApplied,
+				MessageDigest:     digOld,
+			},
+			State:     stateFinal,
+			UpdatedAt: base.Add(time.Duration(i) * time.Millisecond),
+		}
+		s.records[id] = rec
+	}
+	oldestID := strings.Replace(storageTestMessage, "bbbbbbbbbbbb", "000000000000", 1)
+	newestOldID := strings.Replace(storageTestMessage, "bbbbbbbbbbbb", "000000004095", 1)
+
+	r, _ := NewReducer(s)
+	e := &fakeExecutor{}
+	ack, err := r.Handle(context.Background(), a, controlMessage(a, storageTestMessage, &agentv2.CancelTask{ReasonCode: "USER_CANCELLED"}), e)
+	if err != nil || ack.Status != StatusApplied || e.cancelCalls != 1 {
+		t.Fatalf("expected oldest FINAL eviction to succeed, got ack=%+v err=%v calls=%d", ack, err, e.cancelCalls)
+	}
+	if _, ok, _ := s.Get(context.Background(), oldestID); ok {
+		t.Fatal("oldest FINAL record was not evicted on quota")
+	}
+	if _, ok, _ := s.Get(context.Background(), newestOldID); !ok {
+		t.Fatal("newest FINAL record was unexpectedly evicted")
+	}
+	if _, ok, _ := s.Get(context.Background(), storageTestMessage); !ok {
+		t.Fatal("newly inserted record missing after eviction")
+	}
+}
+
+func strconvItoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var digits [20]byte
+	i := len(digits)
+	for v > 0 {
+		i--
+		digits[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(digits[i:])
+}

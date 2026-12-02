@@ -287,7 +287,7 @@ func (r *Runner) serve(ctx context.Context, conn transportConn, id CallerIdentit
 			return runCtx.Err()
 		}
 	}
-	req := workerexec.Request{Argv: request.Argv, Dir: request.Dir, Env: request.Env, Stdin: request.Stdin, Timeout: time.Duration(request.TimeoutMS) * time.Millisecond, MaxOutputBytes: request.MaxOutput}
+	req := workerexec.Request{Argv: request.Argv, Dir: request.Dir, Env: request.Env, Stdin: request.Stdin, Timeout: time.Duration(request.TimeoutMS) * time.Millisecond, MaxOutputBytes: request.MaxOutput, DropExcessOutput: request.DropExcessOutput}
 	req.OnStarted = func(pid int) error {
 		delivery.Lock()
 		defer delivery.Unlock()
@@ -396,7 +396,11 @@ func (r *Runner) serve(ctx context.Context, conn transportConn, id CallerIdentit
 }
 
 func validateRequest(r RequestFrame, _ uint32) error {
-	if r.RequestID < MinRequestID || r.RequestID > MaxRequestID || !r.Interactive || r.Session != "interactive" || len(r.Argv) == 0 || len(r.Argv) > MaxArgvCount || !filepath.IsAbs(r.Argv[0]) || !filepath.IsAbs(r.Dir) || len(r.Env) > MaxEnvCount || len(r.Stdin) > MaxStdinFrameBytes || r.TimeoutMS <= 0 || r.TimeoutMS > 86400000 || r.MaxOutput < 0 || r.MaxOutput > workerexec.MaxAllowedOutputBytes {
+	maxOut := workerexec.MaxAllowedOutputBytes
+	if r.Streaming {
+		maxOut = workerexec.MaxAllowedStreamingOutputBytes
+	}
+	if r.RequestID < MinRequestID || r.RequestID > MaxRequestID || !r.Interactive || r.Session != "interactive" || len(r.Argv) == 0 || len(r.Argv) > MaxArgvCount || !filepath.IsAbs(r.Argv[0]) || !filepath.IsAbs(r.Dir) || len(r.Env) > MaxEnvCount || len(r.Stdin) > MaxStdinFrameBytes || r.TimeoutMS <= 0 || r.TimeoutMS > 86400000 || r.MaxOutput < 0 || r.MaxOutput > maxOut {
 		return ErrRequestDenied
 	}
 	for _, s := range r.Argv {

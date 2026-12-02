@@ -149,7 +149,7 @@ class ManagementIncrementTests(unittest.TestCase):
                 report = increment.deploy(ops)
             self.assertTrue(report["pass"])
             mig23.assert_called_once()
-            self.assertEqual(mig_fwd.call_count, 23)
+            self.assertEqual(mig_fwd.call_count, 24)
             self.assertTrue((root / "app/migrations/0023_schedules.sql").is_file())
             self.assertTrue((root / "app/migrations/0024_environments.sql").is_file())
             self.assertTrue((root / "app/migrations/0025_metrics_alerts.sql").is_file())
@@ -173,6 +173,8 @@ class ManagementIncrementTests(unittest.TestCase):
             self.assertTrue((root / "app/migrations/0043_alert_high_tech_fail_rate.sql").is_file())
             self.assertTrue((root / "app/migrations/0044_task_template_timeout_24h.sql").is_file())
             self.assertTrue((root / "app/migrations/0045_gateway_auto_lease_scan_fn.sql").is_file())
+            self.assertTrue((root / "app/migrations/0046_cancel_unaccepted_leased_attempt.sql").is_file())
+            self.assertTrue((root / "app/migrations/0047_auto_lease_and_worker_lifecycle.sql").is_file())
             self.assertTrue((root / "app/migrations/0046_cancel_unaccepted_leased_attempt.sql").is_file())
 
     def test_migration_payload_rolls_back_created_sql_on_preflight_failure(self):

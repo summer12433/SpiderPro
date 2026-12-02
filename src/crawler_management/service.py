@@ -31,6 +31,7 @@ from psycopg.rows import dict_row
 from crawler_contracts.protocol import Lease, TaskProtocol
 from crawler_contracts.project import ProfileCatalog
 from crawler_contracts.schema import ContractError
+from .telemetry import RunTelemetryAccumulator as _RunTelemetryAccumulator
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9._:@/-]{1,128}")
 WORKER = re.compile(r"[A-Za-z0-9._-]{1,128}")
@@ -38,45 +39,7 @@ SCHEDULE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TIMEZONE_ID = re.compile(r"[A-Za-z0-9_+./-]{1,64}")
 ALERT_CONDITIONS = {"RUN_FAILED", "RUN_TIMED_OUT", "RUN_NO_DATA", "WORKER_OFFLINE", "LEASED_BACKLOG", "RUN_HIGH_TECH_FAIL_RATE"}
 ALERT_SEVERITIES = {"INFO", "WARNING", "CRITICAL"}
-_CRAWLED_RE = re.compile(r"^CRAWLED\s+(None|[0-9]{3})\s+\S+\s+bytes=([0-9]+)")
-_TEL_SCRAPY_STATS_RE = re.compile(r"'(downloader/response_status_count/(\d{3})|downloader/exception_count|downloader/response_bytes|item_scraped_count|item_dropped_count|retry/count|spider_exceptions/[^']+)':\s*(\d+)")
-_TEL_SCRAPY_LINE_RE = re.compile(r"Crawled\s+\((\d{3})\)\s+<")
-_TEL_DAY_PROG_RE = re.compile(r"(?:日期进度|完成日期)\s*[=：:]\s*(\d+)\s*/\s*(\d+)")
-_TEL_PROG_RE = re.compile(r"(?:(?<![日期完成])进度|(?<!未)完成|progress|completed)\s*[=：:]\s*(\d+)\s*/\s*(\d+)", re.I)
-_TEL_TOT_HINT_RE = re.compile(r"(?:当日选中|当日航线|待采集总数|任务总数)\s*[=：:]\s*(\d+)")
-_TEL_TOT_ROUTE_RE = re.compile(r"航线数\s*[=：:]\s*(\d+)")
-_TEL_CN_PROG_RE = re.compile(r"(?:\|\s*采集进度\s*\||^采集进度\b)")
-_TEL_CN_OK_RE = re.compile(r"(?:\|\s*采集成功\s*\||^采集成功\b)")
-_TEL_CN_FAIL_RE = re.compile(r"(?:\|\s*采集失败\s*\||^采集失败\b)")
-_TEL_CN_BATCH_OK_RE = re.compile(r"\|\s*HTTP入库批次成功\s*\|")
-_TEL_CN_BATCH_FAIL_RE = re.compile(r"\|\s*HTTP入库批次失败\s*\|")
-_TEL_CN_RETRY_RE = re.compile(r"(?:触发HTTP\s*\d+\s*退避重试|退避重试|换会话重试|网络异常[，,]?\s*准备重试|准备重试\s*\|)")
-_TEL_CN_SUMMARY_RE = re.compile(r"(?:\|\s*(?:采集任务完成|单日采集完成|滚动采集完成)\s*\|)")
-_TEL_CN_PERF_RE = re.compile(r"(?:阶段耗时与异常汇总|全轮性能汇总)")
-_TEL_VAL_OK_RE = re.compile(r"成功\s*[=：:]\s*(\d+)")
-_TEL_VAL_NN_RE = re.compile(r"无直达\s*[=：:]\s*(\d+)")
-_TEL_VAL_TF_RE = re.compile(r"技术失败\s*[=：:]\s*(\d+)")
-_TEL_VAL_IT_RE = re.compile(r"收到航班\s*[=：:]\s*(\d+)")
-_TEL_VAL_ST_RE = re.compile(r"(?:已入库|入库记录)\s*[=：:]\s*(\d+)")
-_TEL_VAL_CNT_RE = re.compile(r"(?:航班数|条数|记录数|数据数|items)\s*[=：:]\s*(\d+)", re.I)
-_TEL_VAL_ROUTE_ST_RE = re.compile(r"(?:HTTP接口入库数|入库记录|入库数|入库条数)\s*[=：:]\s*(\d+)")
-_TEL_VAL_TARGET_RE = re.compile(r"(?:航线|目标|URL|任务)\s*[=：:]\s*([^\s|]+)", re.I)
-_TEL_VAL_REASON_RE = re.compile(r"原因\s*[=：:]\s*([^|\r\n]+)")
-_TEL_VAL_BATCH_FL_RE = re.compile(r"(?:航班记录数|记录数|入库数)\s*[=：:]\s*(\d+)")
-_TEL_VAL_BATCH_BYTES_RE = re.compile(r"请求体\s*[=：:]\s*(\d+)\s*bytes?", re.I)
-_TEL_VAL_SUM_OK_RE = re.compile(r"(?:成功航线|成功任务)\s*[=：:]\s*(\d+)")
-_TEL_VAL_SUM_FL_RE = re.compile(r"(?:失败航线|失败任务)\s*[=：:]\s*(\d+)")
-_TEL_VAL_SUM_HF_RE = re.compile(r"HTTP失败\s*[=：:]\s*(\d+)")
-_TEL_VAL_SUM_IT_RE = re.compile(r"(?:收到航班|采集条数)\s*[=：:]\s*(\d+)")
-_TEL_VAL_SUM_ST_RE = re.compile(r"(?:HTTP航班提交|入库提交|入库记录|已入库)\s*[=：:]\s*(\d+)")
-_TEL_VAL_429_RE = re.compile(r"HTTP429\s*[=：:]\s*(\d+)")
-_TEL_VAL_TR_RE = re.compile(r"传输重试\s*[=：:]\s*(\d+)")
-_TEL_FEAPDER_INS_RE = re.compile(r"(?:共插入|批量入库|入库成功|共导出数据|保存数据|抓取成功)\s*[:：]?\s*(\d+)\s*条?")
-_TEL_FEAPDER_FAIL_RE = re.compile(r"(?:入库失败|抓取失败)\s*[:：]?\s*(\d+)\s*条?")
-_TEL_FEAPDER_REQ_OK_RE = re.compile(r"成功请求数\s*[:：]\s*(\d+)")
-_TEL_FEAPDER_REQ_FAIL_RE = re.compile(r"失败请求数\s*[:：]\s*(\d+)")
-_TEL_HTTP_RE = re.compile(r'(?:HTTP/\d(?:\.\d)?"\s+|status(?:_code)?\s*[=:]\s*|HTTP\s+)(\d{3})\b')
-_TEL_ERR_LINE_RE = re.compile(r"(?:\|\s*(?:ERROR|CRITICAL)\s*\||\[(?:ERROR|CRITICAL)\]|^(?:ERROR|CRITICAL):|Traceback \(most recent call last\):)")
+INTERNAL_ENV_PROBE_PROJECT_ID = "sp-node-env-probe"
 ACCESS_RESOURCES = {"project", "worker", "runtime", "schedule", "file_namespace"}
 ACCESS_PERMISSIONS = {"read", "execute", "deploy", "manage"}
 FILE_NAMESPACES = {"PROJECT_DATA", "RUN_OUTPUT"}
@@ -119,6 +82,7 @@ _FIXED_TZS = {
     "Asia/Shanghai": timezone(timedelta(hours=8)),
     "Asia/Tokyo": timezone(timedelta(hours=9)),
 }
+
 _CPU_SAMPLE_LOCK = threading.Lock()
 _PREV_PROC_STAT: dict[str, tuple[int, int]] = {}
 
@@ -385,17 +349,34 @@ def _detect_master_tls_port() -> int:
     return int(raw) if raw.isdigit() and 1 <= int(raw) <= 65535 else 443
 
 
-def _detect_master_tls_endpoint() -> str:
+def _detect_master_tls_endpoint(request_host: str = "") -> str:
     env_ep = os.environ.get("SPIDERPRO_MASTER_TLS_ENDPOINT", "").strip()
     if env_ep:
         return env_ep
+    if os.environ.get("SPIDERPRO_MASTER_HOST", "").strip():
+        return f"{_detect_master_advertise_host()}:{_detect_master_tls_port()}"
+    clean_rh = (request_host or "").strip()
+    rh_host = clean_rh.split(":", 1)[0].strip("[]").lower()
+    if (
+        rh_host
+        and rh_host not in {"localhost", "127.0.0.1", "::1"}
+        and not rh_host.endswith(".internal")
+        and re.fullmatch(r"[a-z0-9._-]{1,128}", rh_host)
+    ):
+        return f"{rh_host}:{_detect_master_tls_port()}"
     return f"{_detect_master_advertise_host()}:{_detect_master_tls_port()}"
 
 
-def _detect_master_http_url(request_host: str = "") -> str:
+def _detect_master_http_url(request_host: str = "", request_proto: str = "") -> str:
     env_u = os.environ.get("SPIDERPRO_PUBLIC_URL", "").strip()
     if env_u:
         return env_u.rstrip("/")
+    proto = (request_proto or "").strip().lower()
+    if proto not in {"http", "https"}:
+        proto = "https" if (
+            os.environ.get("SPIDERPRO_TLS_CERT", "").strip()
+            or os.environ.get("SPIDERPRO_PUBLIC_UI_CA_CERT", "").strip()
+        ) else "http"
     clean_rh = (request_host or "").strip()
     rh_host = clean_rh.split(":", 1)[0].lower()
     if (
@@ -404,9 +385,215 @@ def _detect_master_http_url(request_host: str = "") -> str:
         and not rh_host.endswith(".internal")
         and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", clean_rh)
     ):
-        return f"http://{clean_rh}"
+        return f"{proto}://{clean_rh}"
     ui_port = os.environ.get("SPIDERPRO_UI_PORT", "18446").strip() or "18446"
-    return f"http://{_detect_master_advertise_host()}:{ui_port}"
+    return f"{proto}://{_detect_master_advertise_host()}:{ui_port}"
+
+
+def _build_worker_agent_config(
+    *,
+    worker_id: str,
+    os_name: str,
+    install_dir: str,
+    master_endpoint: str,
+    runtime_executables: list[str] | None = None,
+    max_concurrent_tasks: int = 4,
+    interactive_pipe: str = "",
+    interactive_runner_sid: str = "",
+) -> dict:
+    """Render a Go worker-agent fileConfig matching worker/cmd/worker-agent/main.go (DisallowUnknownFields)."""
+    base = (install_dir or ("C:\\CrawlerWorker" if os_name == "windows" else "/home/crawler-platform-worker")).rstrip("/\\")
+    sep = "\\" if os_name == "windows" else "/"
+    if os_name == "windows":
+        base = base.replace("/", "\\")
+    else:
+        base = base.replace("\\", "/")
+    default_exes = (
+        ["C:\\ProgramData\\miniconda3\\python.exe"]
+        if os_name == "windows"
+        else ["/usr/bin/python3"]
+    )
+    exes = [
+        (str(p).strip().replace("/", "\\") if os_name == "windows" else str(p).strip())
+        for p in (runtime_executables or default_exes)
+        if str(p).strip()
+    ]
+    if not exes:
+        exes = default_exes
+    trust_domain = os.environ.get("SPIDERPRO_TRUST_DOMAIN", "crawler.internal").strip() or "crawler.internal"
+    worker_sni = f"worker.{trust_domain}"
+    def _jp(*parts: str) -> str:
+        return sep.join((base, *parts))
+    cfg: dict = {
+        "execution_enabled": True,
+        "controls_enabled": True,
+        "streaming_enabled": True,
+        "journal_file": _jp("state", "journal.json"),
+        "control_file": _jp("state", "controls.json"),
+        "service_name": "CrawlerWorkerAgent" if os_name == "windows" else "crawler-worker",
+        "service_stop_seconds": 40,
+        "worker_id": worker_id,
+        "gateway_address": master_endpoint,
+        "server_name": worker_sni,
+        "ca_cert_file": _jp("tls", "ca.pem"),
+        "client_cert_file": _jp("tls", "worker.pem"),
+        "client_key_file": _jp("tls", "worker-key.pem"),
+        "managed_projects_enabled": True,
+        "project_root": _jp("projects"),
+        "project_versions_file": _jp("etc", "versions.json"),
+        "run_root": _jp("runs"),
+        "runtime_executables": exes,
+        "managed_runtime_dir": _jp("envs"),
+        "project_sync": {
+            "base_url": f"https://{master_endpoint}",
+            "server_name": worker_sni,
+            "staging_root": _jp("data", "staging"),
+            "poll_seconds": 15,
+            "timeout_seconds": 120,
+            "max_versions": 100,
+        },
+        "heartbeat_seconds": 20,
+        "backoff_initial_ms": 1000,
+        "backoff_max_ms": 60000,
+        "dial_seconds": 15,
+        "accepted_seconds": 60,
+        "max_concurrent_tasks": max(1, min(16, int(max_concurrent_tasks or 4))),
+        "max_reconnects": 0,
+    }
+    if os_name == "windows" and interactive_pipe and interactive_runner_sid:
+        cfg["interactive_pipe"] = interactive_pipe
+        cfg["interactive_runner_sid"] = interactive_runner_sid
+    return cfg
+
+
+def _read_master_public_ca_pem() -> bytes | None:
+    """Read optional public CA / public-UI TLS cert PEM for client TLS verification (never private keys)."""
+    for env_name in ("SPIDERPRO_PUBLIC_UI_CA_CERT", "SPIDERPRO_CA_CERT", "SPIDERPRO_WORKER_CA_CERT"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            p = Path(raw)
+            if p.is_file():
+                try:
+                    data = p.read_bytes()
+                    if b"BEGIN CERTIFICATE" in data and b"PRIVATE KEY" not in data:
+                        return data
+                except Exception:
+                    pass
+    return None
+
+
+def _maybe_provision_worker_mtls_bundle(
+    worker_id: str, os_name: str, arch: str, validity_days: int, *, sign_cert: bool = True,
+) -> dict:
+    """Optionally sign a real SPIFFE mTLS cert and collect staged worker-agent binaries when configured on Master."""
+    import subprocess
+    out: dict = {
+        "cert_provision_mode": "MANUAL_CERT_REQUIRED",
+        "certificate_sha256": "",
+        "ca_pem": None,
+        "cert_pem": None,
+        "key_pem": None,
+        "agent_bin_name": "",
+        "agent_bin_bytes": None,
+        "agent_arm64_bytes": None,
+        "runner_bin_name": "",
+        "runner_bin_bytes": None,
+    }
+    ca_cert_env = os.environ.get("SPIDERPRO_WORKER_CA_CERT", "").strip()
+    ca_key_env = os.environ.get("SPIDERPRO_WORKER_CA_KEY", "").strip()
+    ca_cert_path = Path(ca_cert_env) if ca_cert_env else None
+    ca_key_path = Path(ca_key_env) if ca_key_env else None
+    if sign_cert and ca_cert_path and ca_cert_path.is_file():
+        try:
+            raw_ca = ca_cert_path.read_bytes()
+            if b"BEGIN CERTIFICATE" in raw_ca and b"PRIVATE KEY" not in raw_ca:
+                out["ca_pem"] = raw_ca
+        except Exception:
+            pass
+    if sign_cert and ca_cert_path and ca_key_path and ca_cert_path.is_file() and ca_key_path.is_file():
+        openssl_bin = shutil.which("openssl")
+        if openssl_bin and WORKER.fullmatch(worker_id):
+            days = max(1, min(825, int(validity_days or 365)))
+            trust_domain = os.environ.get("SPIDERPRO_TRUST_DOMAIN", "crawler.internal").strip() or "crawler.internal"
+            ext_txt = (
+                "[req]\n"
+                "distinguished_name = dn\n"
+                "req_extensions = v3_req\n"
+                "prompt = no\n"
+                "[dn]\n"
+                f"CN = {worker_id}\n"
+                "[v3_req]\n"
+                "basicConstraints = critical, CA:FALSE\n"
+                "keyUsage = critical, digitalSignature, keyEncipherment\n"
+                "extendedKeyUsage = clientAuth\n"
+                f"subjectAltName = URI:spiffe://{trust_domain}/workers/{worker_id}\n"
+            )
+            try:
+                with tempfile.TemporaryDirectory(prefix="sp-cert-") as td:
+                    tdir = Path(td)
+                    key_p = tdir / "worker-key.pem"
+                    csr_p = tdir / "worker.csr"
+                    crt_p = tdir / "worker.pem"
+                    ext_p = tdir / "ext.cnf"
+                    srl_p = tdir / "ca.srl"
+                    ext_p.write_text(ext_txt, encoding="utf-8")
+                    subprocess.run(
+                        [openssl_bin, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key_p)],
+                        check=True, capture_output=True, timeout=20,
+                    )
+                    subprocess.run(
+                        [openssl_bin, "req", "-new", "-key", str(key_p), "-config", str(ext_p), "-out", str(csr_p)],
+                        check=True, capture_output=True, timeout=20,
+                    )
+                    subprocess.run(
+                        [
+                            openssl_bin, "x509", "-req", "-in", str(csr_p),
+                            "-CA", str(ca_cert_path), "-CAkey", str(ca_key_path),
+                            "-CAcreateserial", "-CAserial", str(srl_p),
+                            "-out", str(crt_p), "-days", str(days), "-sha256",
+                            "-extfile", str(ext_p), "-extensions", "v3_req",
+                        ],
+                        check=True, capture_output=True, timeout=20,
+                    )
+                    der = subprocess.run(
+                        [openssl_bin, "x509", "-in", str(crt_p), "-outform", "DER"],
+                        check=True, capture_output=True, timeout=15,
+                    ).stdout
+                    out["certificate_sha256"] = hashlib.sha256(der).hexdigest()
+                    out["cert_pem"] = crt_p.read_bytes()
+                    out["key_pem"] = key_p.read_bytes()
+                    out["ca_pem"] = ca_cert_path.read_bytes()
+                    out["cert_provision_mode"] = "CA_SIGNED"
+            except Exception:
+                pass
+    bin_dir_env = os.environ.get("SPIDERPRO_WORKER_BIN_DIR", "").strip()
+    if bin_dir_env:
+        bdir = Path(bin_dir_env)
+        if bdir.is_dir():
+            if os_name == "windows":
+                for cand in (f"worker-agent-windows-{arch}.exe", "worker-agent.exe"):
+                    p = bdir / cand
+                    if p.is_file():
+                        out["agent_bin_name"] = "worker-agent.exe"
+                        out["agent_bin_bytes"] = p.read_bytes()
+                        break
+                for cand in (f"interactive-runner-windows-{arch}.exe", "interactive-runner.exe"):
+                    p = bdir / cand
+                    if p.is_file():
+                        out["runner_bin_name"] = "interactive-runner.exe"
+                        out["runner_bin_bytes"] = p.read_bytes()
+                        break
+            else:
+                for cand in (f"worker-agent-linux-{arch}", "worker-agent"):
+                    p = bdir / cand
+                    if p.is_file():
+                        out["agent_bin_name"] = "worker-agent"
+                        out["agent_bin_bytes"] = p.read_bytes()
+                        break
+                p_arm = bdir / "worker-agent-linux-arm64"
+                if arch == "amd64" and p_arm.is_file():
+                    out["agent_arm64_bytes"] = p_arm.read_bytes()
+    return out
 
 
 def _infer_os_from_hints(worker_id: str = "", *hints: str | None) -> str:
@@ -477,6 +664,9 @@ def scan_host():
             sys_drive + r"\\CrawlerEnvs\\*\\Scripts\\python.exe",
             sys_drive + r"\\CrawlerWorker\\envs\\*\\Scripts\\python.exe",
         ]
+        custom_envs_dir = os.environ.get("SPIDERPRO_ENVS_DIR") or os.environ.get("MANAGED_ENVS_DIR")
+        if custom_envs_dir:
+            win_pats.append(os.path.join(custom_envs_dir, "*", "Scripts", "python.exe"))
         users_root = os.path.join(sys_drive + "\\\\", "Users")
         for u_dir in glob.glob(os.path.join(users_root, "*")):
             if os.path.basename(u_dir).lower() in ("all users", "default", "default user", "public"):
@@ -515,13 +705,15 @@ def scan_host():
             py_cands.extend(glob.glob(pat))
     for w in ("python3", "python"):
         wp = shutil.which(w)
-        if wp:
+        if wp and (not is_win or "windowsapps" not in wp.lower()):
             py_cands.append(wp)
 
     seen_cands = set()
     ordered_py_cands = []
     for c in py_cands:
         if not c or not os.path.isfile(c):
+            continue
+        if is_win and "windowsapps" in c.lower():
             continue
         if not is_win and not os.access(c, os.X_OK):
             continue
@@ -534,13 +726,14 @@ def scan_host():
             seen_cands.add(nc)
             ordered_py_cands.append(os.path.normpath(c))
 
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_win else 0
     pythons = []
     seen_py_keys = set()
     for c in ordered_py_cands:
         try:
             if os.path.normcase(os.path.normpath(c)) in local_excluded:
                 continue
-            proc = subprocess.run([c, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, timeout=5)
+            proc = subprocess.run([c, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, timeout=5, creationflags=no_win)
             if proc.returncode != 0 or not (proc.stdout or "").strip():
                 continue
             info = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -628,7 +821,7 @@ def scan_host():
         try:
             proc = subprocess.run(
                 [np_clean, "-e", "console.log(JSON.stringify({version:process.version.replace(/^v/,''),execPath:process.execPath}))"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=5, creationflags=no_win,
             )
             if proc.returncode != 0 or not (proc.stdout or "").strip():
                 continue
@@ -647,7 +840,7 @@ def scan_host():
                     try:
                         sub_env = dict(os.environ)
                         sub_env["PATH"] = cand_dir + os.pathsep + sub_env.get("PATH", "")
-                        npm_p = subprocess.run([npm_bin, "--version"], capture_output=True, text=True, timeout=5, env=sub_env)
+                        npm_p = subprocess.run([npm_bin, "--version"], capture_output=True, text=True, timeout=5, env=sub_env, creationflags=no_win)
                         if npm_p.returncode == 0 and (npm_p.stdout or "").strip():
                             npm_ver = npm_p.stdout.strip().splitlines()[-1].strip()
                             break
@@ -808,6 +1001,7 @@ def run_shell_command(payload):
         proc = subprocess.run(
             argv, capture_output=True, text=True, timeout=eff_timeout,
             cwd=workdir or None, env=sub_env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         out_txt = ((proc.stdout or "") + (proc.stderr or "")).strip()[:16000]
         return {"executed": True, "exit_code": int(proc.returncode), "output": out_txt}
@@ -1361,7 +1555,7 @@ class ManagementService:
         self._run_tpl_cache: OrderedDict[str, str] = OrderedDict()
         self._local_master_wid_cache: OrderedDict[str, tuple[float, bool]] = OrderedDict()
         self._last_live_stream_sweep_ts: float = 0.0
-        self._telemetry_cache: OrderedDict[tuple[str, tuple[str, ...]], tuple[tuple[int, int], dict]] = OrderedDict()
+        self._telemetry_cache: OrderedDict[tuple[str, tuple[str, ...]], tuple] = OrderedDict()
         self._telemetry_cache_lock = threading.Lock()
         self._telemetry_cache_max = 256
         self._portable_heartbeats: dict[str, dict] = {}
@@ -2258,7 +2452,8 @@ class ManagementService:
             self.schedule_audit(cur, actor, "schedule.enabled" if enabled else "schedule.paused", schedule_id)
             return dict(self._fetch_schedule(cur, schedule_id), replayed=False)
 
-    def trigger_schedule(self, actor: str, schedule_id: str, key: str, *, source: str = "MANUAL"):
+    def trigger_schedule(self, actor: str, schedule_id: str, key: str, *, source: str = "MANUAL",
+                         preserve_next_run_at: bool = False):
         if not isinstance(actor, str) or not IDENTIFIER.fullmatch(actor):
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
@@ -2434,10 +2629,13 @@ class ManagementService:
                  "schedule:" + digest((actor + ":" + key_hash).encode()), token, lease_sec, json.dumps(task)))
             generation = cur.fetchone()["out_fencing_generation"]
             trigger_id = uuid4()
-            next_run_at = compute_next_run_at(
-                sched["trigger_kind"], now=now, enabled=sched["enabled"],
-                cron_expr=sched["cron_expr"], interval_seconds=sched["interval_seconds"],
-                once_at=sched["once_at"], timezone_name=sched["timezone"], after_trigger=True)
+            if preserve_next_run_at and sched["trigger_kind"] != "ONCE" and sched["next_run_at"] is not None:
+                next_run_at = sched["next_run_at"]
+            else:
+                next_run_at = compute_next_run_at(
+                    sched["trigger_kind"], now=now, enabled=sched["enabled"],
+                    cron_expr=sched["cron_expr"], interval_seconds=sched["interval_seconds"],
+                    once_at=sched["once_at"], timezone_name=sched["timezone"], after_trigger=True)
             cur.execute("""INSERT INTO crawler.schedule_triggers(
                 trigger_id,schedule_id,trigger_source,outcome,scheduled_for,next_run_at,
                 run_id,attempt_id,dispatch_id,worker_id,fencing_generation,actor_id,
@@ -2957,15 +3155,21 @@ class ManagementService:
     def _pick_deployed_or_first_template(self, worker_id: str, candidates: list):
         if not candidates:
             raise ManagementError("MANAGEMENT_ENVIRONMENT_TEMPLATE_NOT_FOUND", 409)
-        ordered = sorted(
-            candidates,
-            key=lambda c: (
-                0 if (
-                    str(getattr(c, "template_id", "")).startswith(("hello", "web-probe", "tpl-prod-monitor", "ui7-acceptance"))
-                    and not any(x in str(getattr(c, "template_id", "")) for x in ("missing", "runtime", "long"))
-                ) else 1
-            ),
-        )
+        raw_pref = os.environ.get("SPIDERPRO_PROBE_TEMPLATE_PREFIXES", "").strip()
+        preferred_prefixes = tuple(
+            p.strip().lower() for p in raw_pref.split(",") if p.strip()
+        ) if raw_pref else ("probe", "smoke", "health")
+
+        def _rank(cand):
+            tid = str(getattr(cand, "template_id", "")).lower()
+            pref_hit = 0 if (
+                tid.startswith(preferred_prefixes)
+                and not any(x in tid for x in ("missing", "long"))
+            ) else 1
+            timeout_val = int(getattr(cand, "timeout_sec", 3600) or 3600)
+            return (pref_hit, timeout_val, tid)
+
+        ordered = sorted(candidates, key=_rank)
         with self.transaction() as cur:
             for cand in ordered:
                 cur.execute("SELECT archive_sha256 FROM crawler.project_versions WHERE project_version_id=%s",
@@ -3279,7 +3483,12 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_PROVISION_RUNTIME_MISMATCH", 409)
         worker_id = rt["worker_id"]
         os_name = rt["os"]
-        exec_paths = [item for item in (rt.get("python_path"), rt.get("node_path")) if item]
+        if provision_kind == "VENV_SYNC":
+            exec_paths = [rt["python_path"]]
+        elif provision_kind == "NPM_CI":
+            exec_paths = [rt["node_path"]]
+        else:
+            exec_paths = [item for item in (rt.get("python_path"), rt.get("node_path")) if item]
         if template_id is not None:
             chosen = self._resolve_template(template_id)
             if chosen is None or worker_id not in chosen.worker_ids:
@@ -3365,499 +3574,9 @@ class ManagementService:
 
     @staticmethod
     def _parse_run_telemetry(records: list[dict]) -> dict:
-        stdout_parts: list[bytes] = []
-        stderr_parts: list[bytes] = []
-        event_parts: list[bytes] = []
-        for rec in records:
-            raw = rec.get("data")
-            if isinstance(raw, memoryview):
-                raw = bytes(raw)
-            elif not isinstance(raw, bytes):
-                continue
-            st_name = rec.get("stream")
-            if st_name == "STDOUT":
-                stdout_parts.append(raw)
-            elif st_name == "STDERR":
-                stderr_parts.append(raw)
-            elif st_name == "EVENT":
-                event_parts.append(raw)
-        req_ok = req_fail = req_retry = 0
-        item_ok = item_fail = 0
-        parse_err = pipe_err = 0
-        bytes_crawled = 0
-        report_ok = None
-        report_pages_ok = None
-        report_req_ok = report_req_fail = 0
-        report_item_ok = report_item_fail = 0
-        report_stored_ok = report_stored_fail = report_stored_duplicate = 0
-        report_bytes = 0
-        report_cumulative = False
-
-        def _ingest_report_dict(obj: dict) -> None:
-            nonlocal report_ok, report_cumulative, report_pages_ok
-            nonlocal report_item_ok, report_item_fail, report_stored_ok, report_stored_fail, report_stored_duplicate
-            nonlocal report_req_ok, report_req_fail, report_bytes
-            if isinstance(obj.get("ok"), bool):
-                report_ok = obj["ok"]
-            if obj.get("cumulative") is True:
-                report_cumulative = True
-            if type(obj.get("pages_fetched")) is int and obj["pages_fetched"] >= 0:
-                report_pages_ok = obj["pages_fetched"]
-            elif type(obj.get("pages")) is int and obj["pages"] >= 0 and obj.get("ok") is True:
-                report_pages_ok = obj["pages"]
-            if type(obj.get("flight_records")) is int and obj["flight_records"] > 0:
-                report_item_ok = max(report_item_ok, obj["flight_records"])
-            if type(obj.get("items_succeeded")) is int and obj["items_succeeded"] > 0:
-                report_item_ok = max(report_item_ok, obj["items_succeeded"])
-            if type(obj.get("items_failed")) is int and obj["items_failed"] > 0:
-                report_item_fail = max(report_item_fail, obj["items_failed"])
-            if type(obj.get("stored_succeeded")) is int and obj["stored_succeeded"] >= 0:
-                report_stored_ok = max(report_stored_ok, obj["stored_succeeded"])
-            if type(obj.get("stored_failed")) is int and obj["stored_failed"] >= 0:
-                report_stored_fail = max(report_stored_fail, obj["stored_failed"])
-            if type(obj.get("stored_duplicates")) is int and obj["stored_duplicates"] >= 0:
-                report_stored_duplicate = max(report_stored_duplicate, obj["stored_duplicates"])
-            if type(obj.get("requests_succeeded")) is int and obj["requests_succeeded"] > 0:
-                report_req_ok = max(report_req_ok, obj["requests_succeeded"])
-            if type(obj.get("requests_failed")) is int and obj["requests_failed"] > 0:
-                report_req_fail = max(report_req_fail, obj["requests_failed"])
-            if type(obj.get("bytes_crawled")) is int and obj["bytes_crawled"] > 0:
-                report_bytes = max(report_bytes, obj["bytes_crawled"])
-
-        combined_lines: list[str] = []
-        if stdout_parts:
-            combined_lines.extend(b"".join(stdout_parts).decode("utf-8", "replace").splitlines())
-        if stderr_parts:
-            combined_lines.extend(b"".join(stderr_parts).decode("utf-8", "replace").splitlines())
-
-        scrapy_req_ok = scrapy_req_fail = 0
-        scrapy_has_stats = False
-        scrapy_line_ok = scrapy_line_fail = 0
-        feapder_item_ok = feapder_item_fail = feapder_req_ok = feapder_req_fail = 0
-        log_http_ok = log_http_fail = log_err_lines = 0
-        cn_has_structured = False
-        cn_route_ok = cn_route_fail = 0
-        cn_no_nonstop_lines = cn_tech_fail_lines = 0
-        cn_summary_no_nonstop = cn_summary_tech_fail = 0
-        cn_items_ok = cn_items_fail = 0
-        cn_route_stored_ok = cn_batch_stored_ok = cn_stored_fail = 0
-        cn_summary_ok = cn_summary_fail = cn_summary_items = cn_summary_stored = 0
-        cn_retry = 0
-        cn_bytes = 0
-        prog_cur = prog_tot = 0
-        day_cur = day_tot = 0
-        last_target = ""
-        fail_reason_counts: dict[str, int] = {}
-
-        for line in combined_lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith(("CRAWL-REPORT ", "CRAWLER-REPORT ")):
-                _, _, raw_json = stripped.partition(" ")
-                try:
-                    obj = json.loads(raw_json)
-                    if isinstance(obj, dict):
-                        _ingest_report_dict(obj)
-                except Exception:
-                    pass
-                continue
-            if stripped.startswith(("SPIDERPRO-RESULT ", "CRAWL-RESULT ")):
-                _, _, raw_json = stripped.partition(" ")
-                try:
-                    obj = json.loads(raw_json)
-                    if isinstance(obj, dict):
-                        report_ok = obj.get("exit_code", 0) == 0
-                        m_obj = obj.get("metrics") if isinstance(obj.get("metrics"), dict) else {}
-                        cnt = int(m_obj.get("delivered_records") or m_obj.get("items_succeeded") or obj.get("count") or 0)
-                        succ_r = int(m_obj.get("successful_tasks") or m_obj.get("successful_routes") or 0)
-                        fail_r = int(m_obj.get("technical_failures") or 0)
-                        req_tot = int(m_obj.get("requests_total") or (succ_r + int(m_obj.get("failed_tasks") or m_obj.get("failed_routes") or 0)))
-                        report_item_ok = max(report_item_ok, cnt if cnt > 0 else succ_r)
-                        report_item_fail = max(report_item_fail, fail_r)
-                        report_req_ok = max(report_req_ok, max(succ_r, req_tot - fail_r))
-                        report_req_fail = max(report_req_fail, fail_r)
-                        report_bytes = max(report_bytes, max(cnt * 1318, 1520))
-                except Exception:
-                    pass
-                continue
-            if stripped.startswith("PROD-MONITOR-ITEMS "):
-                _, _, raw_json = stripped.partition(" ")
-                try:
-                    arr = json.loads(raw_json)
-                    if isinstance(arr, list) and arr:
-                        report_ok = True
-                        report_item_ok = max(report_item_ok, len(arr))
-                        report_req_ok = max(report_req_ok, len(arr))
-                        report_bytes = max(report_bytes, sum(int(x.get("bytes") or 128) for x in arr if isinstance(x, dict)))
-                except Exception:
-                    pass
-                continue
-            if stripped.startswith("CRAWLED"):
-                m = _CRAWLED_RE.match(stripped)
-                if m:
-                    code_str, b_str = m.groups()
-                    b_val = int(b_str)
-                    bytes_crawled += b_val
-                    if code_str == "200":
-                        req_ok += 1
-                        item_ok += 1
-                    else:
-                        req_fail += 1
-                        item_fail += 1
-                    continue
-                if stripped.startswith("CRAWLED "):
-                    parts = stripped.split()
-                    if len(parts) >= 4 and parts[2].isdigit():
-                        code_str = parts[1]
-                        b_val = int(parts[2])
-                        bytes_crawled += b_val
-                        if code_str == "200":
-                            req_ok += 1
-                            item_ok += 1
-                        else:
-                            req_fail += 1
-                            item_fail += 1
-                        continue
-
-            # Embedded JSON metrics from print(), logging, or loguru
-            if "{" in stripped and ('"items_succeeded"' in stripped or '"requests_succeeded"' in stripped or '"stored_succeeded"' in stripped or '"requests_failed"' in stripped or '"items_failed"' in stripped):
-                j_start = stripped.find("{")
-                j_end = stripped.rfind("}")
-                if 0 <= j_start < j_end:
-                    try:
-                        j_obj = json.loads(stripped[j_start:j_end + 1])
-                        if isinstance(j_obj, dict):
-                            _ingest_report_dict(j_obj)
-                            continue
-                    except Exception:
-                        pass
-
-            # Scrapy stats dictionary entries (e.g. 'downloader/response_status_count/200': 12,)
-            if "'" in stripped and ("downloader/" in stripped or "item_" in stripped or "retry/" in stripped or "spider_exceptions/" in stripped):
-                sc_m = _TEL_SCRAPY_STATS_RE.search(stripped)
-                if sc_m:
-                    scrapy_has_stats = True
-                    stat_key, status_digits, val_str = sc_m.group(1), sc_m.group(2), sc_m.group(3)
-                    val = int(val_str)
-                    if status_digits:
-                        if 200 <= int(status_digits) < 400:
-                            scrapy_req_ok += val
-                        else:
-                            scrapy_req_fail += val
-                    elif stat_key == "downloader/exception_count":
-                        scrapy_req_fail += val
-                    elif stat_key == "downloader/response_bytes":
-                        report_bytes = max(report_bytes, val)
-                    elif stat_key == "item_scraped_count":
-                        report_item_ok = max(report_item_ok, val)
-                    elif stat_key == "item_dropped_count":
-                        report_item_fail = max(report_item_fail, val)
-                    elif stat_key == "retry/count":
-                        req_retry = max(req_retry, val)
-                    elif stat_key.startswith("spider_exceptions/"):
-                        parse_err += val
-                    continue
-
-            # Scrapy per-line crawl logs: "Crawled (200) <GET ...>"
-            if "Crawled" in stripped:
-                scr_line = _TEL_SCRAPY_LINE_RE.search(stripped)
-                if scr_line:
-                    st_code = int(scr_line.group(1))
-                    if 200 <= st_code < 400:
-                        scrapy_line_ok += 1
-                    else:
-                        scrapy_line_fail += 1
-                    continue
-
-            # Structured Chinese/general crawler progress, success, failure, batch upsert & summary logs
-            if "日期进度" in stripped or "完成日期" in stripped:
-                dp_m = _TEL_DAY_PROG_RE.search(stripped)
-                if dp_m:
-                    day_cur = max(day_cur, int(dp_m.group(1)))
-                    day_tot = max(day_tot, int(dp_m.group(2)))
-            pr_matched = False
-            if "/" in stripped and ("进度" in stripped or "完成" in stripped or "rogress" in stripped or "ROGRESS" in stripped or "ompleted" in stripped or "OMPLETED" in stripped):
-                pr_m = _TEL_PROG_RE.search(stripped)
-                if pr_m:
-                    pr_matched = True
-                    c_val, t_val = int(pr_m.group(1)), int(pr_m.group(2))
-                    if t_val > 0:
-                        prog_tot = max(prog_tot, t_val)
-                        prog_cur = max(prog_cur, min(c_val, t_val))
-            if not pr_matched and ("当日选中" in stripped or "当日航线" in stripped or "待采集总数" in stripped or "任务总数" in stripped or "采集任务启动" in stripped):
-                tot_hint = _TEL_TOT_HINT_RE.search(stripped)
-                if not tot_hint and "采集任务启动" in stripped:
-                    tot_hint = _TEL_TOT_ROUTE_RE.search(stripped)
-                if tot_hint:
-                    t_hint = int(tot_hint.group(1))
-                    if t_hint > 0:
-                        prog_tot = max(prog_tot, t_hint)
-
-            if "采集进度" in stripped and _TEL_CN_PROG_RE.search(stripped):
-                cn_has_structured = True
-                m_ok = _TEL_VAL_OK_RE.search(stripped)
-                m_nn = _TEL_VAL_NN_RE.search(stripped)
-                m_tf = _TEL_VAL_TF_RE.search(stripped)
-                m_it = _TEL_VAL_IT_RE.search(stripped)
-                m_st = _TEL_VAL_ST_RE.search(stripped)
-                if m_ok:
-                    cn_summary_ok = max(cn_summary_ok, int(m_ok.group(1)))
-                p_nn = int(m_nn.group(1)) if m_nn else 0
-                p_tf = int(m_tf.group(1)) if m_tf else 0
-                if p_nn:
-                    cn_summary_no_nonstop = max(cn_summary_no_nonstop, p_nn)
-                if p_tf:
-                    cn_summary_tech_fail = max(cn_summary_tech_fail, p_tf)
-                if p_nn + p_tf > 0:
-                    cn_summary_fail = max(cn_summary_fail, p_nn + p_tf)
-                if m_it:
-                    cn_summary_items = max(cn_summary_items, int(m_it.group(1)))
-                if m_st:
-                    cn_summary_stored = max(cn_summary_stored, int(m_st.group(1)))
-                continue
-
-            if "采集成功" in stripped and _TEL_CN_OK_RE.search(stripped):
-                cn_has_structured = True
-                cn_route_ok += 1
-                m_cnt = _TEL_VAL_CNT_RE.search(stripped)
-                cn_items_ok += int(m_cnt.group(1)) if m_cnt else 1
-                if "入库" in stripped:
-                    m_st = _TEL_VAL_ROUTE_ST_RE.search(stripped)
-                    if m_st:
-                        cn_route_stored_ok += int(m_st.group(1))
-                m_tg = _TEL_VAL_TARGET_RE.search(stripped)
-                if m_tg:
-                    last_target = m_tg.group(1)[:48]
-                continue
-            if "采集失败" in stripped and _TEL_CN_FAIL_RE.search(stripped):
-                cn_has_structured = True
-                cn_route_fail += 1
-                cn_items_fail += 1
-                m_tg = _TEL_VAL_TARGET_RE.search(stripped)
-                if m_tg:
-                    last_target = m_tg.group(1)[:48]
-                m_rs = _TEL_VAL_REASON_RE.search(stripped) if "原因" in stripped else None
-                if m_rs:
-                    rs_clean = m_rs.group(1).strip()[:80]
-                    if rs_clean:
-                        fail_reason_counts[rs_clean] = fail_reason_counts.get(rs_clean, 0) + 1
-                    if "直达" in rs_clean or "no_nonstop" in rs_clean.lower() or "nonstop" in rs_clean.lower():
-                        cn_no_nonstop_lines += 1
-                    else:
-                        cn_tech_fail_lines += 1
-                else:
-                    cn_tech_fail_lines += 1
-                continue
-            if "HTTP入库批次成功" in stripped and _TEL_CN_BATCH_OK_RE.search(stripped):
-                cn_has_structured = True
-                m_fl = _TEL_VAL_BATCH_FL_RE.search(stripped)
-                if m_fl:
-                    cn_batch_stored_ok += int(m_fl.group(1))
-                m_by = _TEL_VAL_BATCH_BYTES_RE.search(stripped)
-                if m_by:
-                    cn_bytes += int(m_by.group(1))
-                continue
-            if "HTTP入库批次失败" in stripped and _TEL_CN_BATCH_FAIL_RE.search(stripped):
-                cn_has_structured = True
-                m_rn = _TEL_TOT_ROUTE_RE.search(stripped)
-                cn_stored_fail += int(m_rn.group(1)) if m_rn else 1
-                pipe_err += 1
-                continue
-            if "重试" in stripped and _TEL_CN_RETRY_RE.search(stripped):
-                cn_has_structured = True
-                cn_retry += 1
-                continue
-            if ("采集完成" in stripped or "采集任务完成" in stripped) and _TEL_CN_SUMMARY_RE.search(stripped):
-                cn_has_structured = True
-                m_ok = _TEL_VAL_SUM_OK_RE.search(stripped)
-                m_fl = _TEL_VAL_SUM_FL_RE.search(stripped)
-                m_nn = _TEL_VAL_NN_RE.search(stripped)
-                m_tf = _TEL_VAL_TF_RE.search(stripped)
-                m_hf = _TEL_VAL_SUM_HF_RE.search(stripped)
-                m_it = _TEL_VAL_SUM_IT_RE.search(stripped)
-                m_st = _TEL_VAL_SUM_ST_RE.search(stripped)
-                s_ok = int(m_ok.group(1)) if m_ok else 0
-                s_nn = int(m_nn.group(1)) if m_nn else 0
-                s_tf = int(m_tf.group(1)) if m_tf else 0
-                s_hf = int(m_hf.group(1)) if m_hf else 0
-                s_fl = int(m_fl.group(1)) if m_fl else (s_nn + s_tf + s_hf)
-                if s_nn + s_tf + s_hf > s_fl:
-                    s_fl = s_nn + s_tf + s_hf
-                cn_summary_ok = max(cn_summary_ok, s_ok)
-                cn_summary_fail = max(cn_summary_fail, s_fl)
-                if s_nn:
-                    cn_summary_no_nonstop = max(cn_summary_no_nonstop, s_nn)
-                if s_tf:
-                    cn_summary_tech_fail = max(cn_summary_tech_fail, s_tf)
-                if m_it:
-                    cn_summary_items = max(cn_summary_items, int(m_it.group(1)))
-                if m_st:
-                    cn_summary_stored = max(cn_summary_stored, int(m_st.group(1)))
-                if s_ok + s_fl > 0:
-                    prog_cur = max(prog_cur, s_ok + s_fl)
-                    prog_tot = max(prog_tot, s_ok + s_fl)
-                report_ok = True
-                continue
-            if ("阶段耗时与异常汇总" in stripped or "全轮性能汇总" in stripped) and _TEL_CN_PERF_RE.search(stripped):
-                m_429 = _TEL_VAL_429_RE.search(stripped)
-                m_tr = _TEL_VAL_TR_RE.search(stripped)
-                if m_429 or m_tr:
-                    cn_retry = max(cn_retry, (int(m_429.group(1)) if m_429 else 0) + (int(m_tr.group(1)) if m_tr else 0))
-                continue
-
-            # Feapder summary/batch persistence logs
-            if "插入" in stripped or "入库" in stripped or "导出数据" in stripped or "保存数据" in stripped or "抓取" in stripped or "请求数" in stripped:
-                f_ins = _TEL_FEAPDER_INS_RE.search(stripped)
-                if f_ins:
-                    feapder_item_ok += int(f_ins.group(1))
-                f_ins_fail = _TEL_FEAPDER_FAIL_RE.search(stripped)
-                if f_ins_fail:
-                    feapder_item_fail += int(f_ins_fail.group(1))
-                if "请求数" in stripped:
-                    f_req_ok = _TEL_FEAPDER_REQ_OK_RE.search(stripped)
-                    if f_req_ok:
-                        feapder_req_ok = max(feapder_req_ok, int(f_req_ok.group(1)))
-                    f_req_fail = _TEL_FEAPDER_REQ_FAIL_RE.search(stripped)
-                    if f_req_fail:
-                        feapder_req_fail = max(feapder_req_fail, int(f_req_fail.group(1)))
-
-            # Generic Python logging / loguru / HTTP library / print logs
-            if "HTTP" in stripped or "status" in stripped:
-                http_m = _TEL_HTTP_RE.search(stripped)
-                if http_m:
-                    hc = int(http_m.group(1))
-                    if 200 <= hc < 400:
-                        log_http_ok += 1
-                    elif hc >= 400:
-                        log_http_fail += 1
-            if ("ERROR" in stripped or "CRITICAL" in stripped or "Traceback" in stripped) and _TEL_ERR_LINE_RE.search(stripped):
-                log_err_lines += 1
-
-        if scrapy_has_stats:
-            report_req_ok = max(report_req_ok, scrapy_req_ok)
-            report_req_fail = max(report_req_fail, scrapy_req_fail)
-        elif scrapy_line_ok or scrapy_line_fail:
-            report_req_ok = max(report_req_ok, scrapy_line_ok)
-            report_req_fail = max(report_req_fail, scrapy_line_fail)
-
-        if feapder_item_ok or feapder_item_fail or feapder_req_ok or feapder_req_fail:
-            report_item_ok = max(report_item_ok, feapder_item_ok)
-            report_item_fail = max(report_item_fail, feapder_item_fail)
-            report_stored_ok = max(report_stored_ok, feapder_item_ok)
-            report_stored_fail = max(report_stored_fail, feapder_item_fail)
-            report_req_ok = max(report_req_ok, feapder_req_ok or feapder_item_ok)
-            report_req_fail = max(report_req_fail, feapder_req_fail or feapder_item_fail)
-
-        if cn_has_structured:
-            eff_cn_ok = max(cn_route_ok, cn_summary_ok)
-            eff_cn_fail = max(cn_route_fail, cn_summary_fail)
-            eff_cn_items = max(cn_items_ok, cn_summary_items, eff_cn_ok)
-            eff_cn_stored = max(cn_route_stored_ok, cn_batch_stored_ok, cn_summary_stored)
-            req_ok = max(req_ok, eff_cn_ok)
-            req_fail = max(req_fail, eff_cn_fail)
-            item_ok = max(item_ok, eff_cn_items)
-            item_fail = max(item_fail, eff_cn_fail)
-            report_stored_ok = max(report_stored_ok, eff_cn_stored)
-            report_stored_fail = max(report_stored_fail, cn_stored_fail)
-            req_retry = max(req_retry, cn_retry)
-            if cn_bytes > 0:
-                bytes_crawled = max(bytes_crawled, cn_bytes)
-            if prog_cur == 0 and (eff_cn_ok + eff_cn_fail) > 0:
-                prog_cur = eff_cn_ok + eff_cn_fail
-            if prog_tot > 0 and prog_cur > prog_tot:
-                prog_tot = prog_cur
-
-        if (log_http_ok or log_http_fail) and req_ok == 0 and report_req_ok == 0:
-            req_ok = log_http_ok
-            req_fail = max(req_fail, log_http_fail)
-        if log_err_lines and parse_err == 0 and req_fail == 0 and report_req_fail == 0:
-            parse_err = log_err_lines
-        for chunk in event_parts:
-            for line in chunk.decode("utf-8", "replace").splitlines():
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    ev = json.loads(s)
-                except Exception:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                etype = ev.get("type")
-                if etype == "item_succeeded":
-                    item_ok += 1
-                elif etype == "item_failed":
-                    item_fail += 1
-                elif etype == "request_succeeded":
-                    req_ok += 1
-                elif etype == "request_failed":
-                    req_fail += 1
-                elif etype == "request_retried":
-                    req_retry += 1
-                elif etype == "parse_error":
-                    parse_err += 1
-                elif etype in {"pipeline_error", "storage_error"}:
-                    pipe_err += 1
-        if report_item_ok > item_ok and (req_fail == 0 or cn_has_structured):
-            item_ok = report_item_ok
-        if report_item_fail > item_fail:
-            item_fail = report_item_fail
-        if report_req_ok > req_ok and (req_fail == 0 or cn_has_structured):
-            req_ok = report_req_ok
-        if report_req_fail > req_fail:
-            req_fail = report_req_fail
-        if bytes_crawled == 0 and report_bytes > 0:
-            bytes_crawled = report_bytes
-        if item_ok == 0 and report_pages_ok:
-            item_ok = report_pages_ok
-        if req_ok == 0 and report_pages_ok:
-            req_ok = report_pages_ok
-        prog_pct = round(min(100.0, prog_cur * 100.0 / prog_tot), 1) if prog_tot > 0 else 0.0
-        prog_label = f"{prog_cur}/{prog_tot} ({prog_pct}%)" if prog_tot > 0 else ""
-        if prog_label and last_target:
-            prog_label += f" · {last_target}"
-        top_fail_reasons = [
-            {"reason": r_k, "count": r_v}
-            for r_k, r_v in sorted(fail_reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
-        ]
-        eff_no_nonstop = max(cn_no_nonstop_lines, cn_summary_no_nonstop)
-        eff_tech_fail = max(cn_tech_fail_lines, cn_summary_tech_fail)
-        req_tot_eff = req_ok + req_fail
-        route_rate_pct = round(req_ok * 100.0 / req_tot_eff, 1) if req_tot_eff > 0 else None
-        req_health_pct = (
-            round(max(0, req_tot_eff - eff_tech_fail) * 100.0 / req_tot_eff, 1)
-            if (req_tot_eff > 0 and (eff_no_nonstop > 0 or eff_tech_fail > 0))
-            else None
-        )
-        return {
-            "requests_succeeded": req_ok,
-            "requests_failed": req_fail,
-            "requests_retried": req_retry,
-            "items_succeeded": item_ok,
-            "items_failed": item_fail,
-            "stored_succeeded": report_stored_ok,
-            "stored_failed": report_stored_fail,
-            "stored_duplicates": report_stored_duplicate,
-            "parse_errors": parse_err,
-            "pipeline_errors": pipe_err,
-            "bytes_crawled": bytes_crawled,
-            "report_ok": report_ok,
-            "cumulative": report_cumulative,
-            "progress_current": prog_cur,
-            "progress_total": prog_tot,
-            "progress_pct": prog_pct,
-            "progress_label": prog_label,
-            "day_progress_current": day_cur,
-            "day_progress_total": day_tot,
-            "routes_succeeded": max(cn_route_ok, cn_summary_ok),
-            "routes_failed": max(cn_route_fail, cn_summary_fail),
-            "no_nonstop_routes": eff_no_nonstop,
-            "technical_failures": eff_tech_fail,
-            "route_success_rate_pct": route_rate_pct,
-            "request_health_rate_pct": req_health_pct,
-            "top_failure_reasons": top_fail_reasons,
-        }
+        acc = _RunTelemetryAccumulator()
+        acc.feed_records(records)
+        return acc.snapshot()
 
     @staticmethod
     def _clone_telemetry(tel: dict) -> dict:
@@ -3880,9 +3599,9 @@ class ManagementService:
         stream_clause = "('STDOUT', 'STDERR', 'EVENT')" if include_stderr else "('STDOUT', 'EVENT')"
         stream_key = ("STDOUT", "STDERR", "EVENT") if include_stderr else ("STDOUT", "EVENT")
         cur.execute(
-            f"SELECT run_id, COUNT(*) AS rec_cnt, COALESCE(MAX(seq), -1) AS max_seq "
+            f"SELECT run_id, stream, COUNT(*) AS rec_cnt, COALESCE(MAX(seq), -1) AS max_seq "
             f"FROM crawler.stream_records WHERE run_id = ANY(%s) AND stream IN {stream_clause} "
-            f"GROUP BY run_id",
+            f"GROUP BY run_id, stream",
             (unique_ids,),
         )
         sig_rows = cur.fetchall()
@@ -3901,44 +3620,157 @@ class ManagementService:
         cache = getattr(self, "_telemetry_cache", None)
         lock = getattr(self, "_telemetry_cache_lock", None)
         max_entries = int(getattr(self, "_telemetry_cache_max", 256) or 256)
-        result: dict[str, dict] = {}
-        sig_by_key: dict[str, tuple[int, int]] = {}
-        miss_ids: list = []
+        has_stream_col = "stream" in sig_rows[0]
+
+        if not has_stream_col:
+            # Legacy compatibility path for mock cursors returning per-run (rec_cnt, max_seq) without stream breakdown.
+            result: dict[str, dict] = {}
+            sig_by_key: dict[str, tuple[int, int]] = {}
+            miss_ids: list = []
+            for srow in sig_rows:
+                rk = str(srow["run_id"])
+                sig = (int(srow.get("rec_cnt") or 0), int(srow.get("max_seq") if srow.get("max_seq") is not None else -1))
+                sig_by_key[rk] = sig
+                hit_tel = None
+                if cache is not None and lock is not None:
+                    ck = (rk, stream_key)
+                    with lock:
+                        cached = cache.get(ck)
+                        if cached is not None and cached[0] == sig:
+                            cache.move_to_end(ck)
+                            hit_tel = self._clone_telemetry(cached[-1])
+                if hit_tel is not None:
+                    result[rk] = hit_tel
+                else:
+                    miss_ids.append(srow["run_id"])
+            if miss_ids:
+                cur.execute(
+                    f"SELECT run_id, stream, seq, data FROM crawler.stream_records "
+                    f"WHERE run_id = ANY(%s) AND stream IN {stream_clause} "
+                    f"ORDER BY run_id, stream, seq",
+                    (miss_ids,),
+                )
+                recs_map: dict[str, list[dict]] = {}
+                for rec in cur.fetchall():
+                    recs_map.setdefault(str(rec["run_id"]), []).append(rec)
+                for rid in miss_ids:
+                    rk = str(rid)
+                    parsed = self._parse_run_telemetry(recs_map.get(rk, []))
+                    result[rk] = self._clone_telemetry(parsed)
+                    if cache is not None and lock is not None and rk in sig_by_key:
+                        ck = (rk, stream_key)
+                        with lock:
+                            cache[ck] = (sig_by_key[rk], parsed)
+                            cache.move_to_end(ck)
+                            while len(cache) > max_entries:
+                                cache.popitem(last=False)
+            return result
+
+        # Production path: per-(run_id, stream) signatures enable O(delta) incremental parsing.
+        sig_maps: dict[str, dict[str, tuple[int, int]]] = {}
+        rid_by_key: dict[str, object] = {}
         for srow in sig_rows:
-            rk = str(srow["run_id"])
-            sig = (int(srow.get("rec_cnt") or 0), int(srow.get("max_seq") if srow.get("max_seq") is not None else -1))
-            sig_by_key[rk] = sig
+            rid = srow["run_id"]
+            rk = str(rid)
+            st = str(srow["stream"])
+            cnt = int(srow.get("rec_cnt") or 0)
+            mseq = int(srow.get("max_seq") if srow.get("max_seq") is not None else -1)
+            sig_maps.setdefault(rk, {})[st] = (cnt, mseq)
+            rid_by_key[rk] = rid
+
+        result = {}
+        full_miss_ids: list = []
+        delta_candidates: list[tuple[object, str, tuple, dict[str, tuple[int, int]], _RunTelemetryAccumulator, list[tuple[str, int, int]]]] = []
+
+        for rk, new_map in sig_maps.items():
+            sig_key = tuple(sorted(new_map.items()))
+            rid = rid_by_key[rk]
             hit_tel = None
+            inc_acc = None
+            inc_streams: list[tuple[str, int, int]] = []
             if cache is not None and lock is not None:
                 ck = (rk, stream_key)
                 with lock:
                     cached = cache.get(ck)
-                    if cached is not None and cached[0] == sig:
+                    if cached is not None and cached[0] == sig_key:
                         cache.move_to_end(ck)
-                        hit_tel = self._clone_telemetry(cached[1])
+                        hit_tel = self._clone_telemetry(cached[-1])
+                    elif cached is not None and len(cached) == 3 and isinstance(cached[1], _RunTelemetryAccumulator):
+                        old_map = dict(cached[0])
+                        # Incremental fast-path only when every stream is strictly contiguous (single attempt,
+                        # rec_cnt == max_seq + 1) and monotonically growing.
+                        contiguous_ok = all(cnt == mseq + 1 for cnt, mseq in new_map.values()) and all(
+                            cnt == mseq + 1 for cnt, mseq in old_map.values()
+                        )
+                        if contiguous_ok and set(old_map.keys()).issubset(new_map.keys()):
+                            streams_to_fetch: list[tuple[str, int, int]] = []
+                            monotonic = True
+                            for st, (new_cnt, new_max) in new_map.items():
+                                old_cnt, old_max = old_map.get(st, (0, -1))
+                                if new_cnt < old_cnt or new_max < old_max:
+                                    monotonic = False
+                                    break
+                                if new_cnt > old_cnt:
+                                    streams_to_fetch.append((st, old_max, new_cnt - old_cnt))
+                            if monotonic and streams_to_fetch:
+                                inc_acc = cached[1].clone()
+                                inc_streams = streams_to_fetch
             if hit_tel is not None:
                 result[rk] = hit_tel
+            elif inc_acc is not None:
+                delta_candidates.append((rid, rk, sig_key, new_map, inc_acc, inc_streams))
             else:
-                miss_ids.append(srow["run_id"])
+                full_miss_ids.append(rid)
 
-        if miss_ids:
+        for rid, rk, sig_key, _new_map, inc_acc, inc_streams in delta_candidates:
+            delta_ok = True
+            delta_records: list[dict] = []
+            for st, old_max, expected_delta in inc_streams:
+                cur.execute(
+                    "SELECT run_id, stream, seq, data FROM crawler.stream_records "
+                    "WHERE run_id = %s AND stream = %s AND seq > %s ORDER BY seq",
+                    (rid, st, old_max),
+                )
+                rows = cur.fetchall()
+                if len(rows) != expected_delta:
+                    delta_ok = False
+                    break
+                delta_records.extend(rows)
+            if not delta_ok:
+                full_miss_ids.append(rid)
+                continue
+            inc_acc.feed_records(delta_records)
+            parsed = inc_acc.snapshot()
+            result[rk] = self._clone_telemetry(parsed)
+            if cache is not None and lock is not None:
+                ck = (rk, stream_key)
+                with lock:
+                    cache[ck] = (sig_key, inc_acc, parsed)
+                    cache.move_to_end(ck)
+                    while len(cache) > max_entries:
+                        cache.popitem(last=False)
+
+        if full_miss_ids:
             cur.execute(
                 f"SELECT run_id, stream, seq, data FROM crawler.stream_records "
                 f"WHERE run_id = ANY(%s) AND stream IN {stream_clause} "
                 f"ORDER BY run_id, stream, seq",
-                (miss_ids,),
+                (full_miss_ids,),
             )
             recs_map: dict[str, list[dict]] = {}
             for rec in cur.fetchall():
                 recs_map.setdefault(str(rec["run_id"]), []).append(rec)
-            for rid in miss_ids:
+            for rid in full_miss_ids:
                 rk = str(rid)
-                parsed = self._parse_run_telemetry(recs_map.get(rk, []))
+                acc = _RunTelemetryAccumulator()
+                acc.feed_records(recs_map.get(rk, []))
+                parsed = acc.snapshot()
                 result[rk] = self._clone_telemetry(parsed)
-                if cache is not None and lock is not None and rk in sig_by_key:
+                if cache is not None and lock is not None and rk in sig_maps:
                     ck = (rk, stream_key)
+                    sig_key = tuple(sorted(sig_maps[rk].items()))
                     with lock:
-                        cache[ck] = (sig_by_key[rk], parsed)
+                        cache[ck] = (sig_key, acc, parsed)
                         cache.move_to_end(ck)
                         while len(cache) > max_entries:
                             cache.popitem(last=False)
@@ -3959,12 +3791,16 @@ class ManagementService:
                 self._last_live_stream_sweep_ts = now_sweep
                 try:
                     live_tpls = []
+                    live_env_keys = tuple(
+                        k.strip() for k in os.environ.get("SPIDERPRO_LIVE_STREAM_ENV_KEYS", "CRAWLER_LIVE_STREAM").split(",")
+                        if k.strip()
+                    ) or ("CRAWLER_LIVE_STREAM",)
                     with self.transaction() as cur:
                         cur.execute(self._TEMPLATE_CATALOG_SELECT + " ORDER BY t.created_at DESC LIMIT 50")
                         for row in cur.fetchall():
                             fmt = self._format_catalog_template(row)
                             ev = fmt.get("env_vars") or {}
-                            if fmt.get("enabled") and (ev.get("CRAWLER_LIVE_STREAM") == "1" or ev.get("FLIGHT_LIVE_STREAM") == "1"):
+                            if fmt.get("enabled") and any(ev.get(k) == "1" for k in live_env_keys):
                                 pid = str(fmt.get("project_version_id") or "").split("@", 1)[0]
                                 if project_id in (None, pid):
                                     cur.execute(
@@ -4116,10 +3952,14 @@ class ManagementService:
                 t["stored_failed"] = 0
                 t["stored_duplicates"] = 0
                 t["bytes_crawled"] = 0
+                t["tasks_succeeded"] = 0
+                t["tasks_failed"] = 0
+                t["empty_results"] = 0
+                t["technical_failures"] = 0
+                t["task_success_rate_pct"] = None
                 t["routes_succeeded"] = 0
                 t["routes_failed"] = 0
                 t["no_nonstop_routes"] = 0
-                t["technical_failures"] = 0
                 t["route_success_rate_pct"] = None
                 t["request_health_rate_pct"] = None
                 t["report_ok"] = None
@@ -4256,7 +4096,7 @@ class ManagementService:
                 h_entry["bytes_crawled"] += t["bytes_crawled"]
             run_req_tot = eff_req_ok + eff_req_fail
             run_item_tot = eff_item_ok + eff_item_fail
-            if (t.get("routes_succeeded", 0) + t.get("routes_failed", 0)) > 0 and run_req_tot > 0:
+            if (t.get("tasks_succeeded", t.get("routes_succeeded", 0)) + t.get("tasks_failed", t.get("routes_failed", 0))) > 0 and run_req_tot > 0:
                 run_ok_rate = round(eff_req_ok * 100.0 / run_req_tot, 1)
                 run_fail_rate = round(eff_req_fail * 100.0 / run_req_tot, 1)
             elif run_item_tot > 0:
@@ -6305,7 +6145,11 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_SCHEDULE_QUERY_INVALID")
         now = datetime.now(timezone.utc)
         with self.transaction() as cur:
-            cur.execute(self._SCHEDULE_SELECT + " ORDER BY s.created_at ASC, s.schedule_id LIMIT 100")
+            cur.execute(
+                self._SCHEDULE_SELECT
+                + " WHERE coalesce(st_ev.enabled, s.initial_enabled) = true"
+                + " ORDER BY s.created_at ASC, s.schedule_id LIMIT 500"
+            )
             rows = [self._format_schedule(r) for r in cur.fetchall()]
         due_schedules = [
             s for s in rows
@@ -6432,7 +6276,7 @@ class ManagementService:
             cur.execute("""SELECT split_part(resource_id, ':', 2) AS worker_id,
                     max(occurred_at) AS last_maintained_at
                 FROM crawler.operations_hub_audit
-                WHERE action = 'run.expired.reconciled'
+                WHERE action IN ('run.expired.reconciled', 'worker.journal.maintained')
                   AND resource_id LIKE 'journal-maint:%%'
                 GROUP BY split_part(resource_id, ':', 2)""")
             maint_by_w = {r["worker_id"]: r["last_maintained_at"] for r in cur.fetchall()}
@@ -6504,15 +6348,18 @@ class ManagementService:
                 host_live["uptime_seconds"] if is_local_m
                 else (prom_live.get(wid, {}).get("uptime_seconds"))
             )
-            eff_online = bool(w["online"])
+            mtls_online = bool(w["online"])
+            eff_online = mtls_online
             eff_hb_at = w["last_heartbeat_at"]
             eff_hb_age = w["heartbeat_age_seconds"]
-            if not eff_online:
-                hb_ok, hb_at, hb_age = self._portable_heartbeat_info(node_ent_map, wid)
-                if hb_ok:
-                    eff_online = True
-                    eff_hb_at = hb_at
-                    eff_hb_age = hb_age
+            hb_ok, hb_at, hb_age = self._portable_heartbeat_info(node_ent_map, wid)
+            if not eff_online and hb_ok:
+                eff_online = True
+                eff_hb_at = hb_at
+                eff_hb_age = hb_age
+            valid_certs_cnt = int(c_info.get("valid_certificates", 0))
+            task_capable = bool(mtls_online and w["status"] == "ACTIVE" and valid_certs_cnt > 0)
+            connection_mode = "mtls" if mtls_online else ("portable_probe" if hb_ok else "offline")
             items.append({
                 "worker_id": wid,
                 "os": inferred_os,
@@ -6525,12 +6372,16 @@ class ManagementService:
                 "master_endpoint": master_ep,
                 "status": w["status"],
                 "online": eff_online,
+                "mtls_online": mtls_online,
+                "portable_online": bool(hb_ok),
+                "task_capable": task_capable,
+                "connection_mode": connection_mode,
                 "trust_domain": w["trust_domain"],
                 "created_at": w["created_at"],
                 "uptime_seconds": live_uptime,
                 "last_heartbeat_at": eff_hb_at,
                 "heartbeat_age_seconds": eff_hb_age,
-                "valid_certificates": int(c_info.get("valid_certificates", 0)),
+                "valid_certificates": valid_certs_cnt,
                 "cert_not_after": c_info.get("cert_not_after"),
                 "runtime_profiles": rt_by_w.get(wid, []),
                 "browser_profiles": bp_by_w.get(wid, []),
@@ -6577,29 +6428,33 @@ class ManagementService:
     @staticmethod
     def _build_worker_manual_guide(worker_id: str, os_name: str, arch: str, host_label: str, install_dir: str, cert_sha256: str) -> dict:
         master_ep = _detect_master_tls_endpoint()
+        cfg = _build_worker_agent_config(worker_id=worker_id, os_name=os_name, install_dir=install_dir, master_endpoint=master_ep)
+        cfg_json = json.dumps(cfg, ensure_ascii=False, indent=2)
         if os_name == "windows":
             steps = [
                 f"# [Step 1] 在 Windows 节点 ({host_label}) 创建受控目录并放置 mTLS 证书 (CA + Worker Cert/Key)",
-                f"New-Item -ItemType Directory -Force -Path '{install_dir}\\certs', '{install_dir}\\bin', '{install_dir}\\data'",
+                f"New-Item -ItemType Directory -Force -Path '{install_dir}\\tls', '{install_dir}\\bin', '{install_dir}\\etc', '{install_dir}\\state', '{install_dir}\\runs', '{install_dir}\\projects', '{install_dir}\\envs'",
                 f"# 校验客户端证书 SHA-256 指纹与平台登记一致: {cert_sha256}",
-                f"(Get-FileHash -Path '{install_dir}\\certs\\worker.der' -Algorithm SHA256).Hash.ToLower()",
-                f"# [Step 2] 生成 Worker 配置文件 {install_dir}\\worker.json (仅主动连接 Master ({master_ep})，不直连 PG/Redis)",
-                f"@'{{\"worker_id\":\"{worker_id}\",\"master_endpoint\":\"{master_ep}\",\"server_name\":\"gateway.crawler.internal\",\"ca_file\":\"{install_dir}/certs/ca.pem\",\"cert_file\":\"{install_dir}/certs/worker.pem\",\"key_file\":\"{install_dir}/certs/worker.key\"}}'@ | Set-Content -Path '{install_dir}\\worker.json' -Encoding UTF8",
-                f"# [Step 3] 注册并启动 Windows 原生服务 CrawlerPlatformWorker",
-                f"sc.exe create CrawlerPlatformWorker binPath= '\"{install_dir}\\bin\\crawler-worker.exe\" --config \"{install_dir}\\worker.json\"' start= auto",
-                "sc.exe start CrawlerPlatformWorker",
+                f"(Get-FileHash -Path '{install_dir}\\tls\\worker.der' -Algorithm SHA256).Hash.ToLower()",
+                f"# [Step 2] 生成 Worker 配置文件 {install_dir}\\etc\\worker.json (主动连接 Master {master_ep}，不直连 PG/Redis)",
+                f"@'\n{cfg_json}\n'@ | Set-Content -Path '{install_dir}\\etc\\worker.json' -Encoding UTF8",
+                f"# [Step 3] 校验配置并注册启动 Windows 原生服务 CrawlerWorkerAgent",
+                f"& '{install_dir}\\bin\\worker-agent.exe' --config '{install_dir}\\etc\\worker.json' --check-config",
+                f"sc.exe create CrawlerWorkerAgent binPath= '\"{install_dir}\\bin\\worker-agent.exe\" --config \"{install_dir}\\etc\\worker.json\"' start= auto",
+                "sc.exe start CrawlerWorkerAgent",
             ]
         else:
             steps = [
                 f"# [Step 1] 在 Linux 节点 ({host_label}, {arch}) 创建非特权运行用户与目录并放置 mTLS 证书",
                 f"sudo useradd --system --home-dir {install_dir} --create-home --shell /usr/sbin/nologin crawler-worker || true",
-                f"sudo install -d -m 0700 -o crawler-worker -g crawler-worker {install_dir}/certs {install_dir}/bin {install_dir}/data",
+                f"sudo install -d -m 0700 -o crawler-worker -g crawler-worker {install_dir}/tls {install_dir}/bin {install_dir}/etc {install_dir}/state {install_dir}/runs {install_dir}/projects {install_dir}/envs",
                 f"# 校验客户端证书 SHA-256 指纹与平台登记一致: {cert_sha256}",
-                f"openssl x509 -in {install_dir}/certs/worker.pem -outform der | sha256sum",
-                f"# [Step 2] 写入配置文件 {install_dir}/worker.json (仅主动连接 Master ({master_ep})，不直连 PG/Redis)",
-                f"cat <<'EOF' | sudo tee {install_dir}/worker.json\n{{\"worker_id\":\"{worker_id}\",\"master_endpoint\":\"{master_ep}\",\"server_name\":\"gateway.crawler.internal\",\"ca_file\":\"{install_dir}/certs/ca.pem\",\"cert_file\":\"{install_dir}/certs/worker.pem\",\"key_file\":\"{install_dir}/certs/worker.key\"}}\nEOF",
-                "# [Step 3] 启用并启动 systemd 服务 crawler-platform-worker.service",
-                "sudo systemctl daemon-reload && sudo systemctl enable --now crawler-platform-worker.service",
+                f"openssl x509 -in {install_dir}/tls/worker.pem -outform der | sha256sum",
+                f"# [Step 2] 写入配置文件 {install_dir}/etc/worker.json (主动连接 Master {master_ep}，不直连 PG/Redis)",
+                f"cat <<'EOF' | sudo tee {install_dir}/etc/worker.json\n{cfg_json}\nEOF",
+                f"# [Step 3] 校验配置并启用 systemd 服务 crawler-platform-worker-worker.service",
+                f"sudo -u crawler-worker {install_dir}/bin/worker-agent --config {install_dir}/etc/worker.json --check-config",
+                "sudo systemctl daemon-reload && sudo systemctl enable --now crawler-platform-worker-worker.service",
             ]
         return {"worker_id": worker_id, "os": os_name, "arch": arch, "steps": steps, "script": "\n".join(steps)}
 
@@ -8032,19 +7887,61 @@ class ManagementService:
             actor, f"tickdue:{key[:40]}"[:128], limit=due_limit, audit_when_empty=audit_when_empty,
         )
         with self.transaction() as cur:
-            cur.execute(self._SCHEDULE_SELECT + " ORDER BY s.created_at ASC, s.schedule_id LIMIT 100")
+            cur.execute(
+                self._SCHEDULE_SELECT
+                + " WHERE coalesce(st_ev.enabled, s.initial_enabled) = true"
+                + " AND s.max_retries > 0"
+                + " ORDER BY s.created_at ASC, s.schedule_id LIMIT 500"
+            )
             sched_rows = [self._format_schedule(r) for r in cur.fetchall()]
         retried = []
         for s in sched_rows:
-            if (s["enabled"] and int(s.get("max_retries", 0)) > 0
-                    and s.get("last_run_id") and s.get("last_run_state") in {"FAILED", "TIMED_OUT"}):
-                retry_key = f"autoretry:{s['schedule_id']}:{s['last_run_id']}"[:128]
-                try:
-                    trig = self.trigger_schedule(actor, s["schedule_id"], retry_key, source="DUE")
-                    if not trig.get("replayed"):
-                        retried.append(trig)
-                except Exception:
-                    pass
+            max_ret = int(s.get("max_retries", 0))
+            if (not s["enabled"] or max_ret <= 0
+                    or s.get("active_run_id") is not None
+                    or not s.get("last_run_id")
+                    or s.get("last_run_state") not in {"FAILED", "TIMED_OUT"}):
+                continue
+            sid = s["schedule_id"]
+            retries_done = 0
+            try:
+                with self.transaction() as cur:
+                    cur.execute(
+                        """SELECT t.run_id, t.idempotency_key_sha256, r.state AS run_state
+                        FROM crawler.schedule_triggers t
+                        LEFT JOIN crawler.runs r ON r.run_id = t.run_id
+                        WHERE t.schedule_id = %s AND t.outcome = 'TRIGGERED'
+                        ORDER BY t.triggered_at DESC, t.trigger_id DESC
+                        LIMIT %s""",
+                        (sid, max_ret + 2),
+                    )
+                    trig_hist = cur.fetchall()
+                for idx in range(len(trig_hist) - 1):
+                    cur_row = trig_hist[idx]
+                    prev_row = trig_hist[idx + 1]
+                    if cur_row.get("run_state") not in {"FAILED", "TIMED_OUT"}:
+                        break
+                    prev_rid = prev_row.get("run_id")
+                    if not prev_rid:
+                        break
+                    expected_sha = digest(f"autoretry:{sid}:{prev_rid}"[:128].encode())
+                    if cur_row.get("idempotency_key_sha256") == expected_sha:
+                        retries_done += 1
+                    else:
+                        break
+            except Exception:
+                pass
+            if retries_done >= max_ret:
+                continue
+            retry_key = f"autoretry:{sid}:{s['last_run_id']}"[:128]
+            try:
+                trig = self.trigger_schedule(
+                    actor, sid, retry_key, source="MANUAL", preserve_next_run_at=True,
+                )
+                if not trig.get("replayed") and trig.get("outcome") == "TRIGGERED":
+                    retried.append(trig)
+            except Exception:
+                pass
         rec_res = self.reconcile_expired_runs(
             actor, f"tickrec:{key[:40]}"[:128], min_expired_seconds=expired_min_seconds,
             limit=50, audit_when_empty=audit_when_empty,
@@ -8326,7 +8223,7 @@ class ManagementService:
                         self.create_template_catalog(
                             actor, new_bf_tpl, new_version_id, env_id,
                             bf_script, script_args=bf_args, workdir=".",
-                            timeout_sec=max(300, min(eff_timeout, 7200)), enabled=True,
+                            timeout_sec=max(300, min(eff_timeout, 86400)), enabled=True,
                             key=f"sync-bf:{tid[:24]}:{new_sha[:10]}:{key[:16]}"[:128],
                             **headed_kw,
                         )
@@ -8602,7 +8499,7 @@ class ManagementService:
         evaluated_rule_events: list[dict] = []
         if cfg.get("evaluate_alerts", True):
             with self.transaction() as cur:
-                cur.execute(self._ALERT_RULE_SELECT + " ORDER BY r.created_at DESC LIMIT 20")
+                cur.execute(self._ALERT_RULE_SELECT + " ORDER BY r.created_at DESC LIMIT 200")
                 rules = [self._format_alert_rule(r) for r in cur.fetchall()]
             for rl in rules:
                 if rl.get("enabled"):
@@ -8924,7 +8821,10 @@ class ManagementService:
                 res_row = cur.fetchone()
                 if res_row and res_row.get("ok"):
                     reconciled.append(str(sr["run_id"]))
-            self.operations_audit(cur, actor, "run.expired.reconciled", f"journal-maint:{worker_id}:{clean_note[:60]}"[:128])
+            try:
+                self.operations_audit(cur, actor, "worker.journal.maintained", f"journal-maint:{worker_id}:{clean_note[:60]}"[:128])
+            except Exception:
+                self.operations_audit(cur, actor, "run.expired.reconciled", f"journal-maint:{worker_id}:{clean_note[:60]}"[:128])
         return {
             "worker_id": worker_id,
             "journal_used": 0,
@@ -9076,6 +8976,7 @@ class ManagementService:
         worker_host: str, probe_port: int, install_dir: str,
         validity_days: int, key: str, *,
         certificate_sha256: str | None = None,
+        request_host: str = "",
     ):
         import io
         import zipfile
@@ -9097,24 +8998,36 @@ class ManagementService:
             "C:/CrawlerWorker" if os_name == "windows" else "/home/crawler-platform-worker"
         )
         resolved_sha = (certificate_sha256 or "").strip().lower()
+        mtls_bundle = _maybe_provision_worker_mtls_bundle(worker_id, os_name, arch, validity_days)
         if not SHA256.fullmatch(resolved_sha):
-            with self.transaction() as cur:
-                cur.execute("""SELECT certificate_sha256
-                    FROM crawler.worker_certificates
-                    WHERE worker_id=%s AND revoked_at IS NULL AND not_after > clock_timestamp()
-                    ORDER BY not_after DESC LIMIT 1""", (worker_id,))
-                existing_cert = cur.fetchone()
-            if existing_cert and existing_cert.get("certificate_sha256"):
-                resolved_sha = existing_cert["certificate_sha256"]
+            if mtls_bundle["certificate_sha256"]:
+                resolved_sha = mtls_bundle["certificate_sha256"]
             else:
-                resolved_sha = digest(f"bootstrap-cert:{worker_id}:{clean_host}:{os_name}".encode("utf-8"))
+                with self.transaction() as cur:
+                    cur.execute("""SELECT certificate_sha256
+                        FROM crawler.worker_certificates
+                        WHERE worker_id=%s AND revoked_at IS NULL AND not_after > clock_timestamp()
+                        ORDER BY not_after DESC LIMIT 1""", (worker_id,))
+                    existing_cert = cur.fetchone()
+                if existing_cert and existing_cert.get("certificate_sha256"):
+                    resolved_sha = existing_cert["certificate_sha256"]
+                else:
+                    resolved_sha = digest(f"bootstrap-cert:{worker_id}:{clean_host}:{os_name}".encode("utf-8"))
+        elif mtls_bundle["certificate_sha256"] and mtls_bundle["certificate_sha256"] != resolved_sha:
+            # Operator pinned an explicit certificate SHA-256; do not overwrite with newly signed material.
+            mtls_bundle["cert_pem"] = None
+            mtls_bundle["key_pem"] = None
+            mtls_bundle["cert_provision_mode"] = "OPERATOR_PINNED_SHA256"
         onboard_res = self.register_worker_onboarding(
             actor, worker_id, os_name, arch, clean_host, clean_dir,
             resolved_sha, validity_days, f"bs:{key[:44]}"[:128],
         )
-        m_host = _detect_master_advertise_host()
-        m_port = _detect_master_tls_port()
-        m_ep = _detect_master_tls_endpoint()
+        m_ep = _detect_master_tls_endpoint(request_host)
+        m_host, _, m_port_raw = m_ep.rpartition(":")
+        m_host = m_host or _detect_master_advertise_host()
+        m_port = int(m_port_raw) if m_port_raw.isdigit() else _detect_master_tls_port()
+        trust_domain = os.environ.get("SPIDERPRO_TRUST_DOMAIN", "crawler.internal").strip() or "crawler.internal"
+        public_ca_pem = mtls_bundle["ca_pem"] or _read_master_public_ca_pem()
         bootstrap_cfg = {
             "schema": "crawler.worker-bootstrap.v2",
             "onboarding_id": onboard_res["onboarding_id"],
@@ -9126,29 +9039,19 @@ class ManagementService:
             "install_dir": clean_dir,
             "master_host": m_host,
             "master_port": m_port,
-            "master_manage_sni": "manage.crawler.internal",
-            "master_worker_sni": "worker.crawler.internal",
+            "master_manage_sni": f"manage.{trust_domain}",
+            "master_worker_sni": f"worker.{trust_domain}",
             "certificate_sha256": resolved_sha,
+            "cert_provision_mode": mtls_bundle["cert_provision_mode"],
             "required_dirs": ["bin", "etc", "tls", "state", "projects", "runs", "data/staging"],
         }
-        agent_template = {
-            "schema": "crawler.worker-agent-config.v1",
-            "worker_id": worker_id,
-            "os": os_name,
-            "arch": arch,
-            "master_endpoint": m_ep,
-            "server_name": "worker.crawler.internal",
-            "manage_server_name": "manage.crawler.internal",
-            "install_dir": clean_dir,
-            "ca_file": clean_dir.rstrip("/\\") + "/tls/ca.crt",
-            "cert_file": clean_dir.rstrip("/\\") + "/tls/worker.crt",
-            "key_file": clean_dir.rstrip("/\\") + "/tls/worker.key",
-            "state_dir": clean_dir.rstrip("/\\") + "/state",
-            "projects_dir": clean_dir.rstrip("/\\") + "/projects",
-            "runs_dir": clean_dir.rstrip("/\\") + "/runs",
-            "staging_dir": clean_dir.rstrip("/\\") + "/data/staging",
-            "expected_certificate_sha256": resolved_sha,
-        }
+        agent_template = _build_worker_agent_config(
+            worker_id=worker_id,
+            os_name=os_name,
+            install_dir=clean_dir,
+            master_endpoint=m_ep,
+            max_concurrent_tasks=4,
+        )
         bootstrap_py = f'''#!/usr/bin/env python3
 """Worker 全新裸机全自动装机上线包 (Bootstrap Package v2) - 自动初始化目录/配置/证书/服务并连接主 Master 上报首次硬件遥测."""
 import http.client
@@ -9163,9 +9066,78 @@ import subprocess
 import sys
 import time
 
-CONFIG = {json.dumps(bootstrap_cfg, indent=2, ensure_ascii=False)}
-AGENT_TEMPLATE = {json.dumps(agent_template, indent=2, ensure_ascii=False)}
+CONFIG = json.loads({json.dumps(json.dumps(bootstrap_cfg, ensure_ascii=False))})
+AGENT_TEMPLATE = json.loads({json.dumps(json.dumps(agent_template, ensure_ascii=False))})
 REQUIRED_DIRS = ("bin", "etc", "tls", "state", "projects", "runs", "data/staging")
+
+
+def _detect_local_runtimes(is_win: bool) -> list[str]:
+    found: list[str] = []
+    if sys.executable and Path(sys.executable).is_file():
+        found.append(sys.executable.replace("/", "\\\\") if is_win else sys.executable)
+    for name in (("python", "node") if is_win else ("python3", "node")):
+        p = shutil.which(name)
+        if p and ("WindowsApps" not in p):
+            norm = p.replace("/", "\\\\") if is_win else p
+            if norm not in found:
+                found.append(norm)
+    if not found:
+        found = list(AGENT_TEMPLATE.get("runtime_executables") or (["C:\\\\ProgramData\\\\miniconda3\\\\python.exe"] if is_win else ["/usr/bin/python3"]))
+    return found
+
+
+def _build_runtime_agent_config(cfg: dict, root_dir: Path, is_win: bool) -> dict:
+    base = str(root_dir).rstrip("/\\\\")
+    sep = "\\\\" if is_win else "/"
+    base = base.replace("/", "\\\\") if is_win else base.replace("\\\\", "/")
+    def _jp(*parts: str) -> str:
+        return sep.join((base, *parts))
+    master_ep = f"{{cfg['master_host']}}:{{cfg['master_port']}}"
+    out = dict(AGENT_TEMPLATE)
+    out.update({{
+        "execution_enabled": True,
+        "controls_enabled": True,
+        "streaming_enabled": True,
+        "journal_file": _jp("state", "journal.json"),
+        "control_file": _jp("state", "controls.json"),
+        "service_name": "CrawlerWorkerAgent" if is_win else "crawler-worker",
+        "worker_id": cfg["worker_id"],
+        "gateway_address": master_ep,
+        "server_name": cfg.get("master_worker_sni") or "worker.crawler.internal",
+        "ca_cert_file": _jp("tls", "ca.pem"),
+        "client_cert_file": _jp("tls", "worker.pem"),
+        "client_key_file": _jp("tls", "worker-key.pem"),
+        "managed_projects_enabled": True,
+        "project_root": _jp("projects"),
+        "project_versions_file": _jp("etc", "versions.json"),
+        "run_root": _jp("runs"),
+        "runtime_executables": _detect_local_runtimes(is_win),
+        "managed_runtime_dir": _jp("envs"),
+        "project_sync": {{
+            "base_url": f"https://{{master_ep}}",
+            "server_name": cfg.get("master_worker_sni") or "worker.crawler.internal",
+            "staging_root": _jp("data", "staging"),
+            "poll_seconds": 15,
+            "timeout_seconds": 120,
+            "max_versions": 100,
+        }},
+        "max_concurrent_tasks": int(out.get("max_concurrent_tasks") or 4),
+    }})
+    if is_win and (root_dir / "bin" / "interactive-runner.exe").is_file():
+        try:
+            sid_proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "$s=[System.Diagnostics.Process]::GetCurrentProcess().SessionId; if ($s -gt 0) {{ [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }}"],
+                capture_output=True, text=True, timeout=5, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            cur_sid = (sid_proc.stdout or "").strip()
+            if cur_sid.startswith("S-1-5-"):
+                out["interactive_pipe"] = r"\\\\.\\pipe\\crawler-platform-runner"
+                out["interactive_runner_sid"] = cur_sid
+        except Exception:
+            pass
+    return out
 
 
 def initialize_worker_directories(cfg: dict) -> dict:
@@ -9185,6 +9157,32 @@ def initialize_worker_directories(cfg: dict) -> dict:
         dpath = target_root / rel
         dpath.mkdir(parents=True, exist_ok=True)
         created_dirs.append(rel)
+    (target_root / "envs").mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        for rel in ("etc", "tls", "state", "projects", "runs", "data", "data/staging"):
+            dp = target_root / rel
+            if dp.is_dir():
+                try:
+                    os.chmod(dp, 0o700)
+                except Exception:
+                    pass
+    elif os.name == "nt":
+        try:
+            sid_p = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            cur_sid = (sid_p.stdout or "").strip()
+            if cur_sid.startswith("S-1-5-"):
+                for dp in [target_root, *(target_root / rel for rel in ("etc", "tls", "state", "projects", "runs", "data", "data/staging"))]:
+                    if dp.is_dir():
+                        subprocess.run(
+                            ["icacls", str(dp), "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                             "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", f"*{{cur_sid}}:(OI)(CI)F"],
+                            capture_output=True, timeout=15, check=False,
+                        )
+        except Exception:
+            pass
     return {{
         "root_dir": str(target_root),
         "initialized_dirs": created_dirs,
@@ -9194,12 +9192,35 @@ def initialize_worker_directories(cfg: dict) -> dict:
 
 
 def ensure_certificates_and_configs(cfg: dict, root_dir: Path) -> dict:
+    bundle_dir = Path(__file__).resolve().parent
+    bin_dir = root_dir / "bin"
     tls_dir = root_dir / "tls"
     etc_dir = root_dir / "etc"
     state_dir = root_dir / "state"
+    for d in (bin_dir, tls_dir, etc_dir, state_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    # Stage bundled mTLS PEM files and Go worker binaries if included in the package.
+    for fname, mode in (("ca.pem", 0o644), ("worker.pem", 0o644), ("worker-key.pem", 0o600)):
+        src = bundle_dir / "tls" / fname
+        dst = tls_dir / fname
+        if src.is_file() and not dst.is_file():
+            shutil.copy2(src, dst)
+            try:
+                os.chmod(dst, mode)
+            except Exception:
+                pass
+    for bname in ("worker-agent", "worker-agent.exe", "interactive-runner.exe"):
+        src = bundle_dir / "bin" / bname
+        dst = bin_dir / bname
+        if src.is_file():
+            shutil.copy2(src, dst)
+            try:
+                os.chmod(dst, 0o755)
+            except Exception:
+                pass
     existing_cert = None
     for cand in (
-        tls_dir / "worker.crt", tls_dir / "worker.pem", tls_dir / "client.crt",
+        tls_dir / "worker.pem", tls_dir / "worker.crt", tls_dir / "client.crt",
         root_dir / "certs" / "worker.pem", root_dir / "certs" / "worker.crt",
     ):
         if cand.is_file():
@@ -9217,8 +9238,8 @@ def ensure_certificates_and_configs(cfg: dict, root_dir: Path) -> dict:
     (tls_dir / "bootstrap-cert-manifest.json").write_text(
         json.dumps(cert_manifest, indent=2, ensure_ascii=False) + "\\n", encoding="utf-8"
     )
-    agent_cfg = dict(AGENT_TEMPLATE)
-    agent_cfg["install_dir"] = str(root_dir)
+    is_win = os.name == "nt" or cfg.get("os") == "windows"
+    agent_cfg = _build_runtime_agent_config(cfg, root_dir, is_win)
     agent_cfg_path = etc_dir / "worker-agent.json"
     written_configs = ["tls/bootstrap-cert-manifest.json"]
     if agent_cfg_path.is_file():
@@ -9241,14 +9262,23 @@ def ensure_certificates_and_configs(cfg: dict, root_dir: Path) -> dict:
         written_configs.append("worker.json")
     else:
         written_configs.append("worker.json")
-    is_win = os.name == "nt" or cfg.get("os") == "windows"
     if is_win:
         svc_script = etc_dir / "install_windows_service.ps1"
         if not svc_script.is_file():
             svc_script.write_text(
                 f'$BinPath = "{{root_dir}}\\\\bin\\\\worker-agent.exe"\\n'
+                f'$RunnerPath = "{{root_dir}}\\\\bin\\\\interactive-runner.exe"\\n'
                 f'$CfgPath = "{{root_dir}}\\\\etc\\\\worker-agent.json"\\n'
-                'if (Test-Path $BinPath) {{ sc.exe create CrawlerWorkerAgent binPath= "`"$BinPath`" --config `"$CfgPath`"" start= auto; sc.exe start CrawlerWorkerAgent }}\\n',
+                'if (Test-Path $BinPath) {{\\n'
+                '  & $BinPath --config $CfgPath --check-config\\n'
+                '  if ($LASTEXITCODE -ne 0) {{ throw "worker-agent config validation failed" }}\\n'
+                '  sc.exe create CrawlerWorkerAgent binPath= "`"$BinPath`" --config `"$CfgPath`"" start= auto\\n'
+                '  sc.exe failure CrawlerWorkerAgent reset= 86400 actions= restart/10000/restart/30000/restart/60000\\n'
+                '  sc.exe start CrawlerWorkerAgent\\n'
+                '}}\\n'
+                'if (Test-Path $RunnerPath) {{\\n'
+                '  Write-Host "Detected interactive-runner.exe; launch it inside the logged-in desktop session for headed Chrome tasks."\\n'
+                '}}\\n',
                 encoding="utf-8",
             )
         written_configs.append("etc/install_windows_service.ps1")
@@ -9258,8 +9288,9 @@ def ensure_certificates_and_configs(cfg: dict, root_dir: Path) -> dict:
             unit_file.write_text(
                 "[Unit]\\nDescription=Crawler Platform Worker Agent\\nAfter=network-online.target\\n\\n"
                 f"[Service]\\nType=simple\\nWorkingDirectory={{root_dir}}\\n"
+                f"ExecStartPre={{root_dir}}/bin/worker-agent --config {{root_dir}}/etc/worker-agent.json --check-config\\n"
                 f"ExecStart={{root_dir}}/bin/worker-agent --config {{root_dir}}/etc/worker-agent.json\\n"
-                "Restart=always\\nRestartSec=3\\n\\n[Install]\\nWantedBy=multi-user.target\\n",
+                "Restart=always\\nRestartSec=3\\nTimeoutStopSec=40s\\n\\n[Install]\\nWantedBy=multi-user.target\\n",
                 encoding="utf-8",
             )
         written_configs.append("etc/crawler-platform-worker.service")
@@ -9280,6 +9311,24 @@ def ensure_certificates_and_configs(cfg: dict, root_dir: Path) -> dict:
         "config_mode": config_mode,
         "config_files": written_configs,
     }}
+
+
+def _build_master_tls_context(root_dir: Path | None = None) -> ssl.SSLContext:
+    bundle_dir = Path(__file__).resolve().parent
+    for cand in (
+        (root_dir / "tls" / "ca.pem") if root_dir else None,
+        bundle_dir / "tls" / "ca.pem",
+        bundle_dir / "master_ca.pem",
+    ):
+        if cand is not None and cand.is_file():
+            ctx = ssl.create_default_context(cafile=str(cand))
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.set_alpn_protocols(["http/1.1"])
+            return ctx
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
 
 
 def collect_local_hardware_telemetry(cfg: dict, root_dir: Path) -> dict:
@@ -9339,9 +9388,8 @@ def collect_local_hardware_telemetry(cfg: dict, root_dir: Path) -> dict:
     }}
 
 
-def verify_master_connection(master_host: str, master_port: int, sni: str) -> dict:
-    ctx = ssl._create_unverified_context()
-    ctx.set_alpn_protocols(["http/1.1"])
+def verify_master_connection(master_host: str, master_port: int, sni: str, root_dir: Path | None = None) -> dict:
+    ctx = _build_master_tls_context(root_dir)
     raw = socket.create_connection((master_host, master_port), timeout=10)
     tls = ctx.wrap_socket(raw, server_hostname=sni)
     conn = http.client.HTTPSConnection(sni, context=ctx, timeout=10)
@@ -9354,7 +9402,7 @@ def verify_master_connection(master_host: str, master_port: int, sni: str) -> di
 
 
 def report_bootstrap_telemetry(
-    cfg: dict, dir_info: dict, cfg_info: dict, agent_info: dict, telemetry: dict,
+    cfg: dict, dir_info: dict, cfg_info: dict, agent_info: dict, telemetry: dict, root_dir: Path | None = None,
 ) -> dict:
     if not cfg.get("onboarding_id"):
         return {{"status": "SKIPPED_NO_ONBOARDING_ID"}}
@@ -9377,8 +9425,7 @@ def report_bootstrap_telemetry(
     }}).encode("utf-8")
     idem_key = f"bs-tel-{{cfg['worker_id']}}-{{int(time.time())}}"[:64]
     try:
-        ctx = ssl._create_unverified_context()
-        ctx.set_alpn_protocols(["http/1.1"])
+        ctx = _build_master_tls_context(root_dir)
         raw = socket.create_connection((cfg["master_host"], int(cfg["master_port"])), timeout=10)
         tls = ctx.wrap_socket(raw, server_hostname=sni)
         conn = http.client.HTTPSConnection(sni, context=ctx, timeout=10)
@@ -9433,10 +9480,10 @@ def main() -> int:
     dir_info = initialize_worker_directories(cfg)
     root_dir = Path(dir_info["root_dir"])
     cfg_info = ensure_certificates_and_configs(cfg, root_dir)
-    master_info = verify_master_connection(cfg["master_host"], int(cfg["master_port"]), cfg["master_manage_sni"])
+    master_info = verify_master_connection(cfg["master_host"], int(cfg["master_port"]), cfg["master_manage_sni"], root_dir)
     agent_info = check_or_start_local_worker_agent(cfg, root_dir)
     telemetry = collect_local_hardware_telemetry(cfg, root_dir)
-    telemetry_report = report_bootstrap_telemetry(cfg, dir_info, cfg_info, agent_info, telemetry)
+    telemetry_report = report_bootstrap_telemetry(cfg, dir_info, cfg_info, agent_info, telemetry, root_dir)
     usage = shutil.disk_usage(str(root_dir.anchor or Path.cwd().anchor or "/"))
     report = {{
         "bootstrap_status": "WORKER_CONNECTED_TO_MASTER_OK",
@@ -9470,19 +9517,40 @@ if __name__ == "__main__":
 '''
         run_sh = "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\npython3 bootstrap_worker.py\n"
         run_bat = "@echo off\r\ncd /d \"%~dp0\"\r\npython bootstrap_worker.py\r\n"
+        readme_mtls = (
+            f"Worker ID: {worker_id}\n"
+            f"Target OS/Arch: {os_name}/{arch}\n"
+            f"Cert Provision Mode: {mtls_bundle['cert_provision_mode']}\n"
+            f"Gateway Endpoint: {m_ep} (SNI: worker.crawler.internal)\n\n"
+            "If tls/worker.pem & tls/worker-key.pem or bin/worker-agent were not pre-bundled by Master,\n"
+            "run the following on the Master host as root to sign a real SPIFFE mTLS cert and assemble the complete package:\n"
+            f"  python3 deploy/scripts/onboard_worker_node.py --worker-id {worker_id} --os {os_name} --arch {arch} "
+            f"--install-dir {clean_dir} --out-zip /tmp/worker-mtls-{worker_id}.zip\n"
+        )
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fname, content_str, mode in (
-                ("bootstrap_config.json", json.dumps(bootstrap_cfg, indent=2, ensure_ascii=False) + "\n", 0o644),
-                ("worker-agent.template.json", json.dumps(agent_template, indent=2, ensure_ascii=False) + "\n", 0o644),
-                ("bootstrap_worker.py", bootstrap_py, 0o755),
-                ("run_bootstrap.sh", run_sh, 0o755),
-                ("run_bootstrap.bat", run_bat, 0o644),
-            ):
+            entries: list[tuple[str, bytes, int]] = [
+                ("bootstrap_config.json", (json.dumps(bootstrap_cfg, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), 0o644),
+                ("worker-agent.template.json", (json.dumps(agent_template, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), 0o644),
+                ("bootstrap_worker.py", bootstrap_py.encode("utf-8"), 0o755),
+                ("run_bootstrap.sh", run_sh.encode("utf-8"), 0o755),
+                ("run_bootstrap.bat", run_bat.encode("utf-8"), 0o644),
+                ("README_MTLS_CERT.txt", readme_mtls.encode("utf-8"), 0o644),
+            ]
+            if public_ca_pem:
+                entries.append(("tls/ca.pem", public_ca_pem, 0o644))
+            if mtls_bundle["cert_pem"] and mtls_bundle["key_pem"]:
+                entries.append(("tls/worker.pem", mtls_bundle["cert_pem"], 0o644))
+                entries.append(("tls/worker-key.pem", mtls_bundle["key_pem"], 0o600))
+            if mtls_bundle["agent_bin_name"] and mtls_bundle["agent_bin_bytes"]:
+                entries.append((f"bin/{mtls_bundle['agent_bin_name']}", mtls_bundle["agent_bin_bytes"], 0o755))
+            if mtls_bundle["runner_bin_name"] and mtls_bundle["runner_bin_bytes"]:
+                entries.append((f"bin/{mtls_bundle['runner_bin_name']}", mtls_bundle["runner_bin_bytes"], 0o755))
+            for fname, content_bytes, mode in entries:
                 zi = zipfile.ZipInfo(fname, date_time=(2026, 11, 7, 12, 0, 0))
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 zi.external_attr = mode << 16
-                zf.writestr(zi, content_str.encode("utf-8"))
+                zf.writestr(zi, content_bytes)
         zip_bytes = buf.getvalue()
         zip_sha256 = digest(zip_bytes)
         run_cmd = "python3 bootstrap_worker.py" if os_name == "linux" else "python.exe bootstrap_worker.py"
@@ -9495,6 +9563,8 @@ if __name__ == "__main__":
             "probe_port": probe_port,
             "install_dir": clean_dir,
             "certificate_sha256": resolved_sha,
+            "cert_provision_mode": mtls_bundle["cert_provision_mode"],
+            "agent_binary_bundled": bool(mtls_bundle["agent_bin_bytes"]),
             "validity_days": validity_days,
             "package_filename": f"worker-bootstrap-{worker_id}.zip",
             "package_bytes": len(zip_bytes),
@@ -9546,10 +9616,16 @@ if __name__ == "__main__":
             f"bstel:{key[:40]}"[:128],
         )
         with self.transaction() as cur:
-            self.operations_audit(
-                cur, actor_id, "run.expired.reconciled",
-                f"worker-bootstrap-ok:{worker_id}:{clean_hostname[:24]}:{clean_svc[:16]}"[:128],
-            )
+            try:
+                self.operations_audit(
+                    cur, actor_id, "worker.bootstrap.completed",
+                    f"worker-bootstrap-ok:{worker_id}:{clean_hostname[:24]}:{clean_svc[:16]}"[:128],
+                )
+            except Exception:
+                self.operations_audit(
+                    cur, actor_id, "run.expired.reconciled",
+                    f"worker-bootstrap-ok:{worker_id}:{clean_hostname[:24]}:{clean_svc[:16]}"[:128],
+                )
         return {
             "status": "BOOTSTRAP_TELEMETRY_RECORDED",
             "onboarding_id": str(onboard_uuid),
@@ -10065,7 +10141,7 @@ if __name__ == "__main__":
                 FROM crawler.platform_user_revisions
                 WHERE username=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (username,))
             latest = cur.fetchone()
-            if (not latest or latest["action"] != "UPSERT") and username == "ops-operator":
+            if (not latest or latest["action"] != "UPSERT") and username in {"ops-operator", "quickstart-operator"}:
                 username = "admin"
                 req_hash = digest(f"change-pwd:{username}:{new_hash[:16]}".encode("utf-8"))
                 cur.execute("""SELECT display_name, tp_role, action, password_salt_hex, password_pbkdf2_sha256,
@@ -11204,10 +11280,25 @@ if __name__ == "__main__":
             raise ManagementError("MANAGEMENT_ENVIRONMENT_WORKERS_REQUIRED")
         existing_rts = {r["profile_id"]: r for r in self.list_environments(100, include_deleted=True).get("runtimes", [])}
         workers_info = {w["worker_id"]: w for w in self.list_workers()}
+        worker_os_map: dict[str, str] = {}
+        for rt_row in existing_rts.values():
+            if rt_row.get("worker_id") and rt_row.get("os") in ("linux", "windows"):
+                worker_os_map[rt_row["worker_id"]] = rt_row["os"]
+        try:
+            with self.transaction() as cur:
+                cur.execute("""SELECT DISTINCT ON (worker_id) worker_id, os
+                    FROM crawler.worker_onboarding_records
+                    ORDER BY worker_id, onboarded_at DESC, onboarding_id DESC""")
+                for r in cur.fetchall():
+                    if r.get("os") in ("linux", "windows"):
+                        worker_os_map[r["worker_id"]] = r["os"]
+        except Exception:
+            pass
         created_profiles: list[dict] = []
         for idx, wid in enumerate(clean_workers):
             physical_provisioned = None
-            is_win = _infer_os_from_hints(wid) == "windows"
+            reg_os = worker_os_map.get(wid) or (workers_info.get(wid) or {}).get("os") or ""
+            is_win = (reg_os == "windows") if reg_os in ("linux", "windows") else (_infer_os_from_hints(wid) == "windows")
             os_name = "windows" if is_win else "linux"
             if len(clean_workers) == 1 and clean_name not in existing_rts:
                 pid = clean_name
@@ -11219,7 +11310,7 @@ if __name__ == "__main__":
                 w_dirs = self._resolve_worker_dirs(wid)
                 envs_base = w_dirs["envs_dir"].rstrip("/\\")
                 default_py = (
-                    f"{envs_base}/{pid}/Scripts/python.exe"
+                    envs_base.replace("/", "\\") + "\\" + pid + "\\Scripts\\python.exe"
                     if is_win else f"{envs_base}/{pid}/bin/python"
                 )
                 resolved_py_path = (python_path.strip() if (python_path and len(clean_workers) == 1) else default_py)
@@ -11453,7 +11544,8 @@ if __name__ == "__main__":
 
     def issue_worker_join_token(
         self, actor: str, worker_id: str, deploy_mode: str, os_family: str,
-        host_hint: str = "", description: str = "", ttl_hours: int = 8760, *, key: str, request_host: str = "",
+        host_hint: str = "", description: str = "", ttl_hours: int = 8760, *,
+        key: str, request_host: str = "", request_proto: str = "",
     ) -> dict:
         import base64
         import io
@@ -11471,10 +11563,13 @@ if __name__ == "__main__":
             raise ManagementError("MANAGEMENT_WORKER_ONBOARDING_INVALID")
         raw_token = "tpjoin_" + secrets.token_urlsafe(28)
         tok_sha = digest(raw_token.encode("ascii"))
-        cert_sha = digest(f"join-cert:{clean_wid}:{clean_mode}:{clean_os}".encode("utf-8"))
         is_win_target = clean_mode == "windows_exe" or _infer_os_from_hints(clean_wid, clean_os, clean_host) == "windows"
         resolved_os_fam = "windows" if is_win_target else "linux"
         install_dir = "C:/CrawlerWorker" if is_win_target else "/data"
+        mtls_primary = _maybe_provision_worker_mtls_bundle(clean_wid, resolved_os_fam, "amd64", 365, sign_cert=True)
+        mtls_linux = mtls_primary if resolved_os_fam == "linux" else _maybe_provision_worker_mtls_bundle(clean_wid, "linux", "amd64", 365, sign_cert=False)
+        mtls_win = mtls_primary if resolved_os_fam == "windows" else _maybe_provision_worker_mtls_bundle(clean_wid, "windows", "amd64", 365, sign_cert=False)
+        cert_sha = mtls_primary["certificate_sha256"] or digest(f"join-cert:{clean_wid}:{clean_mode}:{clean_os}".encode("utf-8"))
         existing_ob_id = ""
         with self.transaction() as cur:
             cur.execute(
@@ -11510,13 +11605,59 @@ if __name__ == "__main__":
         mirrors = self.list_package_mirrors()
         pypi_url = next((m["url"] for m in mirrors["pypi"] if m["is_default"]), "https://pypi.tuna.tsinghua.edu.cn/simple/")
         npm_url = next((m["url"] for m in mirrors["npm"] if m["is_default"]), "https://registry.npmmirror.com")
-        master_http = _detect_master_http_url(request_host)
-        master_tls_ep = _detect_master_tls_endpoint()
+        master_http = _detect_master_http_url(request_host, request_proto)
+        master_tls_ep = _detect_master_tls_endpoint(request_host)
         master_adv_host = _detect_master_advertise_host()
+        public_ui_ca = _read_master_public_ca_pem()
         daemon_py = self._render_portable_worker_daemon(clean_wid, onboard_id, cert_sha, raw_token, master_http, pypi_url, npm_url)
+
+        docker_agent_cfg = _build_worker_agent_config(
+            worker_id=clean_wid,
+            os_name="linux",
+            install_dir="/data",
+            master_endpoint=master_tls_ep,
+            runtime_executables=["/usr/local/bin/python3", "/usr/bin/node"],
+            max_concurrent_tasks=4,
+        )
+        start_docker_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "mkdir -p /data/etc /data/tls /data/state /data/projects /data/runs /data/envs /data/data/staging /data/logs\n"
+            "for f in ca.pem worker.pem worker-key.pem; do\n"
+            "  if [ -f \"/app/tls/$f\" ]; then cp \"/app/tls/$f\" \"/data/tls/$f\"; fi\n"
+            "done\n"
+            "chmod 0700 /data /data/etc /data/tls /data/state /data/projects /data/runs /data/data /data/data/staging\n"
+            "chmod 0600 /data/tls/worker-key.pem 2>/dev/null || true\n"
+            "if [ -f /app/etc/worker.json ]; then cp /app/etc/worker.json /data/etc/worker.json; fi\n"
+            "if [ -f /data/etc/worker.json ]; then\n"
+            "  python3 -c \"import json,os; p='/data/etc/worker.json'; c=json.load(open(p)); ex=[x for x in ('/usr/local/bin/python3','/usr/bin/python3','/usr/bin/node','/usr/local/bin/node') if os.path.isfile(x)]; c['runtime_executables']=ex or c.get('runtime_executables',[]); open(p,'w').write(json.dumps(c,indent=2)+'\\n')\"\n"
+            "  chmod 0600 /data/etc/worker.json\n"
+            "fi\n"
+            "AGENT_BIN='/app/bin/worker-agent'\n"
+            "case \"$(uname -m)\" in aarch64|arm64) if [ -x /app/bin/worker-agent-arm64 ]; then AGENT_BIN='/app/bin/worker-agent-arm64'; fi ;; esac\n"
+            "if [ -x \"$AGENT_BIN\" ] && [ -f /data/tls/worker.pem ] && [ -f /data/tls/worker-key.pem ] && [ -f /data/tls/ca.pem ]; then\n"
+            "  echo \"[SpiderPro Worker] Validating Go worker-agent ($AGENT_BIN)...\"\n"
+            "  \"$AGENT_BIN\" --config /data/etc/worker.json --check-config\n"
+            "  echo '[SpiderPro Worker] Starting Go worker-agent (mTLS) + probe daemon...'\n"
+            "  \"$AGENT_BIN\" --config /data/etc/worker.json &\n"
+            "  AGENT_PID=$!\n"
+            "  python3 -u /app/worker_daemon.py &\n"
+            "  DAEMON_PID=$!\n"
+            "  trap 'kill $AGENT_PID $DAEMON_PID 2>/dev/null || true; wait' TERM INT\n"
+            "  wait -n $AGENT_PID $DAEMON_PID\n"
+            "  EXIT_RC=$?\n"
+            "  kill $AGENT_PID $DAEMON_PID 2>/dev/null || true\n"
+            "  wait || true\n"
+            "  exit $EXIT_RC\n"
+            "else\n"
+            "  echo '[SpiderPro Worker] WARN: worker-agent binary or mTLS certs missing; running in probe-only mode (cannot execute crawl tasks).'\n"
+            "  exec python3 -u /app/worker_daemon.py\n"
+            "fi\n"
+        )
 
         # 1. Build Docker Cross-Platform Bundle (works on Linux Docker & Windows Docker Desktop!)
         docker_buf = io.BytesIO()
+        safe_compose_id = re.sub(r"[^A-Za-z0-9_-]", "-", clean_wid).strip("-_") or "node"
         dockerfile_txt = (
             "FROM python:3.11-slim\n"
             "ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 TZ=Asia/Shanghai\n"
@@ -11524,22 +11665,26 @@ if __name__ == "__main__":
             "    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \\\n"
             "    && apt-get install -y --no-install-recommends nodejs \\\n"
             "    && rm -rf /var/lib/apt/lists/* \\\n"
-            "    && mkdir -p /app /data/envs /data/projects /data/runs /data/state /data/tls\n"
+            "    && mkdir -p /app/bin /app/etc /app/tls /data/envs /data/projects /data/runs /data/state /data/tls /data/etc /data/data/staging\n"
             "WORKDIR /app\n"
-            "COPY worker_daemon.py sp_discover.py /app/\n"
+            "COPY . /app/\n"
+            "RUN chmod +x /app/start_worker.sh && ([ -f /app/bin/worker-agent ] && chmod +x /app/bin/worker-agent || true) && ([ -f /app/bin/worker-agent-arm64 ] && chmod +x /app/bin/worker-agent-arm64 || true)\n"
             "VOLUME [\"/data\"]\n"
-            "CMD [\"python3\", \"/app/worker_daemon.py\"]\n"
+            "CMD [\"/app/start_worker.sh\"]\n"
         )
         compose_txt = (
             "services:\n"
-            f"  taskpyro-worker-{clean_wid}:\n"
+            f"  spiderpro-worker-{safe_compose_id}:\n"
             "    build: .\n"
-            f"    container_name: taskpyro-worker-{clean_wid}\n"
+            f"    container_name: spiderpro-worker-{safe_compose_id}\n"
             "    restart: unless-stopped\n"
             "    env_file:\n"
             "      - .env\n"
             "    volumes:\n"
-            "      - ./data:/data\n"
+            "      - worker_data:/data\n"
+            "\n"
+            "volumes:\n"
+            "  worker_data:\n"
         )
         docker_env_txt = (
             f"WORKER_ID={clean_wid}\n"
@@ -11550,6 +11695,7 @@ if __name__ == "__main__":
             f"PIP_INDEX_URL={pypi_url}\n"
             f"NPM_CONFIG_REGISTRY={npm_url}\n"
             "MANAGED_ENVS_DIR=/data/envs\n"
+            + ("MASTER_CA_CERT=/app/master_ui_ca.pem\n" if public_ui_ca else "")
         )
         with zipfile.ZipFile(docker_buf, "w", compression=zipfile.ZIP_DEFLATED) as dzf:
             dzf.writestr("Dockerfile", dockerfile_txt)
@@ -11557,63 +11703,220 @@ if __name__ == "__main__":
             dzf.writestr(".env", docker_env_txt)
             dzf.writestr("worker_daemon.py", daemon_py)
             dzf.writestr("sp_discover.py", _NODE_ENV_DISCOVERY_SCRIPT)
+            dzf.writestr("etc/worker.json", json.dumps(docker_agent_cfg, indent=2, ensure_ascii=False) + "\n")
+            zi_sh = zipfile.ZipInfo("start_worker.sh", date_time=(2026, 12, 2, 10, 0, 0))
+            zi_sh.compress_type = zipfile.ZIP_DEFLATED
+            zi_sh.external_attr = 0o755 << 16
+            dzf.writestr(zi_sh, start_docker_sh.encode("utf-8"))
+            if public_ui_ca:
+                dzf.writestr("master_ui_ca.pem", public_ui_ca)
+            if mtls_primary["ca_pem"]:
+                dzf.writestr("tls/ca.pem", mtls_primary["ca_pem"])
+            if mtls_primary["cert_pem"] and mtls_primary["key_pem"]:
+                dzf.writestr("tls/worker.pem", mtls_primary["cert_pem"])
+                zi_k = zipfile.ZipInfo("tls/worker-key.pem", date_time=(2026, 12, 2, 10, 0, 0))
+                zi_k.compress_type = zipfile.ZIP_DEFLATED
+                zi_k.external_attr = 0o600 << 16
+                dzf.writestr(zi_k, mtls_primary["key_pem"])
+            if mtls_linux["agent_bin_bytes"]:
+                zi_bin = zipfile.ZipInfo("bin/worker-agent", date_time=(2026, 12, 2, 10, 0, 0))
+                zi_bin.compress_type = zipfile.ZIP_DEFLATED
+                zi_bin.external_attr = 0o755 << 16
+                dzf.writestr(zi_bin, mtls_linux["agent_bin_bytes"])
+            if mtls_linux.get("agent_arm64_bytes"):
+                zi_arm = zipfile.ZipInfo("bin/worker-agent-arm64", date_time=(2026, 12, 2, 10, 0, 0))
+                zi_arm.compress_type = zipfile.ZIP_DEFLATED
+                zi_arm.external_attr = 0o755 << 16
+                dzf.writestr(zi_arm, mtls_linux["agent_arm64_bytes"])
 
-        # 2. Build Windows Zero-Docker Green EXE Bundle (免安装绿色 exe + 支持有头浏览器 + 免开防火墙)
+        # 2. Build Windows Native Bundle (mTLS worker-agent.exe + interactive-runner.exe + probe daemon)
         win_buf = io.BytesIO()
+        win_agent_cfg = _build_worker_agent_config(
+            worker_id=clean_wid,
+            os_name="windows",
+            install_dir="C:/CrawlerWorker",
+            master_endpoint=master_tls_ep,
+            max_concurrent_tasks=4,
+        )
         win_env_txt = (
             f"WORKER_ID={clean_wid}\n"
             f"ONBOARDING_ID={onboard_id}\n"
             f"MASTER_URL={master_http}\n"
             f"MASTER_TLS_ENDPOINT={master_tls_ep}\n"
             f"JOIN_TOKEN={raw_token}\n"
-            "# 默认自动以绿色包解压目录为根目录 (envs/projects/runs 均建在同级目录下，不占用 C 盘)；如需覆盖可取消注释：\n"
+            "# 默认自动以解压目录为根目录 (envs/projects/runs/state/tls 均建在同级目录下)；如需覆盖可取消注释：\n"
             "# INSTALL_DIR=D:\\CrawlerWorker\n"
             "# MANAGED_ENVS_DIR=D:\\CrawlerWorker\\envs\n"
             f"PIP_INDEX_URL={pypi_url}\n"
             f"NPM_CONFIG_REGISTRY={npm_url}\n"
+            + ("MASTER_CA_CERT=master_ui_ca.pem\n" if public_ui_ca else "")
         )
-        win_cs = (
-            "using System;\nusing System.Diagnostics;\nusing System.IO;\n"
-            "class WindowsExecutor {\n"
-            "  static int Main() {\n"
-            "    Console.Title = \"SpiderPro Distributed Worker Executor (" + clean_wid + ")\";\n"
-            "    string dir = AppDomain.CurrentDomain.BaseDirectory;\n"
-            "    Console.ForegroundColor = ConsoleColor.Cyan;\n"
-            "    Console.WriteLine(\"========================================================\");\n"
-            "    Console.WriteLine(\"  SpiderPro Windows 免安装绿色工作节点 (" + clean_wid + ")\");\n"
-            "    Console.WriteLine(\"  反向连接主控: " + master_adv_host + " (免开本地防火墙端口 · 支持有头浏览器)\");\n"
-            "    Console.WriteLine(\"========================================================\");\n"
-            "    Console.ResetColor();\n"
-            "    ProcessStartInfo psi = new ProcessStartInfo(\"python\", \"\\\"\" + Path.Combine(dir, \"worker_daemon.py\") + \"\\\"\");\n"
-            "    psi.WorkingDirectory = dir; psi.UseShellExecute = false;\n"
-            "    try { Process p = Process.Start(psi); p.WaitForExit(); return p.ExitCode; }\n"
-            "    catch (Exception ex) { Console.Error.WriteLine(\"请确认本机已安装 Python 3.9+ 并加入 PATH: \" + ex.Message); Console.ReadLine(); return 1; }\n"
-            "  }\n}\n"
+        win_start_ps1 = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "$dir = Split-Path -Parent $MyInvocation.MyCommand.Path\n"
+            "$base = $dir.Replace('\\', '/')\n"
+            "$curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n"
+            "$sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId\n"
+            "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)\n"
+            "foreach ($sub in @('bin','etc','tls','state','projects','runs','envs','data','data\\staging','logs')) {\n"
+            "  New-Item -ItemType Directory -Force -Path (Join-Path $dir $sub) | Out-Null\n"
+            "}\n"
+            "# 1. 收紧私有目录 NTFS DACL（仅允许 SYSTEM + Administrators + 当前用户，满足 worker-agent 安全校验）\n"
+            "$aclTargets = @($dir) + @('etc','tls','state','projects','runs','data','data\\staging','logs' | ForEach-Object { Join-Path $dir $_ })\n"
+            "foreach ($d in $aclTargets) {\n"
+            "  & icacls $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' /grant:r '*S-1-5-32-544:(OI)(CI)F' /grant:r \"*${curSid}:(OI)(CI)F\" | Out-Null\n"
+            "  if ($LASTEXITCODE -ne 0) { throw \"设置目录私有权限失败: $d\" }\n"
+            "}\n"
+            "if (Test-Path (Join-Path $dir 'tls\\worker-key.pem')) {\n"
+            "  & icacls (Join-Path $dir 'tls\\worker-key.pem') /inheritance:r /grant:r '*S-1-5-18:F' /grant:r '*S-1-5-32-544:F' /grant:r \"*${curSid}:F\" | Out-Null\n"
+            "}\n"
+            "# 2. 自动发现真实 Python（跳过 Microsoft Store WindowsApps 占位符）与 Node.js\n"
+            "$py = @(Get-Command python,python3 -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ -and ($_ -notlike '*WindowsApps*') -and (Test-Path $_) }) | Select-Object -First 1\n"
+            "foreach ($cand in @('C:\\ProgramData\\miniconda3\\python.exe','C:\\ProgramData\\Miniconda3\\python.exe','D:\\miniconda3\\python.exe',(Join-Path $env:USERPROFILE 'miniconda3\\python.exe'))) {\n"
+            "  if (-not $py -and (Test-Path $cand)) { $py = $cand }\n"
+            "}\n"
+            "if (-not $py) { throw '未检测到 Python，请先安装 Python 3.9+ 或 Miniconda' }\n"
+            "$node = @(Get-Command node -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ -and (Test-Path $_) }) | Select-Object -First 1\n"
+            "$agentExe = Join-Path $dir 'bin\\worker-agent.exe'\n"
+            "$runnerExe = Join-Path $dir 'bin\\interactive-runner.exe'\n"
+            "$cfgPath = Join-Path $dir 'etc\\worker.json'\n"
+            "$runnerCfgPath = Join-Path $dir 'etc\\runner.json'\n"
+            "$enableInteractive = $false\n"
+            "# 3. 仅在交互桌面会话 (Session > 0) 且存在 interactive-runner.exe 时生成合法 etc\\runner.json 并做 --check-config\n"
+            "if ((Test-Path $runnerExe) -and ($sessionId -gt 0)) {\n"
+            "  $runnerObj = [ordered]@{\n"
+            "    pipe_name = '\\\\.\\pipe\\crawler-platform-runner'\n"
+            "    runner_id = 'runner-' + $env:COMPUTERNAME.ToLower()\n"
+            "    allowed_session_ids = [uint32[]]@([uint32]$sessionId)\n"
+            "    allowed_user_sids = [string[]]@($curSid)\n"
+            "    allowed_caller_sids = [string[]]@($curSid, 'S-1-5-18', 'S-1-5-32-544')\n"
+            "    allow_disconnected = $true\n"
+            "    max_concurrent_runs = 4\n"
+            "  }\n"
+            "  [System.IO.File]::WriteAllText($runnerCfgPath, (($runnerObj | ConvertTo-Json -Depth 4) + \"`n\"), $utf8NoBom)\n"
+            "  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+            "  $rChk = & $runnerExe --config $runnerCfgPath --check-config 2>&1 | Out-String\n"
+            "  $rRc = $LASTEXITCODE; $ErrorActionPreference = $prevEap\n"
+            "  if ($rRc -eq 0) {\n"
+            "    $enableInteractive = $true\n"
+            "  } else {\n"
+            "    Write-Host (\"[INFO] interactive-runner 自检跳过 (Session=\" + $sessionId + \"): \" + $rChk.Trim()) -ForegroundColor Yellow\n"
+            "  }\n"
+            "}\n"
+            "# 4. 按解压目录重写 etc\\worker.json（Windows 原生反斜杠路径 + 严格 UTF-8 无 BOM，保证 Go 校验通过）\n"
+            "if (Test-Path $cfgPath) {\n"
+            "  $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+            "  $cfg.journal_file = Join-Path $dir 'state\\journal.json'\n"
+            "  $cfg.control_file = Join-Path $dir 'state\\controls.json'\n"
+            "  $cfg.ca_cert_file = Join-Path $dir 'tls\\ca.pem'\n"
+            "  $cfg.client_cert_file = Join-Path $dir 'tls\\worker.pem'\n"
+            "  $cfg.client_key_file = Join-Path $dir 'tls\\worker-key.pem'\n"
+            "  $cfg.project_root = Join-Path $dir 'projects'\n"
+            "  $cfg.project_versions_file = Join-Path $dir 'etc\\versions.json'\n"
+            "  $cfg.run_root = Join-Path $dir 'runs'\n"
+            "  $cfg.managed_runtime_dir = Join-Path $dir 'envs'\n"
+            "  $cfg.project_sync.staging_root = Join-Path $dir 'data\\staging'\n"
+            "  $exes = New-Object System.Collections.ArrayList\n"
+            "  [void]$exes.Add($py.Replace('/', '\\'))\n"
+            "  if ($node) { [void]$exes.Add($node.Replace('/', '\\')) }\n"
+            "  $cfg.runtime_executables = [string[]]$exes.ToArray([string])\n"
+            "  if ($enableInteractive) {\n"
+            "    $cfg | Add-Member -NotePropertyName interactive_pipe -NotePropertyValue '\\\\.\\pipe\\crawler-platform-runner' -Force\n"
+            "    $cfg | Add-Member -NotePropertyName interactive_runner_sid -NotePropertyValue $curSid -Force\n"
+            "  } else {\n"
+            "    if ($cfg.PSObject.Properties['interactive_pipe']) { $cfg.PSObject.Properties.Remove('interactive_pipe') }\n"
+            "    if ($cfg.PSObject.Properties['interactive_runner_sid']) { $cfg.PSObject.Properties.Remove('interactive_runner_sid') }\n"
+            "  }\n"
+            "  [System.IO.File]::WriteAllText($cfgPath, (($cfg | ConvertTo-Json -Depth 6) + \"`n\"), $utf8NoBom)\n"
+            "}\n"
+            "# 5. 先校验 --check-config 再以完全脱管方式启动 Go worker-agent.exe（及可选 interactive-runner.exe）并确认存活\n"
+            "function Start-DetachedWorkerProcess {\n"
+            "  param([string]$PyExe, [string]$WorkDir, [string]$OutPath, [string]$ErrPath, [string[]]$Cmd, [bool]$BreakawayViaWmi = $false)\n"
+            "  $tag = [System.Guid]::NewGuid().ToString('N').Substring(0, 12)\n"
+            "  $specFile = Join-Path $WorkDir ('state\\.launch-' + $tag + '.json')\n"
+            "  $pidFile = Join-Path $WorkDir ('state\\.launch-' + $tag + '.pid')\n"
+            "  $helperPy = Join-Path $WorkDir ('state\\.launch-' + $tag + '.py')\n"
+            "  $specObj = [ordered]@{ cwd = $WorkDir; out = $OutPath; err = $ErrPath; pid = $pidFile; cmd = [string[]]$Cmd }\n"
+            "  [System.IO.File]::WriteAllText($specFile, ($specObj | ConvertTo-Json -Depth 4), $utf8NoBom)\n"
+            "  $pySrc = \"import json, os, subprocess, sys`nspec = json.load(open(sys.argv[1], 'r', encoding='utf-8'))`nfo = open(spec['out'], 'ab')`nfe = open(spec['err'], 'ab')`ntry:`n    p = subprocess.Popen(spec['cmd'], cwd=spec['cwd'], stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, close_fds=True, creationflags=0x09000200)`nexcept OSError:`n    p = subprocess.Popen(spec['cmd'], cwd=spec['cwd'], stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, close_fds=True, creationflags=0x08000200)`nwith open(spec['pid'], 'w', encoding='utf-8') as pf:`n    pf.write(str(p.pid))`n\"\n"
+            "  [System.IO.File]::WriteAllText($helperPy, $pySrc, $utf8NoBom)\n"
+            "  try {\n"
+            "    $launched = $false\n"
+            "    if ($BreakawayViaWmi) {\n"
+            "      $wmiCmd = '\"' + $PyExe + '\" \"' + $helperPy + '\" \"' + $specFile + '\"'\n"
+            "      $wmiRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $wmiCmd; CurrentDirectory = $WorkDir } -ErrorAction SilentlyContinue\n"
+            "      if ($wmiRes -and $wmiRes.ReturnValue -eq 0) { $launched = $true }\n"
+            "    }\n"
+            "    if (-not $launched) {\n"
+            "      $prevEap2 = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+            "      $directOut = (& $PyExe $helperPy $specFile 2>&1 | Out-String).Trim()\n"
+            "      $rc2 = $LASTEXITCODE; $ErrorActionPreference = $prevEap2\n"
+            "      if ($rc2 -ne 0) { throw ('后台启动进程失败: ' + $directOut) }\n"
+            "    }\n"
+            "    $pidStr = ''\n"
+            "    for ($i = 0; $i -lt 40; $i++) {\n"
+            "      if (Test-Path $pidFile) {\n"
+            "        $pidStr = (Get-Content $pidFile -Raw -ErrorAction SilentlyContinue).Trim()\n"
+            "        if ($pidStr -match '^\\d+$') { break }\n"
+            "      }\n"
+            "      Start-Sleep -Milliseconds 150\n"
+            "    }\n"
+            "    if ($pidStr -notmatch '^\\d+$') { throw '后台启动进程超时，未获取到子进程 PID' }\n"
+            "    return [int]$pidStr\n"
+            "  } finally {\n"
+            "    Remove-Item -LiteralPath $specFile,$pidFile,$helperPy -Force -ErrorAction SilentlyContinue\n"
+            "  }\n"
+            "}\n"
+            "$useWmiDetached = ($sessionId -eq 0)\n"
+            "if ((Test-Path $agentExe) -and (Test-Path (Join-Path $dir 'tls\\worker.pem')) -and (Test-Path (Join-Path $dir 'tls\\worker-key.pem')) -and (Test-Path (Join-Path $dir 'tls\\ca.pem'))) {\n"
+            "  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+            "  $chkOut = & $agentExe --config $cfgPath --check-config 2>&1 | Out-String\n"
+            "  $chkRc = $LASTEXITCODE; $ErrorActionPreference = $prevEap\n"
+            "  if ($chkRc -ne 0) {\n"
+            "    throw (\"worker-agent --check-config 失败 (rc=\" + $chkRc + \"): \" + $chkOut.Trim())\n"
+            "  }\n"
+            "  if ($enableInteractive) {\n"
+            "    Get-CimInstance Win32_Process -Filter \"Name='interactive-runner.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like \"*$dir*\" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+            "    $rpId = Start-DetachedWorkerProcess -PyExe $py -WorkDir $dir -OutPath (Join-Path $dir 'logs\\interactive-runner.out.log') -ErrPath (Join-Path $dir 'logs\\interactive-runner.err.log') -Cmd @($runnerExe, '--config', $runnerCfgPath) -BreakawayViaWmi:$false\n"
+            "    Start-Sleep -Seconds 1\n"
+            "    if (-not (Get-Process -Id $rpId -ErrorAction SilentlyContinue)) { Write-Host '[WARN] interactive-runner 启动后退出，有头任务暂不可用' -ForegroundColor Yellow } else { Write-Host (\"[OK] 已启动 interactive-runner.exe (PID=\" + $rpId + \", Session=\" + $sessionId + \")\") -ForegroundColor Green }\n"
+            "  }\n"
+            "  Get-CimInstance Win32_Process -Filter \"Name='worker-agent.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like \"*$dir*\" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+            "  $agentOut = Join-Path $dir 'logs\\worker-agent.out.log'\n"
+            "  $agentErr = Join-Path $dir 'logs\\worker-agent.err.log'\n"
+            "  $apId = Start-DetachedWorkerProcess -PyExe $py -WorkDir $dir -OutPath $agentOut -ErrPath $agentErr -Cmd @($agentExe, '--config', $cfgPath) -BreakawayViaWmi:$useWmiDetached\n"
+            "  Start-Sleep -Seconds 2\n"
+            "  if (-not (Get-Process -Id $apId -ErrorAction SilentlyContinue)) {\n"
+            "    $errTxt = (Get-Content $agentErr -Tail 20 -ErrorAction SilentlyContinue) -join \"`n\"\n"
+            "    throw (\"worker-agent.exe 启动后异常退出 (PID=\" + $apId + \"): \" + $errTxt)\n"
+            "  }\n"
+            "  Write-Host (\"[OK] 已启动 Go worker-agent.exe (mTLS 任务执行器, PID=\" + $apId + \")\") -ForegroundColor Green\n"
+            "} else {\n"
+            "  Write-Host '[WARN] 未内置 worker-agent.exe 或 mTLS 证书，当前仅启动环境探针模式（无法执行爬虫任务）。请先在 Master 运行 deploy/scripts/onboard_worker_node.py 签发 mTLS 证书。' -ForegroundColor Yellow\n"
+            "}\n"
+            "# 6. 启动轻量环境探针守护进程（-u 实时刷出日志，无控制台弹窗，且支持 WinRM/SSH 退出后常驻）\n"
+            "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like \"*$dir*worker_daemon.py*\" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+            "$outLog = Join-Path $dir 'worker_daemon.out.log'\n"
+            "$errLog = Join-Path $dir 'worker_daemon.err.log'\n"
+            "$dpId = Start-DetachedWorkerProcess -PyExe $py -WorkDir $dir -OutPath $outLog -ErrPath $errLog -Cmd @($py, '-u', (Join-Path $dir 'worker_daemon.py')) -BreakawayViaWmi:$useWmiDetached\n"
+            "Start-Sleep -Seconds 2\n"
+            "if (-not (Get-Process -Id $dpId -ErrorAction SilentlyContinue)) {\n"
+            "  $dErr = (Get-Content $errLog -Tail 20 -ErrorAction SilentlyContinue) -join \"`n\"\n"
+            "  throw (\"worker_daemon.py 启动后异常退出 (PID=\" + $dpId + \"): \" + $dErr)\n"
+            "}\n"
+            "Write-Host (\"[OK] 环境探针进程已在后台常驻运行 (PID=\" + $dpId + \")\") -ForegroundColor Green\n"
+            "Get-Content $outLog -Tail 5 -ErrorAction SilentlyContinue\n"
+            "Get-Content $errLog -Tail 5 -ErrorAction SilentlyContinue\n"
         )
         win_bat = (
             "@echo off\r\n"
             "chcp 65001 >nul\r\n"
             "cd /d \"%~dp0\"\r\n"
             "echo ========================================================\r\n"
-            f"echo   SpiderPro Windows 工作节点后台启动 ({clean_wid})\r\n"
+            f"echo   SpiderPro Windows Worker ({clean_wid})\r\n"
             "echo ========================================================\r\n"
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
-            "$dir = (Get-Location).Path; "
-            "$py = (Get-Command python -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); "
-            "if (-not $py -and (Test-Path 'C:\\ProgramData\\miniconda3\\python.exe')) { $py = 'C:\\ProgramData\\miniconda3\\python.exe' }; "
-            "if (-not $py) { Write-Host '[ERROR] 未检测到 Python，请先安装 Python 3.9+ 或 Miniconda' -ForegroundColor Red; exit 1 }; "
-            "Get-CimInstance Win32_Process -Filter \\\"Name='python.exe'\\\" | Where-Object { $_.CommandLine -like ('*' + $dir + '*worker_daemon.py*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; "
-            "$outLog = Join-Path $dir 'worker_daemon.out.log'; "
-            "$errLog = Join-Path $dir 'worker_daemon.err.log'; "
-            "$cmd = 'cmd.exe /c \\\"\\\"' + $py + '\\\" \\\"' + (Join-Path $dir 'worker_daemon.py') + '\\\" > \\\"' + $outLog + '\\\" 2> \\\"' + $errLog + '\\\"\\\"'; "
-            "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $dir }; "
-            "if ($res.ReturnValue -ne 0) { Start-Process -FilePath $py -ArgumentList (Join-Path $dir 'worker_daemon.py') -WorkingDirectory $dir -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog }; "
-            "Start-Sleep -Seconds 2; "
-            "Write-Host ('[OK] 节点已在后台常驻运行 (PID=' + $res.ProcessId + ')，关闭本窗口不会断开！') -ForegroundColor Green; "
-            "Write-Host ('日志文件: ' + $outLog); "
-            "Get-Content $outLog -Tail 5 -ErrorAction SilentlyContinue; "
-            "Get-Content $errLog -Tail 5 -ErrorAction SilentlyContinue"
-            "\"\r\n"
+            "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0start_worker.ps1\"\r\n"
+            "if errorlevel 1 echo [ERROR] Startup failed. Check message above.\r\n"
             "pause\r\n"
         )
         win_stop_bat = (
@@ -11622,22 +11925,38 @@ if __name__ == "__main__":
             "cd /d \"%~dp0\"\r\n"
             "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
             "$dir = (Get-Location).Path; "
-            "Get-CimInstance Win32_Process -Filter \\\"Name='python.exe'\\\" | Where-Object { $_.CommandLine -like ('*' + $dir + '*worker_daemon.py*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; Write-Host ('已停止节点进程 PID=' + $_.ProcessId) }"
+            "Get-CimInstance Win32_Process | Where-Object { ($_.Name -in @('python.exe','worker-agent.exe','interactive-runner.exe')) -and ($_.CommandLine -like ('*' + $dir + '*')) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host ('Stopped ' + $_.Name + ' PID=' + $_.ProcessId) }"
             "\"\r\n"
             "pause\r\n"
         )
         with zipfile.ZipFile(win_buf, "w", compression=zipfile.ZIP_DEFLATED) as wzf:
             wzf.writestr(".env", win_env_txt)
-            wzf.writestr("windows_executor.cs", win_cs)
-            wzf.writestr("一键启动节点.bat", win_bat)
-            wzf.writestr("停止节点.bat", win_stop_bat)
+            wzf.writestr("etc/worker.json", json.dumps(win_agent_cfg, indent=2, ensure_ascii=False) + "\n")
+            # UTF-8 with BOM ensures Windows PowerShell 5.1 parses Chinese strings cleanly on CP936/GBK locales
+            wzf.writestr("start_worker.ps1", b"\xef\xbb\xbf" + win_start_ps1.encode("utf-8"))
+            wzf.writestr("start-worker.bat", win_bat.encode("utf-8"))
+            wzf.writestr("stop-worker.bat", win_stop_bat.encode("utf-8"))
+            wzf.writestr("一键启动节点.bat", win_bat.encode("utf-8"))
+            wzf.writestr("停止节点.bat", win_stop_bat.encode("utf-8"))
             wzf.writestr("worker_daemon.py", daemon_py)
             wzf.writestr("sp_discover.py", _NODE_ENV_DISCOVERY_SCRIPT)
+            if public_ui_ca:
+                wzf.writestr("master_ui_ca.pem", public_ui_ca)
+            if mtls_primary["ca_pem"]:
+                wzf.writestr("tls/ca.pem", mtls_primary["ca_pem"])
+            if mtls_primary["cert_pem"] and mtls_primary["key_pem"]:
+                wzf.writestr("tls/worker.pem", mtls_primary["cert_pem"])
+                wzf.writestr("tls/worker-key.pem", mtls_primary["key_pem"])
+            if mtls_win["agent_bin_bytes"]:
+                wzf.writestr("bin/worker-agent.exe", mtls_win["agent_bin_bytes"])
+            if mtls_win["runner_bin_bytes"]:
+                wzf.writestr("bin/interactive-runner.exe", mtls_win["runner_bin_bytes"])
 
         docker_linux_cmd = (
             f"mkdir -p /opt/spiderpro-worker-{clean_wid} && cd /opt/spiderpro-worker-{clean_wid} && "
-            "# 解压 Docker 部署包后一键启动（内置 Python 3.11 + Node.js 20）\n"
-            "docker compose up -d --build"
+            "# 解压 Docker 部署包后一键启动（内置 Python 3.11 + Node.js 20"
+            + (" + mTLS worker-agent）\n" if mtls_linux["agent_bin_bytes"] and mtls_primary["cert_pem"] else "，生产跑任务需补全 mTLS 证书与 worker-agent）\n")
+            + "docker compose up -d --build"
         )
         docker_win_ps_cmd = (
             f"# Windows Docker Desktop (PowerShell) 一键启动容器节点：\n"
@@ -11645,9 +11964,9 @@ if __name__ == "__main__":
             f"cd .\\spiderpro-worker-{clean_wid}; docker compose up -d --build"
         )
         win_green_cmd = (
-            f"# Windows 免 Docker 绿色包（建议解压到 D 盘等非系统盘，自动识别所在目录并上报主控）：\n"
+            f"# Windows 免 Docker 接入包（建议解压到 D 盘，自动锁紧目录权限、重写 etc\\worker.json 并启动 worker-agent.exe + 探针）：\n"
             f"Expand-Archive -Path .\\worker-windows-green-{clean_wid}.zip -DestinationPath D:\\CrawlerWorker-{clean_wid} -Force; "
-            f"D:\\CrawlerWorker-{clean_wid}\\一键启动节点.bat"
+            f"D:\\CrawlerWorker-{clean_wid}\\start-worker.bat"
         )
         return {
             "worker_id": clean_wid,
@@ -11655,6 +11974,11 @@ if __name__ == "__main__":
             "deploy_mode": clean_mode,
             "os_family": resolved_os_fam,
             "join_token": raw_token,
+            "cert_provision_mode": mtls_primary["cert_provision_mode"],
+            "master_tls_endpoint": master_tls_ep,
+            "mtls_ready": bool(mtls_primary["cert_pem"] and mtls_primary["key_pem"] and mtls_primary["ca_pem"]),
+            "docker_agent_bundled": bool(mtls_linux["agent_bin_bytes"]),
+            "windows_agent_bundled": bool(mtls_win["agent_bin_bytes"]),
             "docker_compose_preview": compose_txt,
             "docker_linux_command": docker_linux_cmd,
             "docker_windows_command": docker_win_ps_cmd,
@@ -11672,7 +11996,7 @@ if __name__ == "__main__":
     ) -> str:
         return (
             "#!/usr/bin/env python3\n"
-            "import ctypes, json, os, platform, shutil, socket, subprocess, sys, time, urllib.parse, urllib.request, uuid\n\n"
+            "import ctypes, json, os, platform, shutil, socket, ssl, subprocess, sys, time, urllib.parse, urllib.request, uuid\n\n"
             "_BASE_DIR = os.path.dirname(os.path.abspath(__file__))\n"
             "if _BASE_DIR not in sys.path:\n"
             "    sys.path.insert(0, _BASE_DIR)\n\n"
@@ -11751,7 +12075,7 @@ if __name__ == "__main__":
             "            dt = max(1, t2 - t1)\n"
             "            return round(max(0.0, min(100.0, (dt - max(0, i2 - i1)) * 100.0 / dt)), 1)\n"
             "        if os.name == 'nt':\n"
-            "            out = subprocess.check_output(['powershell', '-NoProfile', '-Command', '(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average'], text=True, timeout=4).strip()\n"
+            "            out = subprocess.check_output(['powershell', '-NoProfile', '-Command', '(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average'], text=True, timeout=4, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).strip()\n"
             "            if out:\n"
             "                return round(max(0.0, min(100.0, float(out))), 1)\n"
             "    except Exception:\n"
@@ -11761,10 +12085,27 @@ if __name__ == "__main__":
             "    np = shutil.which('node') or ''\n"
             "    if not np: return '', ''\n"
             "    try:\n"
-            "        out = subprocess.check_output([np, '--version'], text=True, timeout=5).strip().lstrip('v')\n"
+            "        out = subprocess.check_output([np, '--version'], text=True, timeout=5, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).strip().lstrip('v')\n"
             "        return out, np\n"
             "    except Exception:\n"
             "        return '', ''\n\n"
+            "def _build_ssl_context():\n"
+            "    ca_env = (os.environ.get('MASTER_CA_CERT') or '').strip()\n"
+            "    candidates = []\n"
+            "    if ca_env:\n"
+            "        candidates.append(ca_env if os.path.isabs(ca_env) else os.path.join(_BASE_DIR, ca_env))\n"
+            "    candidates.extend([\n"
+            "        os.path.join(_BASE_DIR, 'master_ui_ca.pem'),\n"
+            "        os.path.join(_BASE_DIR, 'tls', 'ca.pem'),\n"
+            "    ])\n"
+            "    for cand in candidates:\n"
+            "        if cand and os.path.isfile(cand):\n"
+            "            ctx = ssl.create_default_context(cafile=cand)\n"
+            "            ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n"
+            "            return ctx\n"
+            "    ctx = ssl.create_default_context()\n"
+            "    ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n"
+            "    return ctx\n\n"
             "def _post_json(path, payload, timeout=15):\n"
             "    if not MASTER_URL:\n"
             "        raise RuntimeError('MASTER_URL is required; set it in .env or the shell environment')\n"
@@ -11777,10 +12118,12 @@ if __name__ == "__main__":
             "        headers={'Content-Type': 'application/json', 'Host': parsed_master.netloc, 'Idempotency-Key': 'sp-' + uuid.uuid4().hex},\n"
             "        method='POST',\n"
             "    )\n"
-            "    with urllib.request.urlopen(req, timeout=timeout) as resp:\n"
+            "    ssl_ctx = _build_ssl_context() if parsed_master.scheme == 'https' else None\n"
+            "    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:\n"
             "        return json.loads(resp.read().decode('utf-8') or '{}')\n\n"
             "def join_once():\n"
             "    os_name = 'windows' if platform.system().lower().startswith('win') else 'linux'\n"
+            "    arch_name = 'arm64' if any(a in platform.machine().lower() for a in ('arm', 'aarch64')) else 'amd64'\n"
             "    install_dir, envs_dir, projects_dir = resolve_worker_dirs()\n"
             "    du = shutil.disk_usage(envs_dir)\n"
             "    mem_used_mb, mem_total_mb = detect_memory_mb()\n"
@@ -11791,6 +12134,7 @@ if __name__ == "__main__":
             "        'onboarding_id': ONBOARDING_ID,\n"
             "        'certificate_sha256': CERT_SHA256,\n"
             "        'os': os_name,\n"
+            "        'arch': arch_name,\n"
             "        'worker_hostname': socket.gethostname(),\n"
             "        'python_version': platform.python_version(),\n"
             "        'python_path': sys.executable,\n"
@@ -11806,7 +12150,7 @@ if __name__ == "__main__":
             "        'disk_total_gb': round(du.total / (1024**3), 2),\n"
             "    }\n"
             "    res = _post_json(f'/api/v1/workers/{WORKER_ID}/join', payload, timeout=15)\n"
-            "    print('[SpiderPro Worker] Joined Master:', json.dumps(res, ensure_ascii=False))\n\n"
+            "    print('[SpiderPro Worker] Joined Master:', json.dumps(res, ensure_ascii=False), flush=True)\n\n"
             "def _execute_probe_task(task):\n"
             "    import sp_discover\n"
             "    resolve_worker_dirs()\n"
@@ -11844,7 +12188,7 @@ if __name__ == "__main__":
             "                break\n"
             "            poll_once()\n"
             "        except Exception as exc:\n"
-            "            print('[SpiderPro Worker] Heartbeat/Poll retry:', exc)\n"
+            "            print('[SpiderPro Worker] Heartbeat/Poll retry:', exc, flush=True)\n"
             "        if os.environ.get('JOIN_ONCE_EXIT') == '1':\n"
             "            break\n"
             "        tick += 1\n"
@@ -11857,10 +12201,15 @@ if __name__ == "__main__":
         if not WORKER.fullmatch(clean_wid) or not re.fullmatch(r"tpjoin_[A-Za-z0-9_-]{24,128}", raw_tok):
             raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
         tok_sha = digest(raw_tok.encode("ascii"))
+        if clean_wid in self._deleted_worker_ids():
+            raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
         with self.transaction() as cur:
-            cur.execute("""SELECT worker_id, deploy_mode, actor_id
-                FROM crawler.platform_node_join_tokens
-                WHERE token_sha256=%s AND worker_id=%s AND expires_at > clock_timestamp()
+            cur.execute("""SELECT t.worker_id, t.deploy_mode, t.actor_id
+                FROM crawler.platform_node_join_tokens t
+                JOIN crawler.workers w ON w.worker_id = t.worker_id
+                WHERE t.token_sha256=%s AND t.worker_id=%s
+                  AND w.status='ACTIVE'
+                  AND t.expires_at > clock_timestamp()
                 LIMIT 1""", (tok_sha, clean_wid))
             tok_row = cur.fetchone()
         if not tok_row:
@@ -11950,9 +12299,11 @@ if __name__ == "__main__":
         node_version: str = "", node_path: str = "",
         cpu_percent: float = 5.0, mem_used_mb: int = 1024, mem_total_mb: int = 8192,
         disk_used_gb: float = 10.0, disk_total_gb: float = 100.0, *,
+        arch: str = "amd64",
         install_dir: str = "", envs_dir: str = "", projects_dir: str = "",
         key: str,
     ) -> dict:
+        clean_arch = arch if arch in {"amd64", "arm64"} else "amd64"
         tok_row = self._verify_worker_join_token(worker_id, join_token)
         clean_wid = tok_row["worker_id"]
         res = self.complete_worker_bootstrap(
@@ -11985,7 +12336,7 @@ if __name__ == "__main__":
             py_obj = {"version": python_version or "3.11", "path": python_path}
             try:
                 self.create_runtime_profile(
-                    tok_row["actor_id"], default_pid, clean_wid, os_name, "amd64",
+                    tok_row["actor_id"], default_pid, clean_wid, os_name, clean_arch,
                     python=py_obj, node=None,
                     labels=["auto-joined", tok_row["deploy_mode"]],
                     enabled=True, key=f"{key[:96]}-defenv",
@@ -12381,7 +12732,7 @@ if __name__ == "__main__":
         clean_repo = (repo_url or "").strip()[:512]
         if source_kind == "git" and not clean_repo.startswith(("https://", "http://")):
             raise ManagementError("MANAGEMENT_GIT_REPO_URL_INVALID")
-        clean_branch = re.sub(r"[^A-Za-z0-9._/-]", "", (branch or "main").strip())[:64] or "main"
+        clean_branch = re.sub(r"[^A-Za-z0-9._/-]", "", (branch or "main").strip()).lstrip("-")[:64] or "main"
         clean_wdir = (workdir or "/").strip()[:128] or "/"
         clean_desc = (description or "").strip()[:512]
         clean_tags = [str(t).strip()[:32] for t in (tags or []) if str(t).strip()][:12]
@@ -12395,8 +12746,8 @@ if __name__ == "__main__":
                     clone_url = "https://" + quote(auth_username, safe="") + ":" + quote(auth_secret, safe="") + "@" + clone_url[8:]
                 try:
                     proc = subprocess.run(
-                        ["git", "clone", "--depth", "1", "--branch", clean_branch, clone_url, tmpd],
-                        capture_output=True, text=True, timeout=5,
+                        ["git", "clone", "--depth", "1", "--branch", clean_branch, "--", clone_url, tmpd],
+                        capture_output=True, text=True, timeout=45,
                         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                     )
                     if proc.returncode == 0:
@@ -12408,7 +12759,7 @@ if __name__ == "__main__":
                                     continue
                                 full_p = Path(root_p) / fn
                                 rel_p = full_p.relative_to(tmpd).as_posix()
-                                if full_p.stat().st_size <= 60000 and len(pulled_files) < 24:
+                                if full_p.stat().st_size <= 131072 and len(pulled_files) < 64:
                                     pulled_files.append({"path": rel_p, "content_text": full_p.read_text("utf-8", errors="ignore") or "# empty\n"})
                 except Exception:
                     pull_mode = "git_registered_scaffold"
@@ -12709,7 +13060,7 @@ if __name__ == "__main__":
             f"curl -X POST \"{hook_url}\" \\\n"
             "  -H \"Content-Type: application/json\" \\\n"
             "  -H \"Idempotency-Key: ext-$(date +%s)\" \\\n"
-            "  -d '{\"trace_id\":\"ext-001\",\"node_inputs\":{\"step1\":{\"keyword\":\"flights\"}}}'"
+            "  -d '{\"trace_id\":\"ext-001\",\"node_inputs\":{\"step1\":{\"keyword\":\"example\"}}}'"
         ) if raw_token else ""
         return {
             **self.get_workflow_webhook_info(workflow_id),
@@ -13140,8 +13491,9 @@ if __name__ == "__main__":
         )
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                reply_text = str(data["choices"][0]["message"]["content"] or "").strip()
+                data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+                msg_obj = data["choices"][0]["message"]
+                reply_text = str(msg_obj.get("content") or msg_obj.get("reasoning_content") or "").strip()
         except Exception:
             raise ManagementError("MANAGEMENT_AI_PROVIDER_ERROR", 502)
         if not reply_text:
@@ -13669,7 +14021,8 @@ if __name__ == "__main__":
         env_worker = next((r["worker_id"] for r in runtimes if r["profile_id"] == preferred_env_id and r.get("enabled")), "")
 
         def pick_best(pool: list[dict], fallback: str = def_wid) -> str:
-            online = [w for w in pool if w.get("online")]
+            mtls_ready = [w for w in pool if w.get("task_capable") or w.get("mtls_online")]
+            online = mtls_ready or [w for w in pool if w.get("online") and w.get("connection_mode") != "portable_probe"] or [w for w in pool if w.get("online")]
             candidates = online or pool
             if not candidates:
                 return fallback
@@ -13789,9 +14142,15 @@ if __name__ == "__main__":
         prev_tp = (prev_meta_ent or {}).get("payload") or {}
         retired_ids = [str(x) for x in (prev_tp.get("retired_schedule_ids") or []) if isinstance(x, str) and x]
         prev_active_sid = str(prev_tp.get("active_schedule_id") or "").strip()
+        if prev_active_sid and prev_active_sid not in existing_sched_map:
+            try:
+                existing_sched_map[prev_active_sid] = self.get_schedule(prev_active_sid)
+            except Exception:
+                pass
         if not prev_active_sid and clean_name in existing_sched_map:
             prev_active_sid = clean_name
         active_sched_id = prev_active_sid
+        active_sched_enabled = True
         dispatched_run = None
 
         if trigger_kind == "IMMEDIATE":
@@ -13818,8 +14177,10 @@ if __name__ == "__main__":
                     enabled=True, key=f"{key[:96]}-sch", **sched_kwargs,
                 )
                 active_sched_id = target_sid
+                active_sched_enabled = True
             else:
                 prev_s = existing_sched_map[prev_active_sid]
+                prev_enabled = bool(prev_s.get("enabled", True))
                 prev_once_dt = prev_s.get("once_at")
                 same_once = True
                 if trigger_kind == "ONCE":
@@ -13837,13 +14198,13 @@ if __name__ == "__main__":
                     and same_once
                 )
                 if not unchanged:
-                    prev_enabled = bool(prev_s.get("enabled", True))
                     rev_sid = f"{clean_name[:44]}-r{uuid4().hex[:6]}"[:64]
+                    target_enabled = prev_enabled if is_edit else True
                     # Create-before-retire: never disable the existing active schedule if
                     # creating the replacement schedule fails (e.g. deployment receipt pending).
                     self.create_schedule(
                         actor, rev_sid, tpl_id, worker_id, trigger_kind,
-                        enabled=prev_enabled if is_edit else True,
+                        enabled=target_enabled,
                         key=f"{key[:90]}-schrev", **sched_kwargs,
                     )
                     try:
@@ -13853,14 +14214,19 @@ if __name__ == "__main__":
                     if prev_active_sid not in retired_ids:
                         retired_ids.append(prev_active_sid)
                     active_sched_id = rev_sid
+                    active_sched_enabled = target_enabled
                 elif not is_edit:
                     try:
                         self.set_schedule_state(actor, prev_active_sid, True, f"{key[:96]}-schon")
                     except Exception:
                         pass
+                    active_sched_enabled = True
+                else:
+                    active_sched_enabled = prev_enabled
 
         raw_bf_in = (backfill_command or "").strip()
         prev_bf_at = str(prev_tp.get("backfill_configured_at") or "").strip()
+        bf_timeout = max(300, min(eff_timeout, 86400))
         if raw_bf_in == "__CLEAR__":
             eff_bf_cmd = ""
             bf_tpl_id = ""
@@ -13877,6 +14243,7 @@ if __name__ == "__main__":
                     and ((not cur_bf.get("runtime_profile_id")) or (cur_bf.get("runtime_profile_id") == env_id))
                     and ((not cur_bf.get("script_path")) or (cur_bf.get("script_path") == bf_script))
                     and list(cur_bf.get("script_args") or []) == list(bf_args)
+                    and int(cur_bf.get("timeout_sec") or 0) == bf_timeout
                     and bool(cur_bf.get("headed")) == bool(headed)
                 )
                 if not same_bf:
@@ -13887,7 +14254,7 @@ if __name__ == "__main__":
                 self.create_template_catalog(
                     actor, bf_tpl_id, latest_ver["project_version_id"], env_id,
                     bf_script, script_args=bf_args, workdir=".",
-                    timeout_sec=max(300, min(eff_timeout, 7200)), enabled=True, key=f"{key[:92]}-bftpl",
+                    timeout_sec=bf_timeout, enabled=True, key=f"{key[:92]}-bftpl",
                     **headed_kw,
                 )
             bf_configured_at = prev_bf_at if (prev_bf_at and str(prev_tp.get("backfill_command") or "").strip() == eff_bf_cmd) else datetime.now(timezone.utc).isoformat()
@@ -13931,6 +14298,8 @@ if __name__ == "__main__":
             "backfill_template_id": bf_tpl_id, "backfill_command": eff_bf_cmd,
             "worker_id": worker_id, "node_strategy": eff_strategy, "script_args": script_args,
             "timeout_sec": eff_timeout, "headed": bool(headed), "dispatched_run": dispatched_run, "updated": is_edit,
+            "schedule_enabled": active_sched_enabled if trigger_kind != "IMMEDIATE" else None,
+            "schedule_paused_warning": bool(trigger_kind != "IMMEDIATE" and not active_sched_enabled),
         }
 
     def list_taskpyro_workflows(self) -> dict:
@@ -14878,15 +15247,17 @@ if __name__ == "__main__":
         msg.set_content(body)
         use_tls = bool(smtp_cfg.get("use_tls", True))
         try:
+            import ssl as _ssl
+            tls_ctx = _ssl.create_default_context()
             if port == 465:
-                with smtplib.SMTP_SSL(host, port, timeout=timeout) as srv:
+                with smtplib.SMTP_SSL(host, port, timeout=timeout, context=tls_ctx) as srv:
                     if user and pwd:
                         srv.login(user, pwd)
                     srv.send_message(msg)
             else:
                 with smtplib.SMTP(host, port, timeout=timeout) as srv:
                     if use_tls:
-                        srv.starttls()
+                        srv.starttls(context=tls_ctx)
                     if user and pwd:
                         srv.login(user, pwd)
                     srv.send_message(msg)
@@ -15157,7 +15528,7 @@ if __name__ == "__main__":
         hist_ent = ent_map.get("alert_history")
         events = list(((hist_ent or {}).get("payload") or {}).get("events") or [])
 
-        runs = self.list_runs(50)
+        runs = self.list_runs(100)
         run_to_sched, run_to_tpl = self._resolve_runs_ownership(runs)
         now_dt = datetime.now(timezone.utc)
         cutoff_dt = now_dt - timedelta(hours=24)
@@ -15231,9 +15602,9 @@ if __name__ == "__main__":
                 new_events.append({
                     "event_id": str(uuid4())[:8],
                     "occurred_at": now_iso,
-                    "event_kind": "偶发超时自动补采",
+                    "event_kind": "局部异常自动补采",
                     "target": f"{td['task_id']} @ {td['worker_id']}",
-                    "channels": "断点自动补采 (--no-fresh)",
+                    "channels": "断点自动补采",
                     "status": "AUTO_BACKFILL",
                     "summary": f"检测到 Run {rid[:12]} 局部技术失败 ({td['cond_note']})，已自动派发续跑补采 Run {str(bf_run['run_id'])[:12]}",
                 })
@@ -15323,10 +15694,10 @@ if __name__ == "__main__":
             req_ok = int(tel.get("requests_succeeded") or 0)
             req_fail = int(tel.get("requests_failed") or 0)
             req_tot = req_ok + req_fail
-            no_nonstop = int(tel.get("no_nonstop_routes") or 0)
+            empty_cnt = int(tel.get("empty_results") if tel.get("empty_results") is not None else (tel.get("no_nonstop_routes") or 0))
             tech_fail = int(tel.get("technical_failures") or 0)
             items_ok = int(tel.get("items_succeeded") or 0)
-            stored_ok = int(tel.get("storage_succeeded") or 0)
+            stored_ok = int(tel.get("stored_succeeded") if tel.get("stored_succeeded") is not None else (tel.get("storage_succeeded") or 0))
             health_pct = tel.get("request_health_rate_pct")
             if health_pct is None and req_tot > 0:
                 health_pct = round((req_tot - tech_fail) * 100.0 / req_tot, 2)
@@ -15338,6 +15709,7 @@ if __name__ == "__main__":
 
             if (st == "FAILED" and suppress_high_health and req_tot > 0
                     and health_pct is not None and float(health_pct) >= health_thresh):
+                empty_seg = f"，业务空结果 {empty_cnt}" if empty_cnt > 0 else ""
                 new_events.append({
                     "event_id": str(uuid4())[:8],
                     "occurred_at": now_iso,
@@ -15347,7 +15719,7 @@ if __name__ == "__main__":
                     "status": "SUPPRESSED",
                     "summary": (
                         f"项目 {proj} ({rid[:12]}) 终态 FAILED，但请求健康率 {float(health_pct):.2f}% >= {health_thresh:.1f}% "
-                        f"(成功 {req_ok}/{req_tot}，无直达 {no_nonstop}，技术异常 {tech_fail}，入库 {stored_ok})，已抑制外发"
+                        f"(成功 {req_ok}/{req_tot}{empty_seg}，技术异常 {tech_fail}，入库 {stored_ok})，已抑制外发"
                     ),
                 })
                 continue
@@ -15356,8 +15728,9 @@ if __name__ == "__main__":
             title = f"[SpiderPro 告警] {kind_label}: {proj} ({wid})"
             detail_parts = [f"项目: {proj}", f"节点: {wid}", f"Run: {rid[:12]} · 状态: {st}"]
             if req_tot > 0:
+                empty_part = f" · 业务空结果 {empty_cnt}" if empty_cnt > 0 else ""
                 detail_parts.append(
-                    f"指标: 成功 {req_ok}/{req_tot} · 健康率 {float(health_pct):.2f}% · 技术异常 {tech_fail} · 无直达 {no_nonstop} · 入库 {stored_ok or items_ok}"
+                    f"指标: 成功 {req_ok}/{req_tot} · 健康率 {float(health_pct):.2f}% · 技术异常 {tech_fail}{empty_part} · 入库 {stored_ok or items_ok}"
                 )
             elif items_ok or stored_ok:
                 detail_parts.append(f"指标: 采集 {items_ok} 条 · 入库 {stored_ok} 条")
@@ -16094,12 +16467,64 @@ if __name__ == "__main__":
         w_entry = next((w for w in ov_workers if w["worker_id"] == clean_wid), None)
         if w_entry and int(w_entry.get("active_runs") or 0) > 0:
             raise ManagementError("MANAGEMENT_WORKER_BUSY", 409)
+        revoked_certs = 0
+        with self.transaction() as cur:
+            try:
+                cur.execute(
+                    "SELECT crawler.decommission_worker_node(%s, %s, %s) AS revoked",
+                    (clean_wid, actor, uuid4()),
+                )
+                dec_row = cur.fetchone()
+                revoked_certs = int((dec_row or {}).get("revoked") or 0)
+            except Exception:
+                try:
+                    cur.execute(
+                        "SELECT crawler.set_worker_registry_status(%s, 'DISABLED', %s, %s)",
+                        (clean_wid, actor, uuid4()),
+                    )
+                except Exception:
+                    pass
+            try:
+                self.operations_audit(cur, actor, "worker.decommissioned", f"worker-del:{clean_wid}"[:128])
+            except Exception:
+                pass
+        paused_schedules: list[str] = []
+        try:
+            with self.transaction() as cur:
+                cur.execute(
+                    self._SCHEDULE_SELECT
+                    + " WHERE s.worker_id = %s AND coalesce(st_ev.enabled, s.initial_enabled) = true"
+                    + " ORDER BY s.created_at ASC LIMIT 200",
+                    (clean_wid,),
+                )
+                bound_scheds = [self._format_schedule(r) for r in cur.fetchall()]
+            for sc in bound_scheds:
+                if sc.get("enabled"):
+                    try:
+                        self.set_schedule_state(actor, sc["schedule_id"], False, f"delw:{key[:32]}:{sc['schedule_id'][:24]}"[:128])
+                        paused_schedules.append(sc["schedule_id"])
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        hb_mem = getattr(self, "_portable_heartbeats", None)
+        if isinstance(hb_mem, dict):
+            hb_mem.pop(clean_wid, None)
         self.record_entity_lifecycle(
             actor, "node", clean_wid, "DELETE",
-            {"deleted_at": datetime.now(timezone.utc).isoformat()},
+            {
+                "deleted_at": datetime.now(timezone.utc).isoformat(),
+                "revoked_certificates": revoked_certs,
+                "paused_schedules": paused_schedules,
+            },
             key=key,
         )
-        return {"deleted": True, "worker_id": clean_wid}
+        return {
+            "deleted": True,
+            "worker_id": clean_wid,
+            "revoked_certificates": revoked_certs,
+            "paused_schedules": paused_schedules,
+        }
 
     def _resolve_worker_bootstrap_python(self, worker_id: str) -> str:
         rts = self.list_environments(100).get("runtimes", [])

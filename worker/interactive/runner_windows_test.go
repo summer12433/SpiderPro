@@ -309,3 +309,37 @@ func TestRunnerKeepsFinishedConnectionUntilFinalAck(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerStreamingHighCapAndDropExcessOutput(t *testing.T) {
+	dir := t.TempDir()
+	nonStreamFrame := RequestFrame{
+		RequestID: 1, Argv: []string{os.Args[0]}, Dir: dir, TimeoutMS: 5000,
+		MaxOutput: workerexec.MaxAllowedOutputBytes + 1, Interactive: true, Session: "interactive", Streaming: false,
+	}
+	if err := validateRequest(nonStreamFrame, 1); !errors.Is(err, ErrRequestDenied) {
+		t.Fatalf("non-streaming oversize frame err=%v want ErrRequestDenied", err)
+	}
+	streamFrame := nonStreamFrame
+	streamFrame.Streaming = true
+	streamFrame.MaxOutput = 512 << 20
+	streamFrame.DropExcessOutput = true
+	if err := validateRequest(streamFrame, 1); err != nil {
+		t.Fatalf("streaming high-cap frame rejected: %v", err)
+	}
+
+	c, _ := memoryRunnerClient(t)
+	req := runnerRequest(t, "output")
+	req.MaxOutputBytes = 4
+	req.DropExcessOutput = true
+	var got []byte
+	req.OnOutput = func(_ context.Context, stream workerexec.OutputStream, data []byte) error {
+		if stream == workerexec.OutputStdout {
+			got = append(got, data...)
+		}
+		return nil
+	}
+	r, err := c.Run(context.Background(), req)
+	if err != nil || !r.StdoutTruncated || r.ExitCode != 7 || !r.ExitCodeValid || string(got) != "runn" {
+		t.Fatalf("runner drop-excess err=%v result=%s got=%q", err, r, got)
+	}
+}

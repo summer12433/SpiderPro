@@ -1,7 +1,7 @@
 services:
-  taskpyro-worker:
+  spiderpro-worker:
     build: .
-    container_name: taskpyro-worker-${WORKER_ID:-node01}
+    container_name: spiderpro-worker-${WORKER_ID:-node01}
     restart: unless-stopped
     env_file:
       - .env
@@ -13,4 +13,7 @@ services:
       - PIP_INDEX_URL=${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
       - NPM_CONFIG_REGISTRY=${NPM_CONFIG_REGISTRY:-https://registry.npmmirror.com}
     volumes:
-      - ./data:/data
+      - worker_data:/data
+
+volumes:
+  worker_data:

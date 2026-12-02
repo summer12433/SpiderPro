@@ -23,6 +23,8 @@ EXPECTED_UID = 0
 PAYLOAD = (
     "app/src/crawler_management/api.py",
     "app/src/crawler_management/service.py",
+    "app/src/crawler_management/telemetry.py",
+    "app/src/crawler_management/telemetry_adapters.py",
     "app/src/crawler_management/projects.py",
     "app/src/crawler_management/management_listener.py",
     "app/src/crawler_management/spiderpro/index.html",
@@ -56,6 +58,7 @@ MIGRATION_PAYLOAD = (
     "app/migrations/0044_task_template_timeout_24h.sql",
     "app/migrations/0045_gateway_auto_lease_scan_fn.sql",
     "app/migrations/0046_cancel_unaccepted_leased_attempt.sql",
+    "app/migrations/0047_auto_lease_and_worker_lifecycle.sql",
 )
 FORWARD_MIGRATIONS = (
     (23, "schedules", "app/migrations/0023_schedules.sql"),
@@ -82,6 +85,7 @@ FORWARD_MIGRATIONS = (
     (44, "task_template_timeout_24h", "app/migrations/0044_task_template_timeout_24h.sql"),
     (45, "gateway_auto_lease_scan_fn", "app/migrations/0045_gateway_auto_lease_scan_fn.sql"),
     (46, "cancel_unaccepted_leased_attempt", "app/migrations/0046_cancel_unaccepted_leased_attempt.sql"),
+    (47, "auto_lease_and_worker_lifecycle", "app/migrations/0047_auto_lease_and_worker_lifecycle.sql"),
 )
 MANAGEMENT = "crawler-platform-master-management-https.service"
 

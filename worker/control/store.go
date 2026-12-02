@@ -142,9 +142,6 @@ func (s *FileStore) PutPending(ctx context.Context, id string, record LedgerReco
 	if _, ok := s.records[id]; ok {
 		return false, nil
 	}
-	if len(s.records) >= maxLedgerRecords {
-		return false, errors.New("WORKER_CONTROL_STORE_QUOTA")
-	}
 	if err := s.commit(id, record); err != nil {
 		return false, err
 	}
@@ -176,6 +173,37 @@ func (s *FileStore) usable(ctx context.Context) error {
 	}
 	return nil
 }
+
+type controlEvictCandidate struct {
+	id        string
+	updatedAt time.Time
+	sameDisp  bool
+}
+
+func evictableFinalControls(records map[string]LedgerRecord, excludeID, excludeDispatchID string) []controlEvictCandidate {
+	var out []controlEvictCandidate
+	for k, r := range records {
+		if k == excludeID || r.State != stateFinal {
+			continue
+		}
+		out = append(out, controlEvictCandidate{
+			id:        k,
+			updatedAt: r.UpdatedAt,
+			sameDisp:  excludeDispatchID != "" && r.Ack.DispatchID == excludeDispatchID,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].sameDisp != out[j].sameDisp {
+			return !out[i].sameDisp
+		}
+		if !out[i].updatedAt.Equal(out[j].updatedAt) {
+			return out[i].updatedAt.Before(out[j].updatedAt)
+		}
+		return out[i].id < out[j].id
+	})
+	return out
+}
+
 func (s *FileStore) commit(id string, record LedgerRecord) error {
 	// Copy-on-write: speculative state is never installed before disk commit.
 	next := make(map[string]LedgerRecord, len(s.records)+1)
@@ -183,7 +211,31 @@ func (s *FileStore) commit(id string, record LedgerRecord) error {
 		next[k] = v
 	}
 	next[id] = record
+	var candidates []controlEvictCandidate
+	if len(next) > maxLedgerRecords {
+		candidates = evictableFinalControls(next, id, record.Ack.DispatchID)
+		for len(next) > maxLedgerRecords && len(candidates) > 0 {
+			delete(next, candidates[0].id)
+			candidates = candidates[1:]
+		}
+		if len(next) > maxLedgerRecords {
+			return errors.New("WORKER_CONTROL_STORE_QUOTA")
+		}
+	}
 	data, err := json.Marshal(fileImage{Version: 1, Records: next})
+	if err == nil && len(data) > maxLedgerBytes {
+		if candidates == nil {
+			candidates = evictableFinalControls(next, id, record.Ack.DispatchID)
+		}
+		for len(data) > maxLedgerBytes && len(candidates) > 0 {
+			delete(next, candidates[0].id)
+			candidates = candidates[1:]
+			data, err = json.Marshal(fileImage{Version: 1, Records: next})
+			if err != nil {
+				break
+			}
+		}
+	}
 	if err != nil || len(data) > maxLedgerBytes {
 		return errors.New("WORKER_CONTROL_STORE_QUOTA")
 	}

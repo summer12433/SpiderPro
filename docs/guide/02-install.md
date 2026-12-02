@@ -18,7 +18,7 @@
 
 | 部署方式 | 适用场景 | 耗时 | 自动化程度 |
 | --- | --- | --- | --- |
-| **Docker Compose 一键部署** (`deploy/quickstart/`) | 新建测试/生产 Master、快速评估、标准化容器交付 | ~3 分钟 | 自动建库、执行迁移 `0001`–`0045`、建最小权限角色、签发自签名 PKI、启动全套 5 进程 |
+| **Docker Compose 一键部署** (`deploy/quickstart/`) | 新建测试/生产 Master、快速评估、标准化容器交付 | ~3 分钟 | 自动建库、执行迁移 `0001`–`0047`、建最小权限角色、签发自签名 PKI、启动全套 5 进程 |
 | **Linux 原生 systemd 部署** (`deploy/scripts/`) | 已有独立 PG17/Redis7 容器、需与既有企业 CA 或 systemd 定时灾备深度集成的宿主机 | ~15 分钟 | 配合 `master-infra.sh`、`start-master.sh`、`management_increment.py` 分阶段编排与热升级 |
 
 ---
@@ -57,7 +57,7 @@ bash install-master.sh
 2. **生成私密 `.env`（`chmod 600`）**：自动探测宿主机主 IPv4 并使用 `openssl rand -hex 24` 生成高强度随机 `POSTGRES_PASSWORD` 与 `REDIS_PASSWORD`（再次运行会复用既有 `.env`，不会覆盖已有密钥）。
 3. **多阶段静态构建**：`Dockerfile` 使用 Go 1.26 以 `CGO_ENABLED=0` 静态编译 `gateway-daemon`、`edge-router`、`project-cache`、`project-install`，运行期基于 `python:3.11-slim` 并降权至非 root 用户 `spiderpro (uid=10001)`。
 4. **隔离启动依赖服务**：`postgres:17.11-alpine3.23` 与 `redis:7.4-alpine`（AOF 持久化 + 密码认证）启动在 `spiderpro_internal (internal: true)` 隔离网络，不绑定任何宿主机端口。
-5. **幂等迁移与最小权限角色**：`entrypoint.py` 自动执行 `0001`–`0045` 前向迁移，并创建三个非超级用户登录角色（`crawler_management_login`、`crawler_gateway_login`、`crawler_relay_login`）绑定对应 `NOINHERIT` 权限组。
+5. **幂等迁移与最小权限角色**：`entrypoint.py` 自动执行 `0001`–`0047` 前向迁移，并创建三个非超级用户登录角色（`crawler_management_login`、`crawler_gateway_login`、`crawler_relay_login`）绑定对应 `NOINHERIT` 权限组。
 6. **自动签发 PKI 与四项预检**：使用独立最小 `openssl.cnf` 签发自签名根 CA、`manage.crawler.internal`、`worker.crawler.internal` 及包含本机 IP/DNS 的 `public-ui` TLS 证书，依次通过 `management-https`、`worker-artifacts`、`gateway-daemon`、`edge-router` 四项 `--check-config` 预检。
 7. **拉起全部 5 个 Master 进程并等待 `/healthz` 就绪**：就绪后自动输出访问 URL 与初始管理员信息。
 
@@ -123,7 +123,7 @@ REDIS_IMAGE=registry.example.internal/library/redis:7.4-alpine
   - `crawler-platform-master-gateway.service`（`127.0.0.1:18441`）
   - `crawler-platform-master-edge.service`（`<master-ip>:443`）
   - `crawler-platform-master-public-ui.service`（`0.0.0.0:18446`，支持 `toggle-public-ui-auth.sh enable|disable|status` 热切换强制登录）
-- **增量热升级**：使用 `deploy/scripts/management_increment.py --mode deploy`，升级前自动备份代码快照、校验 `0001`–`0045` 迁移并逐项回环验活。
+- **增量热升级**：使用 `deploy/scripts/management_increment.py --mode deploy`，升级前自动备份代码快照、校验 `0001`–`0047` 迁移并逐项回环验活。
 
 ---
 

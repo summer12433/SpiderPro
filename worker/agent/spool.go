@@ -11,12 +11,46 @@ import (
 const (
 	maxSpoolChunkBytes   = 64 << 10
 	maxSpoolStreamBytes  = 1 << 20
-	maxLiveStreamBytes   = 16 << 20
+	maxLiveStreamBytes   = 512 << 20
 	maxSpoolChunks       = 2 * (maxSpoolStreamBytes / maxSpoolChunkBytes)
 	journalVersion       = 3
 	maxLiveRecords       = 2048
+	maxLiveStreamRecords = 131072
+	liveAckRetainWindow  = 16
 	journalResultReserve = 4 << 20
 )
+
+type streamWatermark struct {
+	AckedCount  uint64 `json:"acked_count"`
+	BoundarySha string `json:"boundary_sha256"`
+	AckedBytes  int64  `json:"acked_bytes"`
+}
+
+func streamKindName(kind v2.StreamKind) (string, bool) {
+	switch kind {
+	case v2.StreamKind_STDOUT:
+		return "STDOUT", true
+	case v2.StreamKind_STDERR:
+		return "STDERR", true
+	case v2.StreamKind_EVENT:
+		return "EVENT", true
+	default:
+		return "", false
+	}
+}
+
+func parseStreamKindName(name string) (v2.StreamKind, bool) {
+	switch name {
+	case "STDOUT":
+		return v2.StreamKind_STDOUT, true
+	case "STDERR":
+		return v2.StreamKind_STDERR, true
+	case "EVENT":
+		return v2.StreamKind_EVENT, true
+	default:
+		return v2.StreamKind(0), false
+	}
+}
 
 // outputMessages fixes chunk boundaries once, before the RESULT commit. Each
 // frame has one record so replay/cropping never rewrites a batch's stable ID.
@@ -68,28 +102,46 @@ func spoolEnvelope(base *v2.TaskEnvelope) error {
 // ackPrefix checks an explicit boundary against all original records including
 // cropped metadata. It never accepts a maximum seq across a hole/unsent block.
 func ackPrefix(data []journalData, ack *v2.DurableAck) ([]int, error) {
+	indices, _, err := ackPrefixWithWatermarks(data, nil, ack)
+	return indices, err
+}
+
+func ackPrefixWithWatermarks(data []journalData, compacted map[string]streamWatermark, ack *v2.DurableAck) ([]int, bool, error) {
 	if ack == nil || unknown(ack) || ack.AckThrough == nil || (ack.Stream != v2.StreamKind_STDOUT && ack.Stream != v2.StreamKind_STDERR && ack.Stream != v2.StreamKind_EVENT) {
-		return nil, errors.New("WORKER_AGENT_ACK_INVALID")
+		return nil, false, errors.New("WORKER_AGENT_ACK_INVALID")
 	}
 	var indices []int
 	var expected uint64
 	var highest *uint64
+	var hasWatermark bool
+	var wm streamWatermark
+	if compacted != nil {
+		if streamName, ok := streamKindName(ack.Stream); ok {
+			if w, exists := compacted[streamName]; exists && w.AckedCount > 0 {
+				hasWatermark = true
+				wm = w
+				expected = w.AckedCount
+				last := w.AckedCount - 1
+				highest = &last
+			}
+		}
+	}
 	boundary := ""
 	for i, d := range data {
 		m, err := decodeJournalFrame(d.Wire)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		b := m.GetDataBatch()
 		if b == nil || len(b.Records) != 1 {
-			return nil, errors.New("WORKER_JOURNAL_CORRUPT")
+			return nil, false, errors.New("WORKER_JOURNAL_CORRUPT")
 		}
 		if b.Stream != ack.Stream {
 			continue
 		}
 		r := b.Records[0]
 		if r == nil || r.Seq == nil || *r.Seq != expected {
-			return nil, errors.New("WORKER_AGENT_ACK_GAP")
+			return nil, false, errors.New("WORKER_AGENT_ACK_GAP")
 		}
 		expected++
 		if d.Acked {
@@ -98,7 +150,7 @@ func ackPrefix(data []journalData, ack *v2.DurableAck) ([]int, error) {
 		}
 		if *r.Seq <= *ack.AckThrough {
 			if !d.Sent {
-				return nil, errors.New("WORKER_AGENT_ACK_CONFLICT")
+				return nil, false, errors.New("WORKER_AGENT_ACK_CONFLICT")
 			}
 			indices = append(indices, i)
 			if *r.Seq == *ack.AckThrough {
@@ -107,12 +159,18 @@ func ackPrefix(data []journalData, ack *v2.DurableAck) ([]int, error) {
 		}
 	}
 	if highest != nil && *ack.AckThrough < *highest {
-		return nil, errors.New("WORKER_AGENT_ACK_REGRESSION")
+		return nil, false, errors.New("WORKER_AGENT_ACK_REGRESSION")
+	}
+	if hasWatermark && *ack.AckThrough == wm.AckedCount-1 {
+		if ack.BoundarySha256 != wm.BoundarySha {
+			return nil, false, errors.New("WORKER_AGENT_ACK_CONFLICT")
+		}
+		return nil, true, nil
 	}
 	if len(indices) == 0 || boundary == "" || boundary != ack.BoundarySha256 {
-		return nil, errors.New("WORKER_AGENT_ACK_CONFLICT")
+		return nil, false, errors.New("WORKER_AGENT_ACK_CONFLICT")
 	}
-	return indices, nil
+	return indices, false, nil
 }
 
 func journalFits(image journalImage, serializedBytes int) bool {

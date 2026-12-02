@@ -142,12 +142,12 @@ docker compose up -d --build
 ### Q5. 爬虫执行超过 1 小时会被误杀吗？
 不会。SpiderPro 支持单任务最长 **`86400` 秒（24 小时）** 超时，且 `gateway-daemon` 每 30 秒通过最小权限函数 `crawler.find_leases_needing_renewal()` 自动为运行中的健康任务续租。只需在创建/编辑任务时把 `timeout_sec` 设得大于实际预计耗时即可。
 
-### Q6. 为什么我的站点本身“无直达/无数据”被算成失败并触发了告警？
-未接入结构化遥测时，所有非预期提示容易混淆。请引入零依赖 [sdk/spiderpro_telemetry.py](../../sdk/spiderpro_telemetry.py)，对业务正常空结果调用 `rep.record_empty(...)`、仅对真实网络/反爬/解析错误调用 `rep.record_tech_failure(...)`，平台即可精准分离业务空结果与技术故障。
+### Q6. 为什么目标站点本身“无数据/已下架”被算成失败并触发了告警？
+未接入结构化遥测时，所有非预期提示容易混淆。请引入零依赖 [sdk/spiderpro_telemetry.py](../../sdk/spiderpro_telemetry.py)（或输出标准 `SPIDERPRO-EVENT` JSON 行），对业务正常空结果调用 `rep.record_empty(...)`、仅对真实网络/反爬/解析错误调用 `rep.record_tech_failure(...)`，平台即可精准分离业务空结果与技术故障。
 
 ### Q7. 如何配置全量失败极少数项时的自动补采？
-1. 在脚本中同时支持 `--fresh`（全量跑）和 `--no-fresh`（仅读取 `/home/crawler-platform-worker/runs/checkpoints/<project>/failed.txt` 补跑）；
-2. 在任务编辑页将主命令设为含 `--fresh`，补采命令设为含 `--no-fresh`；
+1. 在脚本中同时支持全量运行与断点续采（例如 `--resume` 仅读取 `checkpoints/<project>/failed.txt` 补跑）；
+2. 在任务编辑页分别填写主运行命令与「自动补采命令」；
 3. 主跑结束若技术失败 `> 0` 且请求健康率 `>= 80%`，巡检会自动幂等触发一次补采；也可在任务卡片随时点击 `🔄 补采` 手动触发。
 
 ### Q8. 爬虫高频打印大量日志会不会把任务杀掉或把磁盘打满？
@@ -155,7 +155,7 @@ docker compose up -d --build
 - **不会打满磁盘**：Worker 内置 `project_pruner` 自动收敛历史 `attempt-*` 目录并硬保护 `checkpoints/`；主控端支持日志自动清理与过期文件清理。
 
 ### Q9. Git 检出或从 Windows 复制 SQL 迁移文件后报 `MIGRATION_CHECKSUM_MISMATCH`？
-PostgreSQL 前向迁移 `migrations/0001`–`0045` 按冻结原始字节计算 SHA-256 校验和。项目根目录已配置 `.gitattributes`（`migrations/*.sql -text`）禁止 Git 修改迁移文件的换行符；如手工编辑工具意外改写了换行符，请使用 `git checkout -- migrations/` 恢复原始冻结字节。
+PostgreSQL 前向迁移 `migrations/0001`–`0047` 按冻结原始字节计算 SHA-256 校验和。项目根目录已配置 `.gitattributes`（`migrations/*.sql -text`）禁止 Git 修改迁移文件的换行符；如手工编辑工具意外改写了换行符，请使用 `git checkout -- migrations/` 恢复原始冻结字节。
 
 ### Q10. 为什么 Worker 节点连不上 Master，或者提示证书过期？
 1. 检查 Worker 到 Master 的出站端口（`:443` 或 `:18443`）网络与防火墙是否放通；

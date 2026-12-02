@@ -9,7 +9,7 @@ param(
     [Parameter(Mandatory=$true)][string] $ExpectedComputer,
     [string] $ServiceName = 'CrawlerWorkerAgent',
     [string] $TaskName = 'CrawlerInteractiveRunner',
-    [string] $GatewayAddress = '192.0.2.10',
+    [Parameter(Mandatory=$true)][string] $GatewayAddress,
     [int] $GatewayPort = 443
 )
 
@@ -22,7 +22,7 @@ function Inspect-WorkerHost {
         [Parameter(Mandatory=$true)][string] $ExpectedComputer,
         [string] $ServiceName = 'CrawlerWorkerAgent',
         [string] $TaskName = 'CrawlerInteractiveRunner',
-        [string] $GatewayAddress = '192.0.2.10',
+        [Parameter(Mandatory=$true)][string] $GatewayAddress,
         [int] $GatewayPort = 443
     )
 

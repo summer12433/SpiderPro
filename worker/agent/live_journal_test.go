@@ -379,6 +379,8 @@ func TestLiveQuotaAndLegacyImagesFailClosed(t *testing.T) {
 
 	t.Run("stream byte quota counts cropped frames", func(t *testing.T) {
 		j, _ := openTestJournal(t)
+		const testByteCap int64 = 4 << 20
+		j.liveStreamByteLimit = testByteCap
 		o := testOffer()
 		id := o.Envelope.DispatchId
 		ctx := context.Background()
@@ -389,14 +391,14 @@ func TestLiveQuotaAndLegacyImagesFailClosed(t *testing.T) {
 			block[i] = 0x41
 		}
 		var frames []*v2.WorkerTaskMessage
-		totalBlocks := maxLiveStreamBytes / maxSpoolChunkBytes
+		totalBlocks := int(testByteCap / maxSpoolChunkBytes)
 		for i := 0; i < totalBlocks; i++ {
 			f := liveAppend(t, j, o, v2.StreamKind_STDOUT, block)
 			frames = append(frames, f)
-			if len(frames)%32 == 0 || i == totalBlocks-1 {
-				batchStart := len(frames) - 32
-				if i == totalBlocks-1 && len(frames)%32 != 0 {
-					batchStart = len(frames) - (len(frames) % 32)
+			if len(frames)%16 == 0 || i == totalBlocks-1 {
+				batchStart := len(frames) - 16
+				if i == totalBlocks-1 && len(frames)%16 != 0 {
+					batchStart = len(frames) - (len(frames) % 16)
 				}
 				if batchStart < 0 {
 					batchStart = 0
@@ -412,17 +414,17 @@ func TestLiveQuotaAndLegacyImagesFailClosed(t *testing.T) {
 			t.Fatalf("live stream ceiling err=%s", got)
 		}
 		cropped := spoolRecord(t, j, id)
-		accumulated := 0
+		accumulated := cropped.Compacted["STDOUT"].AckedBytes
 		for _, d := range cropped.Data {
 			if !d.Acked || len(spoolFrame(d).GetRecords()[0].GetData()) != 0 || d.Bytes != maxSpoolChunkBytes {
 				t.Fatalf("cropped frame kept the wrong accounting: %#v", d)
 			}
-			accumulated += d.Bytes
+			accumulated += int64(d.Bytes)
 		}
-		if accumulated != maxLiveStreamBytes {
-			t.Fatalf("accumulated=%d want %d", accumulated, maxLiveStreamBytes)
+		if accumulated != testByteCap {
+			t.Fatalf("accumulated=%d want %d", accumulated, testByteCap)
 		}
-		// Cropping frees payload bytes but must never re-open stream capacity.
+		// Cropping/compaction frees payload bytes but must never re-open stream capacity.
 		if got := liveErrAppend(j, o, v2.StreamKind_STDOUT, []byte("free again")); got != "WORKER_LIVE_QUOTA" {
 			t.Fatalf("quota reclaimed by cropping err=%s", got)
 		}

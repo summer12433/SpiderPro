@@ -1,0 +1,592 @@
+"""Regression tests for task collection, auto-lease, scheduling, backfill, and Add-Worker fixes."""
+from __future__ import annotations
+
+import base64
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+CODE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CODE / "src"))
+
+from crawler_management.service import (
+    ManagementService,
+    _build_worker_agent_config,
+    _detect_master_http_url,
+    digest,
+)
+
+GO_WORKER_AGENT_ALLOWED_KEYS = {
+    "project_sync",
+    "controls_enabled",
+    "control_file",
+    "service_name",
+    "service_stop_seconds",
+    "managed_projects_enabled",
+    "project_root",
+    "project_versions_file",
+    "run_root",
+    "runtime_executables",
+    "managed_runtime_dir",
+    "interactive_pipe",
+    "interactive_runner_sid",
+    "journal_file",
+    "execution_enabled",
+    "streaming_enabled",
+    "worker_id",
+    "gateway_address",
+    "server_name",
+    "ca_cert_file",
+    "client_cert_file",
+    "client_key_file",
+    "heartbeat_seconds",
+    "backoff_initial_ms",
+    "backoff_max_ms",
+    "dial_seconds",
+    "accepted_seconds",
+    "max_concurrent_tasks",
+    "max_reconnects",
+}
+
+GO_PROJECT_SYNC_ALLOWED_KEYS = {
+    "base_url",
+    "server_name",
+    "staging_root",
+    "poll_seconds",
+    "timeout_seconds",
+    "max_versions",
+}
+
+
+class AuditFixesRegressionTests(unittest.TestCase):
+    def test_0047_migration_guards_zombie_renewal_storm_and_decommission(self):
+        sql = (CODE / "migrations/0047_auto_lease_and_worker_lifecycle.sql").read_text(encoding="utf-8")
+        self.assertIn("CREATE OR REPLACE FUNCTION crawler.find_leases_needing_renewal", sql)
+        self.assertIn("c.lease_expires_at < (c.task_deadline + interval '30 seconds')", sql)
+        self.assertIn("FROM crawler.lease_control_commands lc", sql)
+        self.assertIn("FROM crawler.execution_control_receipts cr", sql)
+        self.assertIn(") < 2", sql)
+        self.assertIn("CREATE FUNCTION crawler.decommission_worker_node(", sql)
+        self.assertIn("worker.registry.certificate_revoked", sql)
+        self.assertIn("worker.bootstrap.completed", sql)
+        self.assertIn("worker.journal.maintained", sql)
+        self.assertIn("worker.decommissioned", sql)
+
+    def test_run_automation_tick_retries_with_manual_preserve_and_caps_at_max_retries(self):
+        svc = object.__new__(ManagementService)
+        now = datetime.now(timezone.utc)
+        sid = "sched-retry-1"
+        run1 = "11111111-1111-4111-8111-111111111111"
+        run2 = "22222222-2222-4222-8222-222222222222"
+        run3 = "33333333-3333-4333-8333-333333333333"
+
+        sched_row = {
+            "schedule_id": sid,
+            "template_id": "tpl-1",
+            "project_version_id": "p@1",
+            "worker_id": "w-1",
+            "trigger_kind": "CRON",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": None,
+            "once_at": None,
+            "timezone": "Asia/Shanghai",
+            "overlap_policy": "SKIP",
+            "max_retries": 2,
+            "initial_enabled": True,
+            "initial_next_run_at": now + timedelta(hours=20),
+            "created_by": "admin",
+            "created_at": now - timedelta(days=1),
+            "state_enabled": None,
+            "state_next_run_at": None,
+            "state_occurred_at": None,
+            "last_trigger_id": "t-1",
+            "last_trigger_source": "DUE",
+            "last_outcome": "TRIGGERED",
+            "last_triggered_at": now - timedelta(minutes=10),
+            "trigger_next_run_at": now + timedelta(hours=20),
+            "last_run_id": run1,
+            "last_run_state": "FAILED",
+            "trigger_count": 1,
+            "triggered_count": 1,
+            "active_run_id": None,
+            "active_run_state": None,
+        }
+
+        trig_history_state: list[dict] = [
+            {"run_id": run1, "idempotency_key_sha256": digest(b"due:k1"), "run_state": "FAILED"},
+        ]
+
+        class _Cur:
+            def __init__(self):
+                self._rows = []
+
+            def execute(self, sql, params=None):
+                if "FROM crawler.schedules s" in sql:
+                    self._rows = [dict(sched_row)]
+                elif "FROM crawler.schedule_triggers t" in sql:
+                    self._rows = list(trig_history_state)
+                else:
+                    self._rows = []
+
+            def fetchall(self):
+                return list(self._rows)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+        @contextmanager
+        def fake_tx():
+            yield _Cur()
+
+        svc.transaction = fake_tx
+        svc.run_due_schedules = lambda *a, **kw: {"swept_count": 0, "triggered_count": 0, "skipped_overlap_count": 0, "triggers": []}
+        svc.reconcile_expired_runs = lambda *a, **kw: {"reconciled_count": 0, "min_expired_seconds": 300, "reconciled_runs": []}
+        svc.automation_audit = lambda *a, **kw: None
+
+        calls = []
+
+        def fake_trigger(actor, schedule_id, key, *, source="MANUAL", preserve_next_run_at=False):
+            calls.append((schedule_id, key, source, preserve_next_run_at))
+            return {"schedule_id": schedule_id, "outcome": "TRIGGERED", "replayed": False, "run_id": run2}
+
+        svc.trigger_schedule = fake_trigger
+
+        # Failure #1 (0 retries done < 2): must trigger retry with MANUAL + preserve_next_run_at=True
+        res1 = svc.run_automation_tick("patrol-daemon", "k-tick-1", audit_when_empty=False)
+        self.assertEqual(res1["retried_count"], 1)
+        self.assertEqual(calls[-1], (sid, f"autoretry:{sid}:{run1}", "MANUAL", True))
+
+        # Failure #2 after 1st autoretry (1 retry done < 2): must trigger 2nd retry
+        sched_row["last_run_id"] = run2
+        trig_history_state[:] = [
+            {"run_id": run2, "idempotency_key_sha256": digest(f"autoretry:{sid}:{run1}".encode()), "run_state": "TIMED_OUT"},
+            {"run_id": run1, "idempotency_key_sha256": digest(b"due:k1"), "run_state": "FAILED"},
+        ]
+        sched_row["last_run_state"] = "TIMED_OUT"
+        res2 = svc.run_automation_tick("patrol-daemon", "k-tick-2", audit_when_empty=False)
+        self.assertEqual(res2["retried_count"], 1)
+        self.assertEqual(calls[-1], (sid, f"autoretry:{sid}:{run2}", "MANUAL", True))
+
+        # Failure #3 after 2nd autoretry (2 retries done == max_retries=2): must STOP retrying
+        sched_row["last_run_id"] = run3
+        trig_history_state[:] = [
+            {"run_id": run3, "idempotency_key_sha256": digest(f"autoretry:{sid}:{run2}".encode()), "run_state": "FAILED"},
+            {"run_id": run2, "idempotency_key_sha256": digest(f"autoretry:{sid}:{run1}".encode()), "run_state": "TIMED_OUT"},
+            {"run_id": run1, "idempotency_key_sha256": digest(b"due:k1"), "run_state": "FAILED"},
+        ]
+        sched_row["last_run_state"] = "FAILED"
+        res3 = svc.run_automation_tick("patrol-daemon", "k-tick-3", audit_when_empty=False)
+        self.assertEqual(res3["retried_count"], 0)
+        self.assertEqual(len(calls), 2)
+
+    def test_backfill_timeout_is_not_capped_at_2h_and_paused_edit_returns_warning(self):
+        svc = object.__new__(ManagementService)
+        sha = "a" * 64
+        pvid = f"demo_crawler@{sha}"
+        created_tpls: list[dict] = []
+        created_scheds: list[dict] = []
+
+        svc.resolve_task_worker_strategy = lambda tok, preferred_env_id="": ("w-win-1", "SPECIFIC")
+        svc.list_project_versions = lambda pid: {"versions": [{"project_version_id": pvid, "archive_sha256": sha}]}
+        svc.list_project_files = lambda pid, s: {"files": [{"path": "main.py"}]}
+        svc.list_template_catalog = lambda limit=100: {"templates": [
+            {
+                "template_id": "tpl-demo_crawler-bf",
+                "project_version_id": pvid,
+                "worker_ids": ["w-win-1"],
+                "runtime_profile_id": "env-1",
+                "script_path": "main.py",
+                "script_args": ["--resume"],
+                "timeout_sec": 7200,
+                "headed": True,
+            }
+        ]}
+        svc.create_template_catalog = lambda actor, tid, ver, env, script, **kw: created_tpls.append({"tid": tid, **kw})
+        svc.deployments = None
+        svc.list_schedules = lambda limit=100: {"schedules": [
+            {
+                "schedule_id": "demo_crawler",
+                "template_id": "tpl-old",
+                "worker_id": "w-win-1",
+                "trigger_kind": "CRON",
+                "cron_expr": "0 4 * * *",
+                "overlap_policy": "SKIP",
+                "enabled": False,
+            }
+        ]}
+        svc._latest_entity_map = lambda et: {
+            "demo_crawler": {
+                "action": "UPSERT",
+                "payload": {
+                    "active_schedule_id": "demo_crawler",
+                    "backfill_template_id": "tpl-demo_crawler-bf",
+                    "backfill_command": "python main.py --resume",
+                },
+            }
+        }
+        svc.create_schedule = lambda actor, sid, tpl, wid, tk, **kw: created_scheds.append({"sid": sid, **kw})
+        svc.set_schedule_state = lambda *a, **kw: None
+        svc.record_entity_lifecycle = lambda *a, **kw: None
+
+        res = svc.upsert_taskpyro_task(
+            "admin", "demo_crawler",
+            command="python main.py",
+            backfill_command="python main.py --resume",
+            trigger_kind="CRON",
+            cron_expr="0 5 * * *",
+            worker_id="w-win-1",
+            project_id="demo_crawler",
+            env_id="env-1",
+            timeout_sec=28800,
+            headed=True,
+            is_edit=True,
+            key="k-edit-bf-1",
+        )
+        # Backfill template must be rebuilt with full 28800s timeout (not capped at 7200s!)
+        bf_created = [t for t in created_tpls if "-bf" in t["tid"]]
+        self.assertEqual(len(bf_created), 1)
+        self.assertEqual(bf_created[0]["timeout_sec"], 28800)
+        self.assertNotEqual(res["backfill_template_id"], "tpl-demo_crawler-bf")
+        # Editing a paused task must surface explicit warning
+        self.assertFalse(res["schedule_enabled"])
+        self.assertTrue(res["schedule_paused_warning"])
+
+    def test_worker_agent_config_strictly_matches_go_fileconfig_schema(self):
+        for os_name in ("linux", "windows"):
+            cfg = _build_worker_agent_config(
+                worker_id="node-01",
+                os_name=os_name,
+                install_dir="D:/CrawlerWorker" if os_name == "windows" else "/opt/crawler-worker",
+                master_endpoint="192.0.2.10:443",
+                interactive_pipe=r"\\.\pipe\crawler-platform-runner" if os_name == "windows" else "",
+                interactive_runner_sid="S-1-5-21-1-2-3-1001" if os_name == "windows" else "",
+            )
+            self.assertTrue(set(cfg.keys()).issubset(GO_WORKER_AGENT_ALLOWED_KEYS), set(cfg.keys()) - GO_WORKER_AGENT_ALLOWED_KEYS)
+            self.assertTrue(set(cfg["project_sync"].keys()).issubset(GO_PROJECT_SYNC_ALLOWED_KEYS))
+            self.assertTrue(cfg["execution_enabled"])
+            self.assertTrue(cfg["streaming_enabled"])
+            self.assertEqual(cfg["max_concurrent_tasks"], 4)
+            if os_name == "windows":
+                # Windows Go filepath.Clean() requires native backslashes (not forward slashes)
+                self.assertNotIn("/", cfg["project_versions_file"])
+                self.assertIn("\\etc\\versions.json", cfg["project_versions_file"])
+
+        # Also validate example JSON files on disk
+        for fname in ("worker.linux.example.json", "worker.windows.example.json"):
+            raw = json.loads((CODE / "deploy" / fname).read_text(encoding="utf-8"))
+            self.assertTrue(set(raw.keys()).issubset(GO_WORKER_AGENT_ALLOWED_KEYS), f"{fname} has unknown keys")
+            self.assertTrue(raw["execution_enabled"])
+            self.assertIn("project_sync", raw)
+            self.assertTrue(set(raw["project_sync"].keys()).issubset(GO_PROJECT_SYNC_ALLOWED_KEYS))
+
+    def test_detect_master_http_url_respects_https_proto_and_daemon_uses_ssl_ca(self):
+        with patch.dict("os.environ", {"SPIDERPRO_PUBLIC_URL": "", "SPIDERPRO_TLS_CERT": ""}, clear=False):
+            self.assertEqual(_detect_master_http_url("192.0.2.10:18446", "https"), "https://192.0.2.10:18446")
+            self.assertEqual(_detect_master_http_url("192.0.2.10:18446", "http"), "http://192.0.2.10:18446")
+        svc = object.__new__(ManagementService)
+        src = svc._render_portable_worker_daemon(
+            "node-1", "00000000-0000-4000-8000-000000000001", "a" * 64,
+            "tpjoin_abc123456789012345678901234", "https://192.0.2.10:18446",
+            "https://pypi.tuna.tsinghua.edu.cn/simple/", "https://registry.npmmirror.com",
+        )
+        self.assertIn("def _build_ssl_context", src)
+        self.assertIn("MASTER_CA_CERT", src)
+        self.assertIn("context=ssl_ctx", src)
+        self.assertNotIn("_create_unverified_context", src)
+
+    def test_resolve_task_worker_strategy_prefers_real_mtls_over_portable_probe(self):
+        svc = object.__new__(ManagementService)
+        svc._default_worker_id = lambda: "w-mtls"
+        svc.list_environments = lambda limit=100: {"runtimes": []}
+        svc.list_workers_overview = lambda: {
+            "workers": [
+                {
+                    "worker_id": "w-probe-only",
+                    "os": "linux",
+                    "online": True,
+                    "mtls_online": False,
+                    "portable_online": True,
+                    "task_capable": False,
+                    "connection_mode": "portable_probe",
+                    "active_runs": 0,
+                    "telemetry": {"cpu_percent": 1.0},
+                },
+                {
+                    "worker_id": "w-mtls",
+                    "os": "linux",
+                    "online": True,
+                    "mtls_online": True,
+                    "portable_online": False,
+                    "task_capable": True,
+                    "connection_mode": "mtls",
+                    "active_runs": 1,
+                    "telemetry": {"cpu_percent": 25.0},
+                },
+            ]
+        }
+        wid, strat = svc.resolve_task_worker_strategy("AUTO")
+        self.assertEqual(wid, "w-mtls")
+        self.assertEqual(strat, "AUTO")
+        wid2, strat2 = svc.resolve_task_worker_strategy("LINUX_POOL")
+        self.assertEqual(wid2, "w-mtls")
+        self.assertEqual(strat2, "LINUX_POOL")
+
+    def test_delete_worker_node_decommissions_revokes_certs_and_pauses_schedules(self):
+        svc = object.__new__(ManagementService)
+        svc._is_local_master_worker = lambda wid: False
+        svc.list_workers_overview = lambda: {"workers": [{"worker_id": "node-del-1", "active_runs": 0}]}
+        svc._portable_heartbeats = {"node-del-1": {"ts": "now"}}
+        executed_sql: list[str] = []
+        paused: list[tuple[str, bool]] = []
+        lifecycle_calls: list[tuple] = []
+
+        class _Cur:
+            def __init__(self):
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, params=None):
+                executed_sql.append(sql)
+                if "crawler.decommission_worker_node" in sql:
+                    self._one = {"revoked": 2}
+                elif "FROM crawler.schedules s" in sql:
+                    now = datetime.now(timezone.utc)
+                    self._all = [{
+                        "schedule_id": "sch-on-del",
+                        "template_id": "tpl-1",
+                        "project_version_id": "p@1",
+                        "worker_id": "node-del-1",
+                        "trigger_kind": "CRON",
+                        "cron_expr": "0 2 * * *",
+                        "interval_seconds": None,
+                        "once_at": None,
+                        "timezone": "Asia/Shanghai",
+                        "overlap_policy": "SKIP",
+                        "max_retries": 0,
+                        "initial_enabled": True,
+                        "initial_next_run_at": now,
+                        "created_by": "admin",
+                        "created_at": now,
+                        "state_enabled": None,
+                        "state_next_run_at": None,
+                        "state_occurred_at": None,
+                        "last_trigger_id": None,
+                        "last_trigger_source": None,
+                        "last_outcome": None,
+                        "last_triggered_at": None,
+                        "trigger_next_run_at": None,
+                        "last_run_id": None,
+                        "last_run_state": None,
+                        "trigger_count": 0,
+                        "triggered_count": 0,
+                        "active_run_id": None,
+                        "active_run_state": None,
+                    }]
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return self._all
+
+        @contextmanager
+        def fake_tx():
+            yield _Cur()
+
+        svc.transaction = fake_tx
+        svc.operations_audit = lambda *a, **kw: None
+        svc.set_schedule_state = lambda actor, sid, enabled, key: paused.append((sid, enabled))
+        svc.record_entity_lifecycle = lambda *a, **kw: lifecycle_calls.append((a, kw))
+
+        res = svc.delete_worker_node("admin", "node-del-1", key="k-del-1")
+        self.assertTrue(res["deleted"])
+        self.assertEqual(res["revoked_certificates"], 2)
+        self.assertEqual(res["paused_schedules"], ["sch-on-del"])
+        self.assertEqual(paused, [("sch-on-del", False)])
+        self.assertNotIn("node-del-1", svc._portable_heartbeats)
+        self.assertTrue(any("decommission_worker_node" in s for s in executed_sql))
+        self.assertEqual(len(lifecycle_calls), 1)
+
+    def test_onboard_worker_node_cli_config_matches_go_schema(self):
+        spec = importlib.util.spec_from_file_location("onboard_worker_node", CODE / "deploy/scripts/onboard_worker_node.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for os_name, inst in (("linux", "/home/crawler-platform-worker"), ("windows", "D:/CrawlerWorker")):
+            cfg = mod.build_worker_config(
+                worker_id="cli-worker-1",
+                os_name=os_name,
+                install_dir=inst,
+                gateway_address="192.0.2.10:443",
+                interactive_runner_sid="S-1-5-21-1-2-3-1001" if os_name == "windows" else "",
+            )
+            self.assertTrue(set(cfg.keys()).issubset(GO_WORKER_AGENT_ALLOWED_KEYS))
+            self.assertTrue(set(cfg["project_sync"].keys()).issubset(GO_PROJECT_SYNC_ALLOWED_KEYS))
+            self.assertEqual(cfg["worker_id"], "cli-worker-1")
+        lin_sh = mod._render_linux_install_sh("/home/crawler-platform-worker", "crawler-platform-worker")
+        for d in ("$ROOT/state", "$ROOT/tls", "$ROOT/etc", "$ROOT/projects", "$ROOT/runs", "$ROOT/data/staging"):
+            self.assertIn(d, lin_sh)
+        win_ps1 = mod._render_windows_install_ps1("C:/CrawlerWorker")
+        self.assertIn("icacls", win_ps1)
+        self.assertIn("UTF8Encoding($false)", win_ps1)
+        self.assertIn("--check-config", win_ps1)
+        self.assertNotIn("Set-Content -Path $Cfg -Encoding UTF8", win_ps1)
+
+    def test_windows_green_join_bundle_and_quickstart_wiring(self):
+        import base64
+        import io
+        import zipfile
+        from crawler_management.service import _detect_master_tls_endpoint
+
+        with patch.dict("os.environ", {"SPIDERPRO_MASTER_TLS_ENDPOINT": "", "SPIDERPRO_MASTER_HOST": "", "SPIDERPRO_MASTER_TLS_PORT": "18443"}, clear=False):
+            self.assertEqual(_detect_master_tls_endpoint("192.0.2.55:18446"), "192.0.2.55:18443")
+
+        svc = object.__new__(ManagementService)
+        svc.list_package_mirrors = lambda: {
+            "pypi": [{"url": "https://pypi.tuna.tsinghua.edu.cn/simple/", "is_default": True}],
+            "npm": [{"url": "https://registry.npmmirror.com", "is_default": True}],
+        }
+        svc.register_worker_onboarding = lambda *a, **kw: {"onboarding_id": "00000000-0000-4000-8000-000000000099"}
+        svc.record_entity_lifecycle = lambda *a, **kw: None
+
+        class _Cur:
+            def execute(self, sql, params=None): pass
+            def fetchone(self): return None
+
+        @contextmanager
+        def fake_tx():
+            yield _Cur()
+
+        svc.transaction = fake_tx
+        res = svc.issue_worker_join_token(
+            "admin", "win-test-1", "windows_exe", "windows",
+            host_hint="192.0.2.60", key="k-win-green-1",
+            request_host="192.0.2.55:18446", request_proto="https",
+        )
+        self.assertTrue(res.get("master_tls_endpoint"))
+        raw_win_zip = base64.b64decode(res["windows_bundle_base64"])
+        with zipfile.ZipFile(io.BytesIO(raw_win_zip)) as zf:
+            names = set(zf.namelist())
+            self.assertIn("start-worker.bat", names)
+            self.assertIn("stop-worker.bat", names)
+            self.assertIn("start_worker.ps1", names)
+            self.assertIn("etc/worker.json", names)
+            ps1_raw = zf.read("start_worker.ps1")
+            # PowerShell 5.1 requires UTF-8 BOM for scripts containing Chinese text
+            self.assertTrue(ps1_raw.startswith(b"\xef\xbb\xbf"))
+            ps1_txt = ps1_raw.decode("utf-8-sig")
+            self.assertIn("icacls", ps1_txt)
+            self.assertIn("UTF8Encoding($false)", ps1_txt)
+            self.assertIn("etc\\runner.json", ps1_txt)
+            self.assertIn("--check-config", ps1_txt)
+            self.assertIn("Start-DetachedWorkerProcess", ps1_txt)
+            self.assertIn("Win32_Process", ps1_txt)
+            self.assertIn("BreakawayViaWmi", ps1_txt)
+            self.assertIn("close_fds=True", ps1_txt)
+            self.assertIn("0x09000200", ps1_txt)
+            self.assertIn("0x08000200", ps1_txt)
+            self.assertIn("'-u'", ps1_txt)
+            self.assertNotIn("--allow-sid", ps1_txt)
+            self.assertNotIn("Set-Content -Path $cfgPath -Encoding UTF8", ps1_txt)
+            daemon_txt = zf.read("worker_daemon.py").decode("utf-8")
+            self.assertIn("CREATE_NO_WINDOW", daemon_txt)
+            self.assertIn("flush=True", daemon_txt)
+
+        raw_doc_zip = base64.b64decode(res["docker_bundle_base64"])
+        with zipfile.ZipFile(io.BytesIO(raw_doc_zip)) as zf:
+            sh_txt = zf.read("start_worker.sh").decode("utf-8")
+            self.assertIn("chmod 0700 /data /data/etc /data/tls /data/state /data/projects /data/runs /data/data /data/data/staging", sh_txt)
+            self.assertIn("--check-config", sh_txt)
+            self.assertIn("wait -n", sh_txt)
+            self.assertIn("worker-agent-arm64", sh_txt)
+            doc_cfg = json.loads(zf.read("etc/worker.json").decode("utf-8"))
+            self.assertNotIn("/usr/bin/python3", doc_cfg["runtime_executables"])
+            compose_txt = zf.read("docker-compose.yml").decode("utf-8")
+            self.assertIn("worker_data:/data", compose_txt)
+            sp_txt = zf.read("sp_discover.py").decode("utf-8")
+            self.assertIn("MANAGED_ENVS_DIR", sp_txt)
+            self.assertIn("windowsapps", sp_txt)
+            self.assertIn("CREATE_NO_WINDOW", sp_txt)
+
+        # Verify dotted worker_id produces valid docker-compose service name
+        res_dot = svc.issue_worker_join_token(
+            "admin", "win.node.01", "docker", "linux",
+            host_hint="192.0.2.61", key="k-dot-1",
+            request_host="192.0.2.55:18446", request_proto="https",
+        )
+        self.assertIn("spiderpro-worker-win-node-01:", res_dot["docker_compose_preview"])
+
+        # Verify GitHub Quickstart Dockerfile & entrypoint wire CA + worker binaries
+        df_txt = (CODE / "deploy/quickstart/Dockerfile").read_text(encoding="utf-8")
+        for bname in ("worker-agent-linux-amd64", "worker-agent-windows-amd64.exe", "interactive-runner-windows-amd64.exe"):
+            self.assertIn(bname, df_txt)
+        self.assertIn("jsonschema[format]==4.25.1", df_txt)
+        ep_txt = (CODE / "deploy/quickstart/entrypoint.py").read_text(encoding="utf-8")
+        for envk in ("SPIDERPRO_WORKER_CA_CERT", "SPIDERPRO_WORKER_CA_KEY", "SPIDERPRO_PUBLIC_UI_CA_CERT", "SPIDERPRO_WORKER_BIN_DIR"):
+            self.assertIn(envk, ep_txt)
+
+        # Verify UI proxies do NOT truncate 19+ MiB worker join-token JSON responses at 8 MiB
+        proxy_txt = (CODE / "deploy/scripts/public_ui_proxy.py").read_text(encoding="utf-8")
+        self.assertIn("MAX_UPSTREAM_RESPONSE_BYTES", proxy_txt)
+        self.assertIn("64 * 1024**2", proxy_txt)
+        self.assertIn("Content-Disposition", proxy_txt)
+        self.assertNotIn("response.read(8 * 1024**2)", proxy_txt)
+        bridge_path = CODE / "tools/management_loopback_bridge.py"
+        if bridge_path.exists():
+            bridge_txt = bridge_path.read_text(encoding="utf-8")
+            self.assertIn("64 * 1024**2", bridge_txt)
+            self.assertNotIn("response.read(8 * 1024**2)", bridge_txt)
+
+    def test_wave2_body_bounds_upgrade_scripts_and_docker_worker(self):
+        # 1. BodyBounds allows >4KB JSON on probe-result, provision, ai/chat, env-vars, tasks, workflows
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+        import hashlib
+
+        tok = "op-wave2-token-012345678901234567890"
+        svc = object.__new__(ManagementService)
+        svc.submit_worker_probe_result = lambda *a, **kw: {"ok": True}
+        app = create_app(svc, (Credential("alice", "operator", hashlib.sha256(tok.encode()).hexdigest()),))
+        client = TestClient(app)
+        big_probe = {"join_token": "tpjoin_" + "a" * 32, "request_id": "req-1", "result": {"pkgs": ["x==1.0"] * 1200}}
+        r_probe = client.post("/api/v1/workers/win-103/probe-result", headers={"Idempotency-Key": "k-big-probe"}, json=big_probe)
+        self.assertEqual(r_probe.status_code, 200)
+        # Control endpoints like /api/v1/runs still enforce 4096-byte cap
+        r_run = client.post(
+            "/api/v1/runs",
+            headers={"Authorization": "Bearer " + tok, "Idempotency-Key": "k-big-run", "Content-Type": "application/json"},
+            content=b'{"x":"' + b"a" * 5000 + b'"}',
+        )
+        self.assertEqual(r_run.status_code, 413)
+
+        # 2. upgrade-master.sh implements real MigrationAdapter.transaction() & pure LF
+        um_raw = (CODE / "deploy/scripts/upgrade-master.sh").read_bytes()
+        self.assertNotIn(b"\r\n", um_raw)
+        um_txt = um_raw.decode("utf-8")
+        self.assertIn("def transaction(self):", um_txt)
+        self.assertIn("worker-artifacts.service", um_txt)
+
+        # 3. upgrade-worker.sh inspects all Go threads (/task/*/children) & supports etc/worker.json
+        uw_raw = (CODE / "deploy/scripts/upgrade-worker.sh").read_bytes()
+        self.assertNotIn(b"\r\n", uw_raw)
+        uw_txt = uw_raw.decode("utf-8")
+        self.assertIn("/task/*/children", uw_txt)
+        self.assertIn("etc/worker.json", uw_txt)
+
+        # 4. Standalone docker-worker no longer hardcodes fake 6.5 CPU and handles missing sp_discover
+        dw_txt = (CODE / "deploy/docker-worker/worker_daemon.py").read_text(encoding="utf-8")
+        self.assertNotIn('"cpu_percent": 6.5', dw_txt)
+        self.assertIn("def detect_cpu_percent", dw_txt)
+        self.assertIn("except ImportError:", dw_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

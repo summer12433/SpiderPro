@@ -8,11 +8,15 @@ RUN go mod download
 COPY gateway ./gateway
 COPY worker ./worker
 COPY gen ./gen
-RUN mkdir -p /out && \
+RUN mkdir -p /out /worker-bins && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/gateway-daemon ./gateway/cmd/gateway-daemon && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/edge-router ./gateway/cmd/edge-router && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/project-cache ./worker/cmd/project-cache && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/project-install ./worker/cmd/project-install
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/project-install ./worker/cmd/project-install && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /worker-bins/worker-agent-linux-amd64 ./worker/cmd/worker-agent && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /worker-bins/worker-agent-linux-arm64 ./worker/cmd/worker-agent && \
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /worker-bins/worker-agent-windows-amd64.exe ./worker/cmd/worker-agent && \
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /worker-bins/interactive-runner-windows-amd64.exe ./worker/cmd/interactive-runner
 
 FROM ${PYTHON_IMAGE} AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -28,10 +32,11 @@ RUN apt-get update && \
 WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 COPY schemas /app/schemas
-RUN python3 -c "from pathlib import Path; req=Path('/app/requirements.txt'); txt=req.read_text('utf-8'); req.write_text(txt.replace('../schemas/requirements.txt', 'schemas/requirements.txt') if Path('/app/schemas/requirements.txt').exists() else '\n'.join(l for l in txt.splitlines() if not l.strip().startswith('-r ')), encoding='utf-8')" && \
+RUN python3 -c "from pathlib import Path; req=Path('/app/requirements.txt'); txt=req.read_text('utf-8'); req.write_text(txt.replace('../schemas/requirements.txt', 'schemas/requirements.txt') if Path('/app/schemas/requirements.txt').exists() else '\n'.join(['jsonschema[format]==4.25.1'] + [l for l in txt.splitlines() if not l.strip().startswith('-r ')]), encoding='utf-8')" && \
     pip install --no-cache-dir -r /app/requirements.txt
 
 COPY --from=go-builder /out/ /app/bin/
+COPY --from=go-builder /worker-bins/ /app/worker-bins/
 COPY src /app/src
 COPY migrations /app/migrations
 COPY sdk /app/sdk
@@ -39,7 +44,7 @@ COPY deploy/scripts /app/deploy/scripts
 COPY deploy/quickstart/entrypoint.py /app/deploy/quickstart/entrypoint.py
 COPY management_api.py migrate_database.py VERSION /app/
 
-RUN chmod 0755 /app/bin/gateway-daemon /app/bin/edge-router /app/bin/project-cache /app/bin/project-install && \
+RUN chmod 0755 /app/bin/gateway-daemon /app/bin/edge-router /app/bin/project-cache /app/bin/project-install /app/worker-bins/worker-agent-linux-* && \
     mkdir -p /data && \
     chown -R spiderpro:spiderpro /app /data && \
     chmod 0700 /data

@@ -18,7 +18,7 @@
 - **节点暴露风险高**：Worker 直连业务数据库或 Redis，一旦某台采集机沦陷即危及全库与内网凭证。
 - **长耗时任务误判与丢单**：持续数小时的翻页或反爬采集容易因心跳/租约超时被误判死亡，或在 Worker 忙碌时因并发抢占产生 `WORKER_AGENT_BUSY` 静默丢单。
 - **日志写爆与磁盘打满**：高频日志压垮控制面，或运行期临时目录无限堆积打满磁盘，误删则丢失珍贵断点。
-- **业务“无数据”与技术“真故障”混为一谈**：站点本就无结果（如无直达航班/商品下架）被误计为失败触发误告警，真正偶发超时又无人自动补采。
+- **业务“无数据”与技术“真故障”混为一谈**：站点本就无结果（如商品下架/列表为空）被误计为失败触发误告警，真正偶发超时又无人自动补采。
 - **多团队协作无权限隔离**：所有成员共享明文管理员 Token，缺乏操作审计、版本回滚与独立灾备演练。
 
 **SpiderPro** 从底层协议到上层 Web UI 完整重塑了这套闭环：用 **PostgreSQL 17 只追加账本**保证状态唯一权威，用 **Go mTLS 双向认证**实现 Worker 仅主动出站连接 Master，用 **不可变 SHA-256 版本包 + 分布式虚拟环境 + 零依赖遥测 SDK + 自动化灾备巡检**支撑 7×24 小时无人值守生产运行。
@@ -38,7 +38,7 @@ flowchart TB
     Edge -->|"ALPN: h2 -> 127.0.0.1:18441"| Gateway["Go gateway-daemon<br/>mTLS 握手认证 / 30s 自动续约 / Outbox 中继"]
     Edge -->|"ALPN: http/1.1 -> 127.0.0.1:18444"| Artifacts["management_api.py --worker-artifacts<br/>mTLS 制品包分发与部署回执"]
 
-    Mgmt -->|"SET ROLE crawler_management<br/>最小权限非超级用户"| PG[("PostgreSQL 17<br/>内部隔离网络 :5432<br/>只追加状态账本 0001-0045")]
+    Mgmt -->|"SET ROLE crawler_management<br/>最小权限非超级用户"| PG[("PostgreSQL 17<br/>内部隔离网络 :5432<br/>只追加状态账本 0001-0047")]
     Artifacts -->|"SET ROLE crawler_management"| PG
     Gateway -->|"crawler_gateway / crawler_relay"| PG
     Gateway <-->|"XADD / XREADGROUP / XACK"| Redis[("独立 Redis 7 Streams<br/>内部隔离网络 :6379<br/>纯传输层 PEL")]
@@ -56,7 +56,7 @@ flowchart TB
 | **边缘路由器** (`edge-router`) | Go 1.26 静态二进制 | `<master-ip>:443` 或 `:18443` | 单入口按 TLS ClientHello 的 SNI 与 ALPN 将 `h2` 透传至 Gateway、`http/1.1` 透传至 Artifacts，不接触明文密钥 |
 | **网关守护进程** (`gateway-daemon`) | Go 1.26 静态二进制 | `127.0.0.1:18441` | Worker gRPC mTLS 双向认证、Outbox→Redis Streams 中继、单槽位 `pacedOfferLoop` 派发、30 秒自动租约续期、终端状态落库后再 `XACK` |
 | **工作节点代理** (`worker-agent`) | Go 1.26 原生二进制 | 无入站监听端口 | 主动连接 Master、本地 SHA-256 解包校验、子进程隔离执行、流式日志上报、自动清理过期 `attempt-*` 与旧项目缓存 |
-| **权威账本** (`PostgreSQL 17`) | PG 17 (`0001`–`0045`) | 仅内部网络 `:5432` | 唯一真相源：Worker 身份/证书、项目版本、部署回执、任务运行与租约围栏、调度/工作流、告警/用户/审计事件 |
+| **权威账本** (`PostgreSQL 17`) | PG 17 (`0001`–`0047`) | 仅内部网络 `:5432` | 唯一真相源：Worker 身份/证书、项目版本、部署回执、任务运行与租约围栏、调度/工作流、告警/用户/审计事件 |
 | **派发传输层** (`Redis 7`) | 独立 Redis 7 + AOF | 仅内部网络 `:6379` | 仅承担 `crawler:dispatch:v1` Streams 传输队列，绝不作为业务状态真相，不与业务 Redis 混用 |
 
 ---
@@ -85,7 +85,7 @@ flowchart TB
 - 🛡️ **零信任网络拓扑**：Worker 仅需出站访问 Master 单端口（`:443` 或 `:18443`），内网 PG/Redis 零对外暴露；服务进程按角色拆分为 `crawler_management` / `crawler_gateway` / `crawler_relay` / `crawler_registry` 最小权限组。
 - 🚀 **跨平台原生与容器双态**：Master 支持 Docker Compose 一键部署与 Linux systemd 生产部署；Worker 支持 Docker 跨平台容器、原生 Linux systemd 与原生 Windows（含已有登录桌面的有头浏览器任务）。
 - 📦 **不可变版本与一键回滚**：所有项目 ZIP/Git/在线编辑版本均由 Go `project-cache` 执行 ZIP 炸弹/路径穿越/符号链接拦截并按 SHA-256 寻址固化，版本指针支持生产/预发瞬时切换与回滚。
-- 📊 **业务与技术双视角可观测**：零依赖 `SpiderProReporter` 自动分离“业务无数据”与“技术故障”，驱动 2.5s 实时进度条、健康率大盘、自动 `--no-fresh` 局部补采与企微晨报。
+- 📊 **业务与技术双视角可观测**：零依赖 `SpiderProReporter`（标准 `SPIDERPRO-EVENT` 协议）自动分离“业务空结果”与“技术故障”，驱动 2.5s 实时进度条、健康率大盘、局部异常自动补采与通知告警。
 - 💾 **开箱即用的生产级灾备闭环**：内置 PG17 每日定时备份、每周 `--network none` 全隔离容器恢复演练、mTLS 证书到期审计与零信任 CSR 轮换。
 
 ---

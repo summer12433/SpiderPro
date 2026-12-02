@@ -24,6 +24,7 @@ UPSTREAM_PORT = int(os.environ.get('SPIDERPRO_UPSTREAM_PORT', '18445'))
 UPSTREAM_NAME = os.environ.get('SPIDERPRO_UPSTREAM_SNI', 'manage.crawler.internal')
 CLIENT_SOCKET_TIMEOUT_SEC = float(os.environ.get('SPIDERPRO_UI_CLIENT_TIMEOUT_SEC', '60.0'))
 MAX_CONCURRENT_REQUESTS = max(16, int(os.environ.get('SPIDERPRO_UI_MAX_CONCURRENCY', '128')))
+MAX_UPSTREAM_RESPONSE_BYTES = max(16 * 1024**2, int(os.environ.get('SPIDERPRO_UI_MAX_RESPONSE_BYTES', str(64 * 1024**2))))
 
 
 def _detect_primary_ipv4() -> str:
@@ -331,6 +332,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(size) if size else None
         headers = {
             'Host': UPSTREAM_NAME,
+            'X-Forwarded-Host': matched_host,
             'X-Forwarded-Proto': 'https' if is_tls else 'http',
             'X-Forwarded-For': str(self.client_address[0]) if self.client_address else '127.0.0.1',
         }
@@ -358,7 +360,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             connection.request(self.command, self.path, body=body, headers=headers)
             response = connection.getresponse()
-            payload = response.read(8 * 1024**2)
+            payload = response.read(MAX_UPSTREAM_RESPONSE_BYTES + 1)
+            if len(payload) > MAX_UPSTREAM_RESPONSE_BYTES:
+                self.send_error_code(502)
+                return
             if read == '/spiderpro' and response.status == 200:
                 if require_auth:
                     sess_mode = b'session' if has_valid_cookie_sess else b'auth_required'
@@ -371,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
                     if b'</head>' in payload:
                         payload = payload.replace(b'</head>', marker + b'</head>', 1)
             self.send_response(response.status)
-            for name in ('Content-Type', 'Content-Security-Policy', 'X-Content-Type-Options', 'WWW-Authenticate'):
+            for name in ('Content-Type', 'Content-Disposition', 'Content-Security-Policy', 'X-Content-Type-Options', 'WWW-Authenticate'):
                 value = response.getheader(name)
                 if value: self.send_header(name, value)
             self.send_header('X-Frame-Options', 'DENY')

@@ -1329,7 +1329,10 @@ function inferWorkerOs(workerId) {
   const id = String(workerId || "").trim();
   if (!id) return null;
   for (const w of cache.workers || []) {
-    if (w.worker_id === id && w.os) return w.os;
+    if (w.worker_id === id) {
+      const osVal = w.os || w.platform || (w.telemetry && w.telemetry.os);
+      if (osVal) return String(osVal).toLowerCase().includes("win") ? "windows" : "linux";
+    }
   }
   for (const d of cache.diskReports || []) {
     if (d.worker_id === id && d.os) return d.os;
@@ -1341,7 +1344,7 @@ function inferWorkerOs(workerId) {
     if (o.worker_id === id && o.os) return o.os;
   }
   const low = id.toLowerCase();
-  if (low.includes("win") || low.includes("103")) return "windows";
+  if (low.includes("win")) return "windows";
   return "linux";
 }
 
@@ -1557,7 +1560,7 @@ function syncReleaseFormByOsOrComponent(source) {
       $("release-rollback-ref").value = winRef;
     }
     $("release-rollback-ref").placeholder = winRef;
-    $("release-id").placeholder = "例如 " + (comp === "interactive-runner" ? "runner-103-20261106" : "agent-103-20261106");
+    $("release-id").placeholder = "例如 " + (comp === "interactive-runner" ? "runner-win-01-v1.0.0" : "agent-win-01-v1.0.0");
   } else {
     const linRef = MASTER_COMPONENTS.has(comp)
       ? "/home/crawler-platform-master/deploy"
@@ -1566,7 +1569,7 @@ function syncReleaseFormByOsOrComponent(source) {
       $("release-rollback-ref").value = linRef;
     }
     $("release-rollback-ref").placeholder = linRef;
-    $("release-id").placeholder = "例如 " + (MASTER_COMPONENTS.has(comp) ? "mgmt-207-20261106" : "agent-211-20261106");
+    $("release-id").placeholder = "例如 " + (MASTER_COMPONENTS.has(comp) ? "master-mgmt-v1.0.0" : "agent-linux-01-v1.0.0");
   }
 }
 
@@ -3973,12 +3976,17 @@ async function loadMetrics() {
       ? (" · 进度 " + (r.progress_current ?? 0) + "/" + r.progress_total + " (" + (r.progress_pct ?? 0) + "%)")
       : "";
     const reqTot = (r.requests_succeeded || 0) + (r.requests_failed || 0);
-    const rateVal = r.route_success_rate_pct !== null && r.route_success_rate_pct !== undefined
-      ? r.route_success_rate_pct
+    const rateSrc = (r.task_success_rate_pct !== null && r.task_success_rate_pct !== undefined)
+      ? r.task_success_rate_pct
+      : r.route_success_rate_pct;
+    const rateVal = rateSrc !== null && rateSrc !== undefined
+      ? rateSrc
       : (reqTot > 0 ? Number(((r.requests_succeeded || 0) * 100 / reqTot).toFixed(1)) : null);
     const rateTxt = rateVal !== null ? (" · 成功率 " + rateVal + "%") : "";
-    const failBreak = ((r.no_nonstop_routes || 0) > 0 || (r.technical_failures || 0) > 0)
-      ? (" [无直达" + (r.no_nonstop_routes || 0) + "/异常" + (r.technical_failures || 0) + "]")
+    const emptyCnt = Number(r.empty_results ?? r.no_nonstop_routes ?? 0);
+    const techCnt = Number(r.technical_failures || 0);
+    const failBreak = (emptyCnt > 0 || techCnt > 0)
+      ? (" [" + (emptyCnt > 0 ? ("空结果" + emptyCnt + "/") : "") + "异常" + techCnt + "]")
       : "";
     return [
       button(short(r.run_id, 14), () => loadRun(r.run_id), false, "text-button"),
@@ -8574,7 +8582,7 @@ if ($("tp-ct-submit")) {
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,55}$/.test(taskName)) throw new Error("请输入合法的任务名称（字母或数字开头）");
       if (!projId || !workerId || !runtimeId) throw new Error("请选择工作节点、项目与运行环境");
       $("tp-ct-status").textContent = "正在保存任务配置…";
-      await post("/api/v1/spiderpro/tasks", {
+      const savedTask = await post("/api/v1/spiderpro/tasks", {
         name: taskName,
         description,
         command,
@@ -8595,7 +8603,11 @@ if ($("tp-ct-submit")) {
         headed: Boolean($("tp-ct-headed-chk") && $("tp-ct-headed-chk").checked),
         is_edit: Boolean(tpEditingTaskId),
       });
-      showToast((tpEditingTaskId ? "已更新任务 " : "已创建任务 ") + taskName);
+      if (savedTask && savedTask.schedule_paused_warning) {
+        showToast("已更新任务 " + taskName + "（注意：该任务定时调度当前仍处于「已暂停」状态，点击「恢复」后才会按新计划触发）");
+      } else {
+        showToast((tpEditingTaskId ? "已更新任务 " : "已创建任务 ") + taskName);
+      }
       if ($("tp-create-task-modal")) $("tp-create-task-modal").hidden = true;
       await Promise.all([loadTemplates(), loadSchedules(), loadRuns(), loadTpTasksList()]);
     } catch (err) {
@@ -9505,12 +9517,13 @@ if ($("tp-pip-install-btn")) {
 
 /* --- Slide-over Dark Terminal Log Drawer (/tasks) --- */
 const TP_LOG_DRAWER_MAX_DOM_LINES = 1500;
+const TP_LOG_DRAWER_BACKTRACK_MAX_DOM_LINES = 12000;
 let tpDrawerOpenSeq = 0;
 let tpDrawerState = {
   runId: "", attemptId: "", stream: "STDOUT", title: "", plainText: "",
   metaLines: [], logLines: [], after: -1, firstSeq: null, hasEarlier: false,
   hasMore: false, chunks: 0, state: "", hasStderr: false, autoSwitchedStderr: false,
-  openSeq: 0, inFlight: false,
+  openSeq: 0, inFlight: false, domLineCap: TP_LOG_DRAWER_MAX_DOM_LINES, preferHeadWindow: false,
 };
 let tpLogPollTimer = null;
 
@@ -9526,11 +9539,32 @@ function _syncTpDrawerPlainText() {
 }
 
 function _decodeTpLogRecordsToLines(records) {
-  const out = [];
+  const byteChunks = [];
+  let totalLen = 0;
   for (const r of (records || [])) {
-    for (const rawLine of decodeB64Utf8(r.data_base64 || "").split(/\r?\n/)) {
-      if (rawLine) out.push(rawLine);
+    const b64 = (r && r.data_base64) || "";
+    if (!b64) continue;
+    try {
+      const bin = atob(b64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
+      byteChunks.push(arr);
+      totalLen += arr.length;
+    } catch (_) {
+      // skip malformed base64 record
     }
+  }
+  if (!totalLen) return [];
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const chunk of byteChunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const decoded = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+  const out = [];
+  for (const rawLine of decoded.split(/\r?\n/)) {
+    if (rawLine) out.push(rawLine);
   }
   return out;
 }
@@ -9606,7 +9640,7 @@ async function openTpLogDrawer(runId, taskLabel) {
     runId, attemptId: "", stream: "STDOUT", title: taskLabel || short(runId, 12), plainText: "",
     metaLines: [], logLines: [], after: -1, firstSeq: null, hasEarlier: false,
     hasMore: false, chunks: 0, state: "", hasStderr: false, autoSwitchedStderr: false,
-    openSeq: seq, inFlight: false,
+    openSeq: seq, inFlight: false, domLineCap: TP_LOG_DRAWER_MAX_DOM_LINES, preferHeadWindow: false,
   };
   if ($("tp-log-drawer-title")) $("tp-log-drawer-title").textContent = "🖥 终端运行日志 · " + tpDrawerState.title;
   if ($("tp-log-drawer-meta")) $("tp-log-drawer-meta").textContent = "正在加载执行摘要…";
@@ -9730,11 +9764,16 @@ async function refreshTpLogDrawer(opts = {}) {
       }
       if (dt && ((dt.requests_succeeded || 0) + (dt.requests_failed || 0) + (dt.items_succeeded || 0) + (dt.items_failed || 0) > 0)) {
         const dReqTot = (dt.requests_succeeded || 0) + (dt.requests_failed || 0);
-        const dRate = dt.route_success_rate_pct !== null && dt.route_success_rate_pct !== undefined
-          ? dt.route_success_rate_pct
+        const dRateSrc = (dt.task_success_rate_pct !== null && dt.task_success_rate_pct !== undefined)
+          ? dt.task_success_rate_pct
+          : dt.route_success_rate_pct;
+        const dRate = dRateSrc !== null && dRateSrc !== undefined
+          ? dRateSrc
           : (dReqTot > 0 ? Number(((dt.requests_succeeded || 0) * 100 / dReqTot).toFixed(1)) : null);
-        const dFailDetail = ((dt.no_nonstop_routes || 0) > 0 || (dt.technical_failures || 0) > 0)
-          ? (" (无直达" + (dt.no_nonstop_routes || 0) + "/异常" + (dt.technical_failures || 0) + ")")
+        const dEmptyCnt = Number(dt.empty_results ?? dt.no_nonstop_routes ?? 0);
+        const dTechCnt = Number(dt.technical_failures || 0);
+        const dFailDetail = (dEmptyCnt > 0 || dTechCnt > 0)
+          ? (" (" + (dEmptyCnt > 0 ? ("空结果" + dEmptyCnt + "/") : "") + "异常" + dTechCnt + ")")
           : "";
         parts.push(
           "成功 " + (dt.requests_succeeded || 0) + " / 失败 " + (dt.requests_failed || 0) + dFailDetail
@@ -9876,7 +9915,7 @@ async function loadMoreTpLogDrawer() {
       renderTpFilteredLogDrawerLines({ scrollToBottom: true });
       updateTpLogDrawerFooter();
     } else if (tpDrawerState.hasEarlier && tpDrawerState.firstSeq !== null && tpDrawerState.firstSeq > 0) {
-      const page = await fetchTpLogBefore(tpDrawerState.runId, tpDrawerState.attemptId, tpDrawerState.stream, tpDrawerState.firstSeq, 3);
+      const page = await fetchTpLogBefore(tpDrawerState.runId, tpDrawerState.attemptId, tpDrawerState.stream, tpDrawerState.firstSeq, 4);
       if (reqSeq !== tpDrawerState.openSeq) return;
       const earlier = _decodeTpLogRecordsToLines(page.records);
       tpDrawerState.firstSeq = page.firstSeq;
@@ -9885,8 +9924,14 @@ async function loadMoreTpLogDrawer() {
       if (earlier.length) {
         tpDrawerState.logLines = earlier.concat(tpDrawerState.logLines);
       }
+      const totalLoaded = (tpDrawerState.metaLines ? tpDrawerState.metaLines.length : 0) + tpDrawerState.logLines.length;
+      tpDrawerState.domLineCap = Math.min(
+        TP_LOG_DRAWER_BACKTRACK_MAX_DOM_LINES,
+        Math.max(tpDrawerState.domLineCap || TP_LOG_DRAWER_MAX_DOM_LINES, totalLoaded)
+      );
+      tpDrawerState.preferHeadWindow = true;
       _syncTpDrawerPlainText();
-      renderTpFilteredLogDrawerLines({ scrollToBottom: false });
+      renderTpFilteredLogDrawerLines({ scrollToBottom: false, scrollToTop: true });
       updateTpLogDrawerFooter();
     }
   } catch (err) {
@@ -9912,19 +9957,30 @@ function renderTpFilteredLogDrawerLines(opts = {}) {
     if (q && !ln.toLowerCase().includes(q)) continue;
     matched.push(ln);
   }
+  const lineCap = Math.max(TP_LOG_DRAWER_MAX_DOM_LINES, Number(tpDrawerState.domLineCap) || TP_LOG_DRAWER_MAX_DOM_LINES);
   let visible = matched;
   let truncatedCount = 0;
-  if (matched.length > TP_LOG_DRAWER_MAX_DOM_LINES) {
-    truncatedCount = matched.length - TP_LOG_DRAWER_MAX_DOM_LINES;
-    visible = matched.slice(-TP_LOG_DRAWER_MAX_DOM_LINES);
+  let foldedHead = true;
+  if (matched.length > lineCap) {
+    truncatedCount = matched.length - lineCap;
+    if (tpDrawerState.preferHeadWindow && !q) {
+      visible = matched.slice(0, lineCap);
+      foldedHead = false;
+    } else {
+      visible = matched.slice(-lineCap);
+      foldedHead = true;
+    }
   }
   const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
   const host = frag || out;
   if (truncatedCount > 0) {
     const note = document.createElement("div");
     note.className = "tp-log-line tp-log-line-meta";
-    note.textContent = "[INFO] 已加载共 " + rawLines.length + " 行（匹配 " + matched.length + " 行），为保持终端流畅当前窗口展示最新 "
-      + TP_LOG_DRAWER_MAX_DOM_LINES + " 行（已折叠前 " + truncatedCount + " 行；上方搜索/级别筛选覆盖全部已加载日志）。";
+    note.textContent = foldedHead
+      ? ("[INFO] 已加载共 " + rawLines.length + " 行（匹配 " + matched.length + " 行），为保持终端流畅当前窗口展示最新 "
+        + lineCap + " 行（已折叠前 " + truncatedCount + " 行；上方搜索/级别筛选覆盖全部已加载日志）。")
+      : ("[INFO] 已回溯加载共 " + rawLines.length + " 行，当前窗口优先展示更早 "
+        + lineCap + " 行（尾部折叠 " + truncatedCount + " 行；上方搜索/级别筛选覆盖全部已加载日志）。");
     host.appendChild(note);
   }
   for (const ln of visible) {
@@ -9940,7 +9996,9 @@ function renderTpFilteredLogDrawerLines(opts = {}) {
     host.appendChild(div);
   }
   if (frag) out.appendChild(frag);
-  if (opts && opts.scrollToBottom && !q && typeof out.scrollHeight === "number") {
+  if (opts && opts.scrollToTop && !q && typeof out.scrollTop === "number") {
+    out.scrollTop = 0;
+  } else if (opts && opts.scrollToBottom && !q && typeof out.scrollHeight === "number") {
     out.scrollTop = out.scrollHeight;
   }
 }
@@ -9965,12 +10023,20 @@ for (const [btnId, st] of [["tp-log-stream-stdout", "STDOUT"], ["tp-log-stream-s
       tpDrawerState.chunks = 0;
       tpDrawerState.metaLines = [];
       tpDrawerState.logLines = [];
+      tpDrawerState.domLineCap = TP_LOG_DRAWER_MAX_DOM_LINES;
+      tpDrawerState.preferHeadWindow = false;
       if ($("tp-log-drawer-output")) $("tp-log-drawer-output").textContent = "[INFO] 正在切换至 " + st + " 流…";
       refreshTpLogDrawer();
     });
   }
 }
-if ($("tp-log-drawer-refresh")) $("tp-log-drawer-refresh").addEventListener("click", () => refreshTpLogDrawer());
+if ($("tp-log-drawer-refresh")) {
+  $("tp-log-drawer-refresh").addEventListener("click", () => {
+    tpDrawerState.domLineCap = TP_LOG_DRAWER_MAX_DOM_LINES;
+    tpDrawerState.preferHeadWindow = false;
+    refreshTpLogDrawer();
+  });
+}
 if ($("tp-log-drawer-copy")) {
   $("tp-log-drawer-copy").addEventListener("click", async () => {
     if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
@@ -10158,8 +10224,14 @@ function renderTpDistributionNodes() {
     nameWrap.appendChild(stTitle);
 
     const stPill = document.createElement("span");
-    stPill.className = "tp-pill tp-dist-status-pill " + (w.online ? "tp-pill-green" : "tp-pill-amber");
-    stPill.textContent = w.online ? "● 已连接" : (w.isPendingJoin ? "◔ 待连接" : "○ 已断开");
+    const isProbeOnly = Boolean(w.online && w.connection_mode === "portable_probe");
+    stPill.className = "tp-pill tp-dist-status-pill " + ((w.online && !isProbeOnly) ? "tp-pill-green" : "tp-pill-amber");
+    stPill.textContent = isProbeOnly
+      ? "◐ 仅探针在线 (未连 mTLS)"
+      : (w.online ? "● 已连接" : (w.isPendingJoin ? "◔ 待连接" : "○ 已断开"));
+    if (isProbeOnly) {
+      stPill.title = "仅环境探针在线，尚未通过 Go worker-agent 建立 mTLS :443 连接，暂无法执行爬虫采集任务";
+    }
     topRow.appendChild(nameWrap);
     topRow.appendChild(stPill);
 
@@ -10323,13 +10395,18 @@ function setTpAddNodeMode(mode) {
     $("tp-an-dl-win-btn").classList.toggle("secondary-button", tpAddNodeMode !== "windows_exe");
   }
   if (tpLastIssuedNodeBundle && $("tp-an-cmd-preview")) {
+    const gwEp = tpLastIssuedNodeBundle.master_tls_endpoint || ":443";
+    const mtlsNote = tpLastIssuedNodeBundle.mtls_ready
+      ? "# [mTLS 就绪] 已内置 CA 签发 mTLS 证书与 worker-agent 配置，启动后即可接入 Gateway (" + gwEp + ") 执行爬虫任务。"
+      : "# [注意] Master 未开启在线自动签发 mTLS 私钥，当前包仅含环境探针与标准 worker.json 模板；\n"
+        + "# 生产执行爬虫任务请在 Master 宿主机执行 deploy/scripts/onboard_worker_node.py 签发 mTLS 证书并生成完整安装包。";
     $("tp-an-cmd-preview").textContent = tpAddNodeMode === "docker"
-      ? ("# 【Linux 服务器 Docker 一键部署】\n" + tpLastIssuedNodeBundle.docker_linux_command + "\n\n"
+      ? (mtlsNote + "\n\n# 【Linux 服务器 Docker 一键部署】\n" + tpLastIssuedNodeBundle.docker_linux_command + "\n\n"
          + "# 【Windows 已装 Docker Desktop 一键部署】\n" + tpLastIssuedNodeBundle.docker_windows_command + "\n\n"
          + "# --- docker-compose.yml 预览 ---\n" + tpLastIssuedNodeBundle.docker_compose_preview)
-      : (tpLastIssuedNodeBundle.windows_green_command + "\n\n"
-         + "# 说明：解压 worker-windows-green.zip 后直接双击「一键启动节点.bat」（自动生成并启动 windows_executor.exe），\n"
-         + "# 节点将主动加密连回主控网关，无需开放 Windows 防火墙端口，原生支持桌面有头 Chrome 浏览器！");
+      : (mtlsNote + "\n\n" + tpLastIssuedNodeBundle.windows_green_command + "\n\n"
+         + "# 说明：解压后双击「start-worker.bat」（或「一键启动节点.bat」，调用 start_worker.ps1 自动锁紧目录权限、重写 etc\\worker.json 并在后台启动 worker-agent.exe、可选 interactive-runner.exe 与环境探针），\n"
+         + "# 节点主动加密连回主控网关 (" + gwEp + ")，无需开放 Windows 防火墙端口，原生支持桌面有头 Chrome 浏览器！");
   }
 }
 
@@ -13482,12 +13559,13 @@ function renderTpTasksFromCache() {
     const showTodayTel = isTaskRunTodayOrLive(it);
     const lrTel = (showTodayTel && it.lastRun && it.lastRun.telemetry) ? it.lastRun.telemetry : null;
     const effHasError = Boolean(!it.isRunning && it.hasError && showTodayTel);
+    const emptyCnt = lrTel ? Number(lrTel.empty_results ?? lrTel.no_nonstop_routes ?? 0) : 0;
     const isHighHealthNonZero = Boolean(
       effHasError && lrTel
       && lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined
       && Number(lrTel.request_health_rate_pct) >= 95
       && Number(lrTel.technical_failures || 0) === 0
-      && (Number(lrTel.requests_succeeded || 0) + Number(lrTel.no_nonstop_routes || 0)) > 0
+      && (Number(lrTel.requests_succeeded || 0) + emptyCnt) > 0
     );
     const badge = document.createElement("span");
     badge.className = "tp-pill " + (
@@ -13496,10 +13574,10 @@ function renderTpTasksFromCache() {
           : (effHasError ? "tp-pill-red" : (it.active ? "tp-pill-green" : "tp-pill-amber")))
     );
     badge.textContent = it.isRunning ? "▶ 运行中"
-      : (isHighHealthNonZero ? "局部无直达"
+      : (isHighHealthNonZero ? "局部空结果"
         : (effHasError ? "错误" : (it.active ? "活跃" : "已暂停")));
     if (isHighHealthNonZero) {
-      badge.title = "今日执行退出码非 0，但技术异常 0 · 请求健康率 " + lrTel.request_health_rate_pct + "%（无直达航线不计为技术故障）";
+      badge.title = "今日执行退出码非 0，但技术异常 0 · 请求健康率 " + lrTel.request_health_rate_pct + "%（业务空结果不计为技术故障）";
     }
     titleRow.appendChild(st);
     titleRow.appendChild(infoIco);
@@ -13537,8 +13615,11 @@ function renderTpTasksFromCache() {
       const statWrap = document.createElement("span");
       statWrap.className = "tp-crawl-progress-stats";
       const reqTot = (lrTel.requests_succeeded || 0) + (lrTel.requests_failed || 0);
-      const rateVal = lrTel.route_success_rate_pct !== null && lrTel.route_success_rate_pct !== undefined
-        ? lrTel.route_success_rate_pct
+      const rateSrc = (lrTel.task_success_rate_pct !== null && lrTel.task_success_rate_pct !== undefined)
+        ? lrTel.task_success_rate_pct
+        : lrTel.route_success_rate_pct;
+      const rateVal = rateSrc !== null && rateSrc !== undefined
+        ? rateSrc
         : (reqTot > 0 ? Number(((lrTel.requests_succeeded || 0) * 100 / reqTot).toFixed(1)) : null);
       if (rateVal !== null) {
         const rateSpan = document.createElement("span");
@@ -13549,12 +13630,12 @@ function renderTpTasksFromCache() {
         }
         statWrap.appendChild(rateSpan);
       }
-      if (lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined && (lrTel.no_nonstop_routes || 0) > 0) {
+      if (lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined && emptyCnt > 0) {
         const hVal = Number(lrTel.request_health_rate_pct);
         const hSpan = document.createElement("span");
         hSpan.className = "tp-stat-health" + (hVal < 95 ? " is-warn" : "");
         hSpan.textContent = "健康 " + hVal + "%";
-        hSpan.title = "非技术异常健康率（仅排除真实超时/协议异常，无直达航线不计为技术故障）";
+        hSpan.title = "非技术异常健康率（仅排除真实超时/协议异常，业务空结果不计为技术故障）";
         statWrap.appendChild(hSpan);
       }
       const okSpan = document.createElement("span");
@@ -13562,8 +13643,9 @@ function renderTpTasksFromCache() {
       okSpan.textContent = "成功 " + (lrTel.requests_succeeded ?? 0) + (lrTel.items_succeeded && lrTel.items_succeeded !== lrTel.requests_succeeded ? (" (数据 " + lrTel.items_succeeded + ")") : "");
       const failSpan = document.createElement("span");
       failSpan.className = "tp-stat-fail";
-      const hasSplit = (lrTel.no_nonstop_routes || 0) > 0 || (lrTel.technical_failures || 0) > 0;
-      failSpan.textContent = "失败 " + (lrTel.requests_failed ?? 0) + (hasSplit ? (" (无直达" + (lrTel.no_nonstop_routes || 0) + "·异常" + (lrTel.technical_failures || 0) + ")") : "");
+      const techFailCnt = Number(lrTel.technical_failures || 0);
+      const hasSplit = emptyCnt > 0 || techFailCnt > 0;
+      failSpan.textContent = "失败 " + (lrTel.requests_failed ?? 0) + (hasSplit ? (" (" + (emptyCnt > 0 ? ("空结果" + emptyCnt + "·") : "") + "异常" + techFailCnt + ")") : "");
       if (Array.isArray(lrTel.top_failure_reasons) && lrTel.top_failure_reasons.length) {
         failSpan.title = lrTel.top_failure_reasons.map((fr) => fr.reason + " (" + fr.count + ")").join(" | ");
       }
@@ -13651,7 +13733,7 @@ function renderTpTasksFromCache() {
           throw err;
         }
       }, true, "secondary-button");
-      bfBtn.title = "手动触发一次 --no-fresh 断点补采:\n" + (it.backfillCommand || it.backfillTemplateId);
+      bfBtn.title = "手动触发一次断点补采:\n" + (it.backfillCommand || it.backfillTemplateId);
       acts.appendChild(bfBtn);
     }
     if (it.activeRunId) {

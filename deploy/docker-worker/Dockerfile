@@ -1,6 +1,6 @@
 FROM python:3.11-slim
 
-# TaskPyro-style Cross-Platform Distributed Worker Container (Linux & Windows Docker Desktop)
+# SpiderPro Cross-Platform Distributed Worker Container (Linux & Windows Docker Desktop)
 # Pre-installed with Python 3.11 + venv + pip + Node.js 20 LTS + npm
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -12,10 +12,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app /data/envs /data/projects /data/runs /data/state /data/tls
+    && mkdir -p /app /data/etc /data/envs /data/projects /data/runs /data/state /data/tls /data/data/staging \
+    && chmod 0700 /data /data/etc /data/tls /data/state /data/projects /data/runs /data/data /data/data/staging
 
 WORKDIR /app
 COPY worker_daemon.py /app/worker_daemon.py
 
 VOLUME ["/data"]
-CMD ["python3", "/app/worker_daemon.py"]
+CMD ["python3", "-u", "/app/worker_daemon.py"]

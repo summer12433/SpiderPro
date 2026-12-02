@@ -1,12 +1,15 @@
 name: Build & Attach Release Binaries
 
 on:
+  push:
+    tags:
+      - "v*"
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach release binaries to (e.g. v1.0.9)"
+        description: "Existing release tag to build and attach release binaries to (e.g. v1.0.10)"
         required: true
         type: string
 
@@ -22,8 +25,13 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           EVENT_TAG: ${{ github.event.release.tag_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           TAG="${EVENT_TAG:-${INPUT_TAG}}"
+          if [ -z "${TAG}" ] && [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          fi
           if [ -z "${TAG}" ]; then
             echo "ERROR: could not resolve release tag" >&2
             exit 1
@@ -38,7 +46,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Cross-compile static release binaries
+      - name: Cross-compile static release binaries & package source archive
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -48,6 +56,20 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/interactive-runner-windows-amd64.exe ./worker/cmd/interactive-runner
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/gateway-daemon-linux-amd64 ./gateway/cmd/gateway-daemon
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/gateway-daemon-linux-arm64 ./gateway/cmd/gateway-daemon
+          python3 - <<'PY'
+          import pathlib, zipfile
+          root = pathlib.Path(".")
+          out = root / "dist" / "crawler-monitor.zip"
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(root.rglob("*")):
+                  if not p.is_file():
+                      continue
+                  rel = p.relative_to(root)
+                  if rel.parts[0] in {".git", "dist", "__pycache__"} or "__pycache__" in rel.parts:
+                      continue
+                  zf.write(p, f"crawler-monitor/{rel.as_posix()}")
+          print(f"PACKAGED: {out} ({out.stat().st_size} bytes)")
+          PY
           cd dist
           BINS=(
             worker-agent-linux-amd64
@@ -64,12 +86,39 @@ jobs:
           ls -lh
           cat SHA256SUMS.txt
 
+      - name: Ensure GitHub Release exists for tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping creation"
+            exit 0
+          fi
+          python3 - "${TAG}" <<'PY'
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pat = re.compile(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pat.search(changelog)
+          body = m.group(1).strip() if m else f"Release {tag}."
+          notes = f"## SpiderPro {tag}\n\n{body}\n"
+          pathlib.Path("/tmp/release_notes.md").write_text(notes, encoding="utf-8")
+          print(f"PREPARED_RELEASE_NOTES: {len(notes)} chars")
+          PY
+          gh release create "${TAG}" \
+            --title "SpiderPro ${TAG}" \
+            --notes-file /tmp/release_notes.md \
+            --latest
+
       - name: Upload release binaries and SHA-256 checksums to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           gh release upload "${TAG}" \
+            dist/crawler-monitor.zip \
             dist/worker-agent-linux-amd64 \
             dist/worker-agent-linux-amd64.sha256 \
             dist/worker-agent-linux-arm64 \

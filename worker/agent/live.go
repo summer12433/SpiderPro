@@ -31,7 +31,13 @@ func (j *Journal) appendLive(ctx context.Context, base *v2.TaskEnvelope, kind v2
 		if len(r.Data) > 0 && !r.Live {
 			return errors.New("WORKER_LIVE_STATE_INVALID")
 		}
-		seq, total := uint64(0), len(data)
+		streamName, _ := streamKindName(kind)
+		var seq, uncompacted uint64
+		total := int64(len(data))
+		if wm, ok := r.Compacted[streamName]; ok {
+			seq = wm.AckedCount
+			total += wm.AckedBytes
+		}
 		for _, d := range r.Data {
 			m, err := decodeJournalFrame(d.Wire)
 			if err != nil {
@@ -39,10 +45,11 @@ func (j *Journal) appendLive(ctx context.Context, base *v2.TaskEnvelope, kind v2
 			}
 			if m.GetDataBatch().Stream == kind {
 				seq++
-				total += d.Bytes
+				uncompacted++
+				total += int64(d.Bytes)
 			}
 		}
-		if total > maxLiveStreamBytes || seq >= maxLiveRecords/2 || len(r.Data) >= maxLiveRecords {
+		if total > j.maxLiveBytes() || seq >= j.maxLiveStreamChunks() || uncompacted >= maxLiveRecords/2 || len(r.Data) >= maxLiveRecords {
 			return errors.New("WORKER_LIVE_QUOTA")
 		}
 		var batch *v2.DataBatch

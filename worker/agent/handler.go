@@ -75,36 +75,65 @@ func (h JSONProcessHandler) HandleStreaming(ctx context.Context, m *v2.MasterTas
 }
 
 type liveCoalescer struct {
-	mu            sync.Mutex
-	emit          func(context.Context, v2.StreamKind, []byte) error
-	bufs          map[v2.StreamKind][]byte
-	lastFlush     map[v2.StreamKind]time.Time
-	seenFirst     map[v2.StreamKind]bool
-	emittedBytes  map[v2.StreamKind]int
-	emittedChunks map[v2.StreamKind]int
-	muted         map[v2.StreamKind]bool
-	flushBytes    int
-	flushWindow   time.Duration
-	maxBytes      int
-	maxChunks     int
+	mu              sync.Mutex
+	emit            func(context.Context, v2.StreamKind, []byte) error
+	bufs            map[v2.StreamKind][]byte
+	lastFlush       map[v2.StreamKind]time.Time
+	seenFirst       map[v2.StreamKind]bool
+	emittedBytes    map[v2.StreamKind]int64
+	emittedChunks   map[v2.StreamKind]uint64
+	muted           map[v2.StreamKind]bool
+	flushBytes      int
+	flushWindow     time.Duration
+	steadyWindow    time.Duration
+	steadyThreshold uint64
+	maxBytes        int64
+	maxChunks       uint64
 }
 
 var liveQuotaNotice = []byte("\n[SpiderPro] 实时日志输出达到单次流式上限，后续输出自动省略并继续执行直至任务正常结束\n")
 
 func newLiveCoalescer(emit func(context.Context, v2.StreamKind, []byte) error) *liveCoalescer {
 	return &liveCoalescer{
-		emit:          emit,
-		bufs:          map[v2.StreamKind][]byte{},
-		lastFlush:     map[v2.StreamKind]time.Time{},
-		seenFirst:     map[v2.StreamKind]bool{},
-		emittedBytes:  map[v2.StreamKind]int{},
-		emittedChunks: map[v2.StreamKind]int{},
-		muted:         map[v2.StreamKind]bool{},
-		flushBytes:    32 << 10,
-		flushWindow:   2000 * time.Millisecond,
-		maxBytes:      maxLiveStreamBytes - (128 << 10),
-		maxChunks:     maxLiveRecords/2 - 4,
+		emit:            emit,
+		bufs:            map[v2.StreamKind][]byte{},
+		lastFlush:       map[v2.StreamKind]time.Time{},
+		seenFirst:       map[v2.StreamKind]bool{},
+		emittedBytes:    map[v2.StreamKind]int64{},
+		emittedChunks:   map[v2.StreamKind]uint64{},
+		muted:           map[v2.StreamKind]bool{},
+		flushBytes:      32 << 10,
+		flushWindow:     2000 * time.Millisecond,
+		steadyWindow:    5000 * time.Millisecond,
+		steadyThreshold: 32,
+		maxBytes:        maxLiveStreamBytes - (128 << 10),
+		maxChunks:       maxLiveStreamRecords - 4,
 	}
+}
+
+func utf8SafeSplitLen(buf []byte, limit int) int {
+	if limit >= len(buf) || limit <= 4 {
+		if limit > len(buf) {
+			return len(buf)
+		}
+		return limit
+	}
+	// Avoid splitting a multi-byte UTF-8 sequence across adjacent chunks.
+	cut := limit
+	for back := 0; back < 4 && cut > 0 && (buf[cut]&0xc0) == 0x80; back++ {
+		cut--
+	}
+	if cut == 0 || (buf[cut]&0xc0) == 0x80 {
+		return limit
+	}
+	return cut
+}
+
+func (c *liveCoalescer) currentWindowLocked(kind v2.StreamKind) time.Duration {
+	if c.steadyWindow > 0 && c.emittedChunks[kind] >= c.steadyThreshold {
+		return c.steadyWindow
+	}
+	return c.flushWindow
 }
 
 func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKind) error {
@@ -120,12 +149,12 @@ func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKin
 	for len(buf) > 0 {
 		if c.emittedChunks[kind] >= c.maxChunks || c.emittedBytes[kind] >= c.maxBytes {
 			c.muted[kind] = true
-			if c.emittedChunks[kind] < maxLiveRecords/2-1 && c.emittedBytes[kind]+len(liveQuotaNotice) <= maxLiveStreamBytes {
+			if c.emittedChunks[kind] < maxLiveStreamRecords-1 && c.emittedBytes[kind]+int64(len(liveQuotaNotice)) <= maxLiveStreamBytes {
 				if err := c.emit(ctx, kind, liveQuotaNotice); err != nil {
 					return err
 				}
 				c.emittedChunks[kind]++
-				c.emittedBytes[kind] += len(liveQuotaNotice)
+				c.emittedBytes[kind] += int64(len(liveQuotaNotice))
 			}
 			break
 		}
@@ -134,8 +163,11 @@ func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKin
 			n = maxSpoolChunkBytes
 		}
 		remain := c.maxBytes - c.emittedBytes[kind]
-		if n > remain {
-			n = remain
+		if int64(n) > remain {
+			n = int(remain)
+		}
+		if n < len(buf) {
+			n = utf8SafeSplitLen(buf, n)
 		}
 		chunk := make([]byte, n)
 		copy(chunk, buf[:n])
@@ -144,7 +176,7 @@ func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKin
 			return err
 		}
 		c.emittedChunks[kind]++
-		c.emittedBytes[kind] += n
+		c.emittedBytes[kind] += int64(n)
 	}
 	c.lastFlush[kind] = time.Now()
 	c.seenFirst[kind] = true
@@ -161,7 +193,7 @@ func (c *liveCoalescer) write(ctx context.Context, kind v2.StreamKind, data []by
 		return nil
 	}
 	c.bufs[kind] = append(c.bufs[kind], data...)
-	if !c.seenFirst[kind] || len(c.bufs[kind]) >= c.flushBytes || time.Since(c.lastFlush[kind]) >= c.flushWindow {
+	if !c.seenFirst[kind] || len(c.bufs[kind]) >= c.flushBytes || time.Since(c.lastFlush[kind]) >= c.currentWindowLocked(kind) {
 		return c.emitChunkedLocked(ctx, kind)
 	}
 	return nil
@@ -339,7 +371,7 @@ func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskM
 		if !r.StartedAt.IsZero() {
 			out.Failure = v2.FailureKind_EXECUTION_FAILURE
 		}
-	case r.Success():
+	case r.Success() || (req.DropExcessOutput && r.Outcome == workerexec.OutcomeExited && r.ExitCodeValid && r.ExitCode == 0 && !r.CallbackFailed && !r.TimedOut && !r.Canceled):
 		out.Status = v2.TerminalStatus_SUCCEEDED
 	default:
 		out.Status = v2.TerminalStatus_FAILED
