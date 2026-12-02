@@ -23,6 +23,7 @@ UPSTREAM_IP = os.environ.get('SPIDERPRO_UPSTREAM_IP', '127.0.0.1')
 UPSTREAM_PORT = int(os.environ.get('SPIDERPRO_UPSTREAM_PORT', '18445'))
 UPSTREAM_NAME = os.environ.get('SPIDERPRO_UPSTREAM_SNI', 'manage.crawler.internal')
 CLIENT_SOCKET_TIMEOUT_SEC = float(os.environ.get('SPIDERPRO_UI_CLIENT_TIMEOUT_SEC', '60.0'))
+UPSTREAM_TIMEOUT_SEC = max(90.0, float(os.environ.get('SPIDERPRO_UPSTREAM_TIMEOUT_SEC', '300.0')))
 MAX_CONCURRENT_REQUESTS = max(16, int(os.environ.get('SPIDERPRO_UI_MAX_CONCURRENCY', '128')))
 MAX_UPSTREAM_RESPONSE_BYTES = max(16 * 1024**2, int(os.environ.get('SPIDERPRO_UI_MAX_RESPONSE_BYTES', str(64 * 1024**2))))
 
@@ -356,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r'tpsess_[A-Za-z0-9_-]{32,128}', sp_ses[0]):
                 return self.send_error_code(400)
             headers['Authorization'] = 'Bearer ' + sp_ses[0]
-        connection = Upstream(UPSTREAM_NAME, context=self.server.upstream_context, timeout=90)
+        connection = Upstream(UPSTREAM_NAME, context=self.server.upstream_context, timeout=UPSTREAM_TIMEOUT_SEC)
         try:
             connection.request(self.command, self.path, body=body, headers=headers)
             response = connection.getresponse()

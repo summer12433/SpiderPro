@@ -721,6 +721,93 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertIn(("linux-211-docker-py311", "/usr/local/bin/python3", None), created_profiles)
         self.assertIn(("linux-211-nodejs-v20", None, "/usr/bin/node"), created_profiles)
 
+    def test_disabled_unbound_system_env_deletable_and_compound_pip_spec_db_safe(self):
+        # 1. Active /usr/bin/python3 stays protected; disabled + 0 tasks is deletable; disabled + bound tasks stays protected
+        svc = object.__new__(ManagementService)
+        svc._is_local_master_worker = lambda wid: False
+        prot_active, _ = svc._evaluate_runtime_protection("linux-211", "/usr/bin/python3", None, 0, enabled=True)
+        self.assertTrue(prot_active)
+        prot_dis_unbound, _ = svc._evaluate_runtime_protection("linux-211", "/usr/bin/python3", None, 0, enabled=False)
+        self.assertFalse(prot_dis_unbound)
+        prot_dis_bound, reason_bound = svc._evaluate_runtime_protection("linux-211", "/root/miniconda3/bin/python", None, 4, enabled=False)
+        self.assertTrue(prot_dis_bound)
+        self.assertIn("4", reason_bound)
+
+        # 2. Deleting a disabled /usr/bin/python3 record succeeds as deregister-only without excluding /usr/bin/python3 or touching active profiles
+        excluded: list[str] = []
+        disabled_calls: list[str] = []
+        deleted_rows: list[str] = []
+        svc._compute_env_active_task_count = lambda pid: 0
+        svc.list_distributed_environments = lambda: {"environments": [
+            {"profile_id": "linux-211-py310", "worker_id": "linux-211", "python_path": "/usr/bin/python3", "enabled": False, "task_count": 0},
+        ]}
+        svc.list_environments = lambda limit=100, include_deleted=False: {"runtimes": [
+            {"profile_id": "linux-211-py310", "worker_id": "linux-211", "python_path": "/usr/bin/python3", "enabled": False},
+            {"profile_id": "linux-211-py311", "worker_id": "linux-211", "python_path": "/usr/bin/python3", "enabled": True},
+        ]}
+        svc._exclude_worker_runtime_path = lambda actor, wid, exe, *, key: excluded.append(exe)
+        svc.set_runtime_profile_state = lambda actor, pid, en, key: disabled_calls.append(f"{pid}:{en}")
+        svc._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "linux-211", "python_path": "/usr/bin/python3", "enabled": False}
+
+        class _AdmCur:
+            def execute(self, sql, params=None):
+                if "platform_env_admin_revisions" in sql and params:
+                    deleted_rows.append(str(params[1]))
+            def fetchone(self):
+                return None
+
+        @contextmanager
+        def adm_tx():
+            yield _AdmCur()
+
+        svc.transaction = adm_tx
+        res_del = svc._execute_true_runtime_uninstall(
+            "admin",
+            profile_id="linux-211-py310",
+            worker_id="linux-211",
+            python_path="/usr/bin/python3",
+            python_version="3.10.12",
+            enabled=False,
+            key="k-del-disabled-sys-1",
+        )
+        self.assertFalse(res_del["physical_removed"])
+        self.assertEqual(res_del["removed_profiles"], ["linux-211-py310"])
+        self.assertEqual(deleted_rows, ["linux-211-py310"])
+        self.assertEqual(excluded, [])
+
+        # 3. Compound PEP 440 pip version ranges normalize to DB-valid version_spec while preserving full spec for pip
+        self.assertEqual(ManagementService._normalize_db_pip_version_spec("0.15.0,<1"), "0.15.0")
+        self.assertEqual(ManagementService._normalize_db_pip_version_spec("1.9.3,<2,>=1.8"), "1.9.3")
+        self.assertEqual(ManagementService._normalize_db_pip_version_spec("2.32.3"), "2.32.3")
+        self.assertEqual(ManagementService._normalize_db_pip_version_spec("latest"), "latest")
+        self.assertRegex(ManagementService._normalize_db_pip_version_spec("0.15.0,<1"), r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+
+        pip_invoked: list[list[str]] = []
+        inserted_vers: list[tuple[str, str]] = []
+        svc3 = object.__new__(ManagementService)
+        svc3._default_mirror_url = lambda eco: "https://pypi.tuna.tsinghua.edu.cn/simple/"
+        svc3._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "linux-211", "python_path": "/data/envs/gf/bin/python"}
+        svc3._exec_runtime_package_op = lambda actor, rt, eco, argv, *, key: (pip_invoked.append(list(argv)) or {"executed": True, "execution_mode": "agent_realtime", "exit_code": 0, "output": "Successfully installed"})
+        svc3._cache_pop = lambda *a, **kw: None
+        svc3.list_runtime_packages = lambda pid: {"profile_id": pid, "packages": []}
+
+        class _PkgCur:
+            def execute(self, sql, params=None):
+                if "INSERT INTO crawler.platform_runtime_package_revisions" in sql and params:
+                    inserted_vers.append((str(params[2]), str(params[3])))
+            def fetchone(self):
+                return None
+
+        @contextmanager
+        def pkg_tx():
+            yield _PkgCur()
+
+        svc3.transaction = pkg_tx
+        svc3.install_runtime_package("admin", "gf-py311", "curl_cffi>=0.15.0,<1\nfeapder>=1.9.3,<2\n", key="k-pip-range-1")
+        self.assertIn("curl_cffi>=0.15.0,<1", pip_invoked[0])
+        self.assertIn("feapder>=1.9.3,<2", pip_invoked[0])
+        self.assertEqual(inserted_vers, [("curl_cffi", "0.15.0"), ("feapder", "1.9.3")])
+
 
 if __name__ == "__main__":
     unittest.main()

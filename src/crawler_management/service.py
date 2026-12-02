@@ -1134,7 +1134,12 @@ def create_managed_venv(payload):
         if not os.path.isfile(venv_py):
             return {"created": False, "reason": "VENV_CREATION_FAILED", "venv_dir": venv_dir}
         if packages:
-            subprocess.run([venv_py, "-m", "pip", "install", *packages], capture_output=True, text=True, timeout=180)
+            pypi_index = str((payload or {}).get("pypi_index_url") or "").strip()
+            pip_cmd = [venv_py, "-m", "pip", "install", "--no-cache-dir"]
+            if pypi_index:
+                pip_cmd.extend(["-i", pypi_index])
+            pip_cmd.extend(packages)
+            subprocess.run(pip_cmd, capture_output=True, text=True, timeout=180)
         v_out = subprocess.run([venv_py, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, timeout=15)
         meta = json.loads(v_out.stdout.strip()) if v_out.returncode == 0 and v_out.stdout.strip() else {}
         return {
@@ -10321,6 +10326,15 @@ if __name__ == "__main__":
     # ------------------------------------------------------------------
     _PIP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
     _PIP_VER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}(?:,(?:==|!=|>=|<=|~=|===|>|<)[A-Za-z0-9][A-Za-z0-9.*_+-]{0,31}){0,3}$")
+    _DB_PIP_VER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+
+    @classmethod
+    def _normalize_db_pip_version_spec(cls, version_spec: str) -> str:
+        raw = str(version_spec or "").strip()
+        if cls._DB_PIP_VER_RE.fullmatch(raw):
+            return raw
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._+-]{0,63})", raw)
+        return m.group(1) if m else "latest"
 
     def _probe_live_pip_packages(self, profile_id: str, rt: dict, *, node_ent_map: dict | None = None) -> list[dict]:
         import subprocess
@@ -10631,12 +10645,13 @@ if __name__ == "__main__":
                 sync_run_id = None
         with self.transaction() as cur:
             for idx, (pn, pv, _, _) in enumerate(parsed):
+                db_ver = self._normalize_db_pip_version_spec(pv)
                 sub_key = key_hash if idx == 0 else digest(f"{key}:{idx}".encode("utf-8"))
                 cur.execute("""INSERT INTO crawler.platform_runtime_package_revisions(
                         revision_id, profile_id, package_name, version_spec, action, sync_run_id,
                         actor_id, idempotency_key_sha256, request_sha256
                     ) VALUES (%s,%s,%s,%s,'INSTALL',%s,%s,%s,%s)""",
-                    (uuid4(), profile_id, pn, pv, sync_run_id, actor, sub_key, req_hash))
+                    (uuid4(), profile_id, pn, db_ver, sync_run_id, actor, sub_key, req_hash))
         self._cache_pop("_live_pkg_cache", "pip:" + profile_id)
         res = self.list_runtime_packages(profile_id)
         res["sync_run_id"] = str(sync_run_id) if sync_run_id else None
@@ -11236,6 +11251,7 @@ if __name__ == "__main__":
             else:
                 is_prot, prot_reason = self._evaluate_runtime_protection(
                     rt["worker_id"], rt.get("python_path"), rt.get("node_path"), task_cnt,
+                    enabled=bool(rt.get("enabled", True)),
                 )
             collabs = [
                 {"username": u["username"], "name": u["name"], "role": u["role"]}
@@ -11428,17 +11444,17 @@ if __name__ == "__main__":
                         else:
                             physical_provisioned = True
                     else:
-                        pip_list_req = [
-                            p.strip() for p in re.split(r"[\s,;]+", (pip_packages_spec or "").strip())
-                            if p.strip()
-                        ]
+                        # Create the isolated venv first without pre-installing packages;
+                        # install_runtime_package() below performs the single mirror-aware,
+                        # exit-code-checked, ledger-recorded pip install.
                         rem_mk = self._run_remote_agent_env_discovery(
                             actor, wid, key=f"{key[:84]}-mk-{idx}",
                             create_env_payload={
                                 "envs_dir": envs_base,
                                 "profile_id": pid,
                                 "python_version": resolved_py_ver,
-                                "packages": pip_list_req,
+                                "packages": [],
+                                "pypi_index_url": self._default_mirror_url("pypi"),
                             },
                         )
                         if isinstance(rem_mk, dict) and rem_mk.get("created"):
@@ -12745,6 +12761,7 @@ if __name__ == "__main__":
                 python_version=rt_target.get("python_version"),
                 node_path=rt_target.get("node_path"),
                 node_version=rt_target.get("node_version"),
+                enabled=bool(rt_target.get("enabled", True)),
                 key=key,
             )
         with self.transaction() as cur:
@@ -13044,7 +13061,10 @@ if __name__ == "__main__":
             k = (ir["worker_id"], ir["executable_path"])
             seen.add(k)
             t_cnt = int(rt_task_counts.get(cand_pid, 0))
-            is_prot, prot_reason = self._evaluate_runtime_protection(ir["worker_id"], ir["executable_path"], None, t_cnt)
+            is_prot, prot_reason = self._evaluate_runtime_protection(
+                ir["worker_id"], ir["executable_path"], None, t_cnt,
+                enabled=(str(ir.get("status") or "READY").upper() != "DISABLED"),
+            )
             items.append({
                 "version": ir["version_spec"],
                 "worker_id": ir["worker_id"],
@@ -13091,7 +13111,10 @@ if __name__ == "__main__":
                             prev_it["is_default"] = False
                 default_by_node.add(rt["worker_id"])
             t_cnt = int(rt_task_counts.get(rt["profile_id"], 0))
-            is_prot, prot_reason = self._evaluate_runtime_protection(rt["worker_id"], rt["python_path"], rt.get("node_path"), t_cnt)
+            is_prot, prot_reason = self._evaluate_runtime_protection(
+                rt["worker_id"], rt["python_path"], rt.get("node_path"), t_cnt,
+                enabled=bool(rt.get("enabled", True)),
+            )
             items.append({
                 "version": ver_str,
                 "worker_id": rt["worker_id"],
@@ -13807,6 +13830,7 @@ if __name__ == "__main__":
                 python_version=ver_part,
                 node_path=matched_rt_row.get("node_path") if matched_rt_row else None,
                 node_version=matched_rt_row.get("node_version") if matched_rt_row else None,
+                enabled=bool(matched_rt_row.get("enabled", True)) if matched_rt_row else True,
                 key=f"{key[:88]}-pdel",
             )
 
@@ -16357,6 +16381,7 @@ if __name__ == "__main__":
 
     def _evaluate_runtime_protection(
         self, worker_id: str, python_path: str | None, node_path: str | None, task_count: int = 0,
+        *, enabled: bool = True,
     ) -> tuple[bool, str]:
         target_p = str(python_path or node_path or "").strip()
         if not target_p:
@@ -16376,6 +16401,8 @@ if __name__ == "__main__":
                     return True, "平台主控服务自身正在使用该运行时，受保护不可删除"
             except Exception:
                 pass
+        if not enabled:
+            return False, ""
         if low_norm.startswith(("/usr/bin/", "/bin/", "/sbin/", "/usr/sbin/")):
             return True, "操作系统核心基础解释器 (/usr/bin)，受保护不可删除"
         if re.match(r"^[a-z]:/windows/", low_norm):
@@ -16436,6 +16463,7 @@ if __name__ == "__main__":
         profile_id: str, worker_id: str,
         python_path: str | None = None, python_version: str | None = None,
         node_path: str | None = None, node_version: str | None = None,
+        enabled: bool = True,
         key: str,
     ) -> dict:
         t_cnt = self._compute_env_active_task_count(profile_id)
@@ -16465,9 +16493,12 @@ if __name__ == "__main__":
                 "removed_profiles": [profile_id],
             }
 
-        is_prot, _ = self._evaluate_runtime_protection(worker_id, python_path, node_path, t_cnt)
+        is_prot, _ = self._evaluate_runtime_protection(worker_id, python_path, node_path, t_cnt, enabled=enabled)
         if is_prot:
             raise ManagementError("MANAGEMENT_ENVIRONMENT_PROTECTED", 409)
+        is_disabled_system_cleanup = (
+            (not enabled) and self._evaluate_runtime_protection(worker_id, python_path, node_path, 0, enabled=True)[0]
+        )
 
         other_paths = [
             (e.get("python_path") or e.get("node_path") or "")
@@ -16475,7 +16506,7 @@ if __name__ == "__main__":
             if e["worker_id"] == worker_id and e["profile_id"] != profile_id
             and self._norm_exec_key(worker_id, e.get("python_path") or e.get("node_path")) != self._norm_exec_key(worker_id, target_exe)
         ]
-        uninstall_root = self._resolve_safe_uninstall_root(target_exe, other_paths)
+        uninstall_root = None if is_disabled_system_cleanup else self._resolve_safe_uninstall_root(target_exe, other_paths)
         physical_removed = False
         uninstall_reason = ""
         is_managed_isolated = False
@@ -16534,6 +16565,8 @@ if __name__ == "__main__":
         matching_pids = {profile_id}
         for r in rts_all:
             if r["worker_id"] == worker_id and norm_targets:
+                if (not enabled) and r.get("enabled", True):
+                    continue
                 if (
                     self._norm_exec_key(worker_id, r.get("python_path")) in norm_targets
                     or self._norm_exec_key(worker_id, r.get("node_path")) in norm_targets
@@ -16571,7 +16604,17 @@ if __name__ == "__main__":
             except Exception:
                 pass
 
-        if target_exes:
+        has_remaining_active_same_exe = any(
+            r["worker_id"] == worker_id
+            and r["profile_id"] not in matching_pids
+            and r.get("enabled", True)
+            and (
+                self._norm_exec_key(worker_id, r.get("python_path")) in norm_targets
+                or self._norm_exec_key(worker_id, r.get("node_path")) in norm_targets
+            )
+            for r in rts_all
+        )
+        if target_exes and not is_disabled_system_cleanup and not has_remaining_active_same_exe:
             for ex_idx, exe_item in enumerate(target_exes):
                 self._exclude_worker_runtime_path(
                     actor, worker_id, exe_item, key=f"{key[:80]}-excl-{ex_idx}",
@@ -16662,18 +16705,42 @@ if __name__ == "__main__":
         except Exception:
             pass
         disabled_environments: list[str] = []
+        removed_unbound_environments: list[str] = []
         try:
             rts = self.list_environments(100, include_deleted=True).get("runtimes", [])
-            for rt in rts:
-                if rt.get("worker_id") == clean_wid and rt.get("enabled"):
-                    pid = str(rt.get("profile_id") or "")
-                    if not pid:
-                        continue
+            for idx_rt, rt in enumerate(rts):
+                if rt.get("worker_id") != clean_wid:
+                    continue
+                pid = str(rt.get("profile_id") or "")
+                if not pid:
+                    continue
+                if rt.get("enabled"):
                     try:
                         self.set_runtime_profile_state(
                             actor, pid, False, f"delwenv:{key[:28]}:{digest(pid.encode('utf-8'))[:12]}"[:128],
                         )
                         disabled_environments.append(pid)
+                    except Exception:
+                        pass
+                # Also deregister unbound legacy environments (0 tasks bound) so re-adding this worker_id
+                # never leaves behind stale disabled ghost rows; keep bound profiles visible as disabled
+                # until the operator rebinds those tasks.
+                try:
+                    t_cnt = int(self._compute_env_active_task_count(pid))
+                except Exception:
+                    t_cnt = -1
+                if t_cnt == 0:
+                    try:
+                        sub_kh = digest(f"delwenvrm:{key}:{idx_rt}:{pid}".encode("utf-8"))
+                        sub_rh = digest(f"env-adm:{pid}:DELETE::".encode("utf-8"))
+                        with self.transaction() as cur:
+                            cur.execute("""INSERT INTO crawler.platform_env_admin_revisions(
+                                    revision_id, profile_id, action, display_note, http_proxy, offline_filename, offline_sha256,
+                                    actor_id, idempotency_key_sha256, request_sha256
+                                ) VALUES (%s,%s,'DELETE','','','','',%s,%s,%s)
+                                ON CONFLICT (actor_id, idempotency_key_sha256) DO NOTHING""",
+                                (uuid4(), pid, actor, sub_kh, sub_rh))
+                        removed_unbound_environments.append(pid)
                     except Exception:
                         pass
         except Exception:
