@@ -192,6 +192,30 @@ with tempfile.TemporaryDirectory(prefix='spiderpro-accept-') as tmp:
             api('POST','/api/v1/ai/bots',{**bot,'webhook_url':'__CLEAR__'});api('POST','/api/v1/ai/bots',{**bot,'webhook_url':''})
             after=next(x for x in api('GET',ep)['bots'] if x['platform']=='wecom');gate(not after['webhook_configured'] and not after['webhook_url'],'webhook resurrected')
             report['settings_fresh_reads']=True
+            headline='Generated Docker worker one-command install and automatic dispatch'
+            wid='audit-docker-'+did
+            conf=api('POST','/api/v1/workers/join-tokens',{'worker_id':wid,'deploy_mode':'docker','os_family':'linux'})
+            gate(conf.get('mtls_ready') is True and conf.get('docker_agent_bundled') is True,'docker bootstrap bundle incomplete')
+            wdir=root/'docker-worker';wdir.mkdir(mode=0o700)
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(conf.pop('docker_bundle_base64'),validate=True))) as z:
+                gate(all(not k.startswith(('/', '\\')) and '..' not in Path(k).parts for k in z.namelist()),'unexpected Docker paths');z.extractall(wdir)
+            del conf
+            # Only a DNS mapping for the artificial CI hostname. All image, app, keys, entrypoints,
+            # volumes and actual installation commands are unchanged from the generated package.
+            service='spiderpro-worker-'+wid
+            (wdir/'ci-network.yml').write_text('services:\n  '+service+':\n    extra_hosts:\n      - '+host+':host-gateway\n')
+            dc=['compose','-p','accept-docker-'+did,'-f',str(wdir/'docker-compose.yml'),'-f',str(wdir/'ci-network.yml')]
+            try:
+                docker(*dc,'up','-d','--build',limit=520); env_d=wait(lambda:profile(wid),'Docker worker mTLS and executable runtime',120)
+                cid=docker(*dc,'ps','-q',service).decode().strip();image=docker('inspect','--format','{{.Image}}',cid).decode().strip()
+                docker('run','--rm','--entrypoint','python3',image,'-c',"from pathlib import Path;import re; p=Path('/app');assert not (p/'.env').exists() and not (p/'tls/worker-key.pem').exists();assert not re.search(rb'tpjoin_[a-zA-Z0-9_-]{20,}',(p/'worker_daemon.py').read_bytes())")
+                manual=api('POST','/api/v1/spiderpro/tasks',{'name':'audit-docker-manual','project_id':project,'env_id':env_d,'worker_id':wid,'node_strategy':'SPECIFIC','command':'python -u main.py','trigger_kind':'IMMEDIATE','timeout_sec':90})
+                new_id=manual['dispatched_run']['run_id']
+                term=wait(lambda:(lambda x:x if x.get('state') in terminal else None)(api('GET','/api/v1/runs/'+new_id)),'Docker worker task',120)
+                gate(term['state']=='SUCCEEDED' and term['worker_id']==wid and term['exit_code']==0,'Docker worker did not complete assigned task')
+                report.update(docker_worker_image_without_bootstrap_secrets=True,docker_worker_task=True)
+            finally:
+                subprocess.run(['docker',*dc,'down','-v','--remove-orphans'],capture_output=True,timeout=90)
         msg='PASS '+json.dumps(report,sort_keys=True,separators=(',',':'))
         step(msg)
         print('::notice title=Independent acceptance passed::'+msg,flush=True)
