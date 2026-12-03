@@ -718,36 +718,50 @@ def _provision_builtin_local_worker(
         _log(f"Issuing built-in local mTLS worker bundle ({local_worker_id})...")
         op_token = operator_token_file.read_text(encoding="utf-8").strip()
         tls_ctx = ssl.create_default_context(cafile=str(pki["ca_crt"]))
+        tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls_ctx.set_alpn_protocols(["http/1.1"])
         manage_sni = f"manage.{trust_domain}"
         body_bytes = json.dumps({
             "worker_id": local_worker_id,
             "deploy_mode": "linux_bin",
             "os_family": "linux",
-            "host_hint": f"{local_worker_id} (built-in master)",
+            "host_hint": local_worker_id,
             "description": "Quickstart built-in local mTLS worker",
         }).encode("utf-8")
-        conn = http.client.HTTPSConnection("127.0.0.1", INTERNAL_MGMT_HTTPS_PORT, context=tls_ctx, timeout=30)
-        raw_sock = socket.create_connection(("127.0.0.1", INTERNAL_MGMT_HTTPS_PORT), timeout=10)
-        conn.sock = tls_ctx.wrap_socket(raw_sock, server_hostname=manage_sni)
-        try:
-            conn.request(
-                "POST",
-                "/api/v1/workers/join-tokens",
-                body=body_bytes,
-                headers={
-                    "Host": manage_sni,
-                    "Authorization": f"Bearer {op_token}",
-                    "Content-Type": "application/json",
-                    "Idempotency-Key": f"quickstart-local-worker-{local_worker_id}",
-                },
-            )
-            resp = conn.getresponse()
-            resp_raw = resp.read()
-            if resp.status not in (200, 201):
-                raise RuntimeError(f"LOCAL_WORKER_JOIN_TOKEN_FAILED ({resp.status}): {resp_raw.decode('utf-8', 'replace')[:300]}")
-            bundle_meta = json.loads(resp_raw.decode("utf-8"))
-        finally:
-            conn.close()
+        bundle_meta: dict[str, Any] | None = None
+        last_join_err = "UNKNOWN"
+        for _ in range(25):
+            conn = http.client.HTTPSConnection("127.0.0.1", INTERNAL_MGMT_HTTPS_PORT, context=tls_ctx, timeout=30)
+            try:
+                raw_sock = socket.create_connection(("127.0.0.1", INTERNAL_MGMT_HTTPS_PORT), timeout=10)
+                conn.sock = tls_ctx.wrap_socket(raw_sock, server_hostname=manage_sni)
+                conn.request(
+                    "POST",
+                    "/api/v1/workers/join-tokens",
+                    body=body_bytes,
+                    headers={
+                        "Host": manage_sni,
+                        "Authorization": f"Bearer {op_token}",
+                        "Content-Type": "application/json",
+                        "Idempotency-Key": f"quickstart-local-worker-{local_worker_id}",
+                    },
+                )
+                resp = conn.getresponse()
+                resp_raw = resp.read()
+                if resp.status in (200, 201):
+                    bundle_meta = json.loads(resp_raw.decode("utf-8"))
+                    break
+                last_join_err = f"HTTP {resp.status}: {resp_raw.decode('utf-8', 'replace')[:300]}"
+            except Exception as exc:
+                last_join_err = f"{type(exc).__name__}: {exc}"
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            time.sleep(0.5)
+        if bundle_meta is None:
+            raise RuntimeError(f"LOCAL_WORKER_JOIN_TOKEN_FAILED ({last_join_err})")
         b64_zip = bundle_meta.get("linux_bundle_base64") or bundle_meta.get("docker_bundle_base64")
         if not b64_zip:
             raise RuntimeError("LOCAL_WORKER_BUNDLE_EMPTY")
@@ -972,24 +986,26 @@ def main() -> int:
             procs.append(("public-ui-proxy", p))
 
         if enable_local_worker:
-            if not _wait_tcp("127.0.0.1", INTERNAL_UI_PORT, timeout_sec=30.0):
-                raise RuntimeError("PUBLIC_UI_PROXY_STARTUP_TIMEOUT")
-            lw_spec = _provision_builtin_local_worker(
-                data_dir=data_dir,
-                pki=pki,
-                operator_token_file=configs["operator_token"],
-                edge_ip=edge_ip,
-                trust_domain=trust_domain,
-                local_worker_id=local_worker_id,
-            )
-            if lw_spec is not None:
-                lw_agent_bin, lw_cfg_path, lw_daemon_path = lw_spec
-                lw_env = dict(child_env)
-                lw_env["INSTALL_DIR"] = str(lw_daemon_path.parent)
-                lw_env["MANAGED_ENVS_DIR"] = str(lw_daemon_path.parent / "envs")
-                _log(f"Starting built-in local worker-agent ({local_worker_id})...")
-                procs.append(("local-worker-agent", subprocess.Popen([str(lw_agent_bin), "--config", str(lw_cfg_path)], env=lw_env, stdin=subprocess.DEVNULL)))
-                procs.append(("local-worker-daemon", subprocess.Popen([sys.executable, "-u", str(lw_daemon_path)], cwd=str(lw_daemon_path.parent), env=lw_env, stdin=subprocess.DEVNULL)))
+            try:
+                if _wait_tcp("127.0.0.1", INTERNAL_UI_PORT, timeout_sec=30.0):
+                    lw_spec = _provision_builtin_local_worker(
+                        data_dir=data_dir,
+                        pki=pki,
+                        operator_token_file=configs["operator_token"],
+                        edge_ip=edge_ip,
+                        trust_domain=trust_domain,
+                        local_worker_id=local_worker_id,
+                    )
+                    if lw_spec is not None:
+                        lw_agent_bin, lw_cfg_path, lw_daemon_path = lw_spec
+                        lw_env = dict(child_env)
+                        lw_env["INSTALL_DIR"] = str(lw_daemon_path.parent)
+                        lw_env["MANAGED_ENVS_DIR"] = str(lw_daemon_path.parent / "envs")
+                        _log(f"Starting built-in local worker-agent ({local_worker_id})...")
+                        procs.append(("local-worker-agent", subprocess.Popen([str(lw_agent_bin), "--config", str(lw_cfg_path)], env=lw_env, stdin=subprocess.DEVNULL)))
+                        procs.append(("local-worker-daemon", subprocess.Popen([sys.executable, "-u", str(lw_daemon_path)], cwd=str(lw_daemon_path.parent), env=lw_env, stdin=subprocess.DEVNULL)))
+            except Exception as lw_exc:
+                _log(f"WARN: built-in local worker skipped: {lw_exc}")
 
         _log("All SpiderPro Master services running.")
         while not shutting_down:

@@ -31,7 +31,7 @@
   "deploy/quickstart/Dockerfile": "5a33286d01eb3eb5c9a9fa264965024027fee1fa09df7ba227961c6f7398079c",
   "deploy/quickstart/README.md": "bd1e34a0360b51eccbe758e0103600d032facc0eb19f88ee4dba7cb4e15119d5",
   "deploy/quickstart/docker-compose.yml": "67fcc91a4e25f1a67eff42ca815dd87dbe372a258e116f316bce1d8a36340fa2",
-  "deploy/quickstart/entrypoint.py": "25d5e484db9ec41c4a0d3c6ccdaae9ef7fc8dcc77f54633b1fc49d5ee39cd65c",
+  "deploy/quickstart/entrypoint.py": "1d75e47534d723c8468465ef333f3a9fa0667d2786c7333cda73bf9575b57cd8",
   "deploy/quickstart/install-master.sh": "c1680b604a653a139f3fab6dd947ea9da397b940d3253aa7aaab4eab7556bc21",
   "deploy/resources/redis-health.sh": "2ae055e92667c00af3a1ccae32a1c0dad16329f628d1e0855660092a1729ebbd",
   "deploy/resources/redis.conf": "39df737e0f679e3a8a5421b2c0f669665299afb553c11147bb542cc192a51ad5",
