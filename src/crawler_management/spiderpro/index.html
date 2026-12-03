@@ -1745,9 +1745,9 @@ axios@1.7.7</textarea></label>
               <option value="15">保留 15 天</option>
               <option value="30">保留 30 天</option>
             </select>
-            <label class="tp-chk-row sp-switch-row"><input id="tp-log-autoclean-chk" type="checkbox" class="sp-ios-switch" checked><span>定时清理</span></label>
+            <label class="tp-chk-row sp-switch-row"><input id="tp-log-autoclean-chk" type="checkbox" class="sp-ios-switch" checked><span>按天数隐藏历史</span></label>
             <button id="tp-log-save-policy-btn" type="button" data-write="true" class="secondary-button">保存策略</button>
-            <button id="tp-log-clean-all-btn" type="button" data-write="true" class="danger-button">清理所有</button>
+            <button id="tp-log-clean-all-btn" type="button" data-write="true" class="danger-button">立即隐藏已结束日志</button>
             <button data-action="runs" class="secondary-button">刷新日志</button>
           </div>
         </div>
@@ -2643,27 +2643,28 @@ axios@1.7.7</textarea></label>
               <div class="sp-update-ver-row">
                 <span class="sp-rocket-orb" aria-hidden="true"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg></span>
                 <div>
-                  <strong id="sp-update-ver-hero" class="sp-ver-hero-num">v1.0.0</strong>
-                  <span class="tp-pill tp-pill-green">● 主控运行稳定</span>
+                  <small>当前主控管理端</small>
+                  <strong id="sp-update-ver-hero" class="sp-ver-hero-num">—</strong>
+                  <span class="tp-pill" id="tp-update-bundle-ver" title="上次安装的完整软件包；管理端热更新不会改变该版本，也不代表 Worker 版本。">完整安装包：读取中</span>
                 </div>
               </div>
-              <label class="tp-field-block sp-hidden-ver-row"><span>当前运行版本</span><input id="tp-update-cur-ver" type="text" value="v1.0.0" readonly></label>
-              <label class="tp-field-block"><span>GitHub 开源仓库 (owner/repo 或仓库 URL)</span><input id="tp-update-repo-input" type="text" placeholder="默认 summer12433/SpiderPro（支持 owner/repo 或完整 GitHub URL）"></label>
+              <label class="tp-field-block sp-hidden-ver-row"><span>管理端运行版本</span><input id="tp-update-cur-ver" type="text" value="" readonly></label>
+              <label class="tp-field-block"><span>GitHub 更新来源（仓库名或 URL，不是版本号）</span><input id="tp-update-repo-input" type="text" placeholder="留空使用已配置的仓库，未配置时使用官方仓库"></label>
               <div class="row-actions tp-row-wrap tp-aicfg-actions-row">
                 <button id="tp-check-update-btn" type="button" class="primary-button tp-dark-btn">🔍 检查 GitHub 更新</button>
-                <button id="tp-copy-update-cmd-btn" type="button" class="secondary-button">📋 复制升级命令</button>
+                <button id="tp-copy-update-cmd-btn" type="button" class="secondary-button" disabled>📋 复制升级命令</button>
               </div>
-              <span id="tp-check-update-status" class="inline-status" role="status">默认已指向 summer12433/SpiderPro，点击「检查 GitHub 更新」立即核验最新版本。</span>
+              <span id="tp-check-update-status" class="inline-status" role="status">检查只查询 GitHub 发布版本，不会安装或重启服务。</span>
             </div>
             <div id="tp-update-result-box" class="sp-glass-sub-island sp-update-right-island">
-              <div class="sp-sub-island-head"><strong>无损覆盖升级命令（主控服务器执行）</strong><span class="sp-mini-badge">零数据丢失</span></div>
-              <pre id="tp-update-cmd-preview" class="tp-update-cmd-preview">sudo bash /home/crawler-platform-master/deploy/scripts/upgrade-master.sh --repo summer12433/SpiderPro</pre>
+              <div class="sp-sub-island-head"><strong>整包升级命令（主控服务器执行）</strong><span class="sp-mini-badge">需手动执行</span></div>
+              <pre id="tp-update-cmd-preview" class="tp-update-cmd-preview">发现可用更新后显示命令</pre>
               <div class="sp-safeguard-3">
                 <div class="sp-safeguard-tile"><span class="sp-sg-ico">🗄</span><strong>PostgreSQL 数据无损保留</strong><small>升级前自动备份，仅前向执行新增迁移</small></div>
                 <div class="sp-safeguard-tile"><span class="sp-sg-ico">📦</span><strong>var/projects 与运行环境保留</strong><small>不覆盖已上传项目包、节点与密钥证书</small></div>
                 <div class="sp-safeguard-tile"><span class="sp-sg-ico">↩</span><strong>健康检查失败自动回滚</strong><small>服务异常自动切回原版，保障线上可用</small></div>
               </div>
-              <div id="tp-update-release-notes" class="tp-update-release-notes">💡 升级保障：升级脚本仅替换 <code>app/</code> 代码与前端静态资源并追加执行新 SQL 迁移，完整保留业务数据与证书。</div>
+              <div id="tp-update-release-notes" class="tp-update-release-notes" hidden></div>
             </div>
           </div>
         </article>
@@ -2703,8 +2704,8 @@ axios@1.7.7</textarea></label>
               <div class="tp-card-head">
                 <span class="sp-orb-ico sp-orb-amber" aria-hidden="true">🧾</span>
                 <div>
-                  <h3>任务日志保留与自动清理</h3>
-                  <p>运行实时日志请在「任务」页点开查看，此处统一管理历史日志留存天数与清理策略。</p>
+                  <h3>任务日志历史列表</h3>
+                  <p>保留天数仅影响已结束任务在历史列表中的显示。隐藏不释放磁盘、不删除原始记录；实时日志仍可在「任务」页查看。</p>
                 </div>
                 <span id="sp-maint-log-badge" class="sp-mini-badge">策略就绪</span>
               </div>
@@ -2924,7 +2925,7 @@ axios@1.7.7</textarea></label>
         <article id="tp-ai-bots-panel" class="panel tp-card sp-detail-shell">
           <div class="sp-bots-bento">
             <aside class="sp-bots-sidebar">
-              <div class="sp-sub-island-head"><strong>群聊与告警机器人通道</strong><span class="sp-mini-badge">3 平台</span></div>
+              <div class="sp-sub-island-head"><strong>群聊与告警通知通道</strong><span class="sp-mini-badge">4 通道</span></div>
               <div class="tp-segmented-tabs sp-bot-channel-stack">
                 <button id="tp-bot-tab-feishu" type="button" class="tp-seg-tab sp-bot-card-btn active">
                   <span class="sp-orb-ico sp-orb-cyan">飞</span>
@@ -2938,29 +2939,58 @@ axios@1.7.7</textarea></label>
                   <span class="sp-orb-ico sp-orb-emerald">企</span>
                   <span class="sp-bot-card-copy"><strong>企业微信机器人</strong><small id="sp-bot-badge-wecom">未启用</small></span>
                 </button>
+                <button id="tp-bot-tab-smtp" type="button" class="tp-seg-tab sp-bot-card-btn">
+                  <span class="sp-orb-ico sp-orb-indigo">邮</span>
+                  <span class="sp-bot-card-copy"><strong>SMTP 邮件告警</strong><small id="sp-bot-badge-smtp">未配置</small></span>
+                </button>
               </div>
-              <div class="sp-security-ribbon">🔒 生产安全边界：群机器人默认仅开放只读集群诊断与异常告警推送。</div>
+              <div class="sp-security-ribbon">🔒 生产安全边界：群机器人与邮件通道仅开放只读集群诊断与异常告警推送。</div>
             </aside>
             <div class="sp-glass-sub-island sp-bots-editor">
-              <div class="sp-bot-editor-head">
-                <div>
-                  <h3 id="sp-bot-active-title">飞书机器人配置</h3>
-                  <p>配置 Webhook、签名密钥与绑定大模型，联动集群异常告警与状态查询。</p>
+              <div id="tp-bot-im-pane">
+                <div class="sp-bot-editor-head">
+                  <div>
+                    <h3 id="sp-bot-active-title">飞书机器人配置</h3>
+                    <p>配置 Webhook、签名密钥与绑定大模型，联动集群异常告警与状态查询。</p>
+                  </div>
+                  <label class="tp-chk-row sp-switch-row"><input id="tp-bot-enabled" type="checkbox" class="sp-ios-switch"><span>启用当前平台机器人</span></label>
                 </div>
-                <label class="tp-chk-row sp-switch-row"><input id="tp-bot-enabled" type="checkbox" class="sp-ios-switch"><span>启用当前平台机器人</span></label>
+                <div class="form-grid sp-clean-form-2">
+                  <label>App ID / AgentId<input id="tp-bot-appid" type="text" placeholder="例如 cli_a6xxxxxxxx"></label>
+                  <label>App Secret (脱敏保存)<input id="tp-bot-secret" type="password" placeholder="留空保持已保存密钥"></label>
+                  <label class="span-2">群回调 / Webhook 地址<input id="tp-bot-webhook" type="url" autocomplete="off" aria-describedby="tp-bot-webhook-help" placeholder="https://…"><small id="tp-bot-webhook-help">清空已配置的地址并保存，即停止向该地址推送；不修改则保留。</small></label>
+                  <label>绑定对话模型<select id="tp-bot-model">
+                    <option value="deepseek">深度求索 DeepSeek</option>
+                    <option value="custom">自定义模型 (OpenAI 兼容)</option>
+                  </select></label>
+                </div>
+                <div class="row-actions sp-editor-foot">
+                  <span id="tp-bot-status" class="inline-status" role="status"></span>
+                  <button id="tp-bot-save-btn" type="button" data-write="true" class="primary-button tp-dark-btn">保存并应用机器人配置</button>
+                </div>
               </div>
-              <div class="form-grid sp-clean-form-2">
-                <label>App ID / AgentId<input id="tp-bot-appid" type="text" placeholder="例如 cli_a6xxxxxxxx"></label>
-                <label>App Secret (脱敏保存)<input id="tp-bot-secret" type="password" placeholder="留空保持已保存密钥"></label>
-                <label class="span-2">群回调 / Webhook 地址<input id="tp-bot-webhook" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."></label>
-                <label>绑定对话模型<select id="tp-bot-model">
-                  <option value="deepseek">深度求索 DeepSeek</option>
-                  <option value="custom">自定义模型 (OpenAI 兼容)</option>
-                </select></label>
-              </div>
-              <div class="row-actions sp-editor-foot">
-                <span id="tp-bot-status" class="inline-status" role="status"></span>
-                <button id="tp-bot-save-btn" type="button" data-write="true" class="primary-button tp-dark-btn">保存并应用机器人配置</button>
+              <div id="tp-bot-smtp-pane" hidden>
+                <div class="sp-bot-editor-head">
+                  <div>
+                    <h3>SMTP 邮件告警配置</h3>
+                    <p>配置企业邮箱或第三方 SMTP 发信服务器，用于接收节点离线与任务异常邮件通知。</p>
+                  </div>
+                  <label class="tp-chk-row sp-switch-row"><input id="tp-smtp-enabled" type="checkbox" class="sp-ios-switch"><span>启用 SMTP 邮件告警</span></label>
+                </div>
+                <div class="form-grid sp-clean-form-2">
+                  <label>SMTP 服务器地址<input id="tp-smtp-host" type="text" placeholder="例如 smtp.exmail.qq.com"></label>
+                  <label>SMTP 端口<input id="tp-smtp-port" type="number" min="1" max="65535" value="465"></label>
+                  <label>认证账号 (Username)<input id="tp-smtp-user" type="text" placeholder="例如 alert@company.com"></label>
+                  <label>认证密码 / 授权码 (脱敏保存)<input id="tp-smtp-pass" type="password" placeholder="同一服务器、端口、账号及 TLS 设置留空保留密码；变更请重新输入"></label>
+                  <label>发件人邮箱 (From)<input id="tp-smtp-from" type="email" placeholder="例如 alert@company.com"></label>
+                  <label>收件人邮箱 (多个逗号分隔)<input id="tp-smtp-to" type="text" placeholder="ops@company.com, dev@company.com"></label>
+                  <label class="tp-chk-row sp-switch-row"><input id="tp-smtp-tls" type="checkbox" class="sp-ios-switch" checked><span>启用 SSL / STARTTLS</span></label>
+                </div>
+                <div class="row-actions sp-editor-foot">
+                  <span id="tp-smtp-status" class="inline-status" role="status"></span>
+                  <button id="tp-smtp-test-btn" type="button" data-write="true" class="secondary-button">⚡ 发送测试邮件</button>
+                  <button id="tp-smtp-save-btn" type="button" data-write="true" class="primary-button tp-dark-btn">保存 SMTP 配置</button>
+                </div>
               </div>
             </div>
           </div>
@@ -3441,6 +3471,7 @@ axios@1.7.7</textarea></label>
     <button id="tp-erm-shell" type="button" class="tp-pop-item">&gt;_ 在环境中执行命令</button>
     <button id="tp-erm-logs" type="button" class="tp-pop-item">▤ 查看日志</button>
     <button id="tp-erm-pkgs" type="button" class="tp-pop-item">📦 编辑与依赖管理</button>
+    <button id="tp-erm-edit" type="button" class="tp-pop-item">⚙ 代理与离线包设置</button>
     <button id="tp-erm-sync" type="button" class="tp-pop-item">⇄ 同步到其他节点</button>
     <button id="tp-erm-collab" type="button" class="tp-pop-item">👥 协作者设置</button>
     <button id="tp-erm-delete" type="button" class="tp-pop-item tp-pop-danger">🗑 删除环境</button>

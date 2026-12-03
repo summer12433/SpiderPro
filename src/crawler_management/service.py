@@ -674,14 +674,14 @@ def _maybe_provision_worker_mtls_bundle(
 def _infer_os_from_hints(worker_id: str = "", *hints: str | None) -> str:
     for h in hints:
         low_h = str(h or "").strip().lower()
-        if low_h in ("windows", "win32", "nt"):
+        if low_h in ("windows", "win32", "win64", "nt"):
             return "windows"
         if low_h == "linux":
             return "linux"
         if re.match(r"^[a-z]:[\\/]", low_h) or "\\" in low_h:
             return "windows"
     combined = " ".join(str(x or "") for x in (worker_id, *hints)).lower()
-    if "win" in combined:
+    if re.search(r"(?:^|[-_.\s])(?:windows|win32|win64|win\d*|w2k\d*)(?:$|[-_.\s])", combined):
         return "windows"
     return "linux"
 
@@ -2191,7 +2191,7 @@ class ManagementService:
                             f"run-selfheal:{key[:34]}:{worker_id[:16]}:{p_sha_sh[:10]}"[:128],
                             86400,
                         )
-                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, timeout_sec=10.0)
+                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, max_wait_sec=10.0)
                     except Exception:
                         pass
                     with self.transaction() as cur:
@@ -2782,7 +2782,7 @@ class ManagementService:
                             f"run-selfheal:{key[:34]}:{worker_id[:16]}:{p_sha_sh[:10]}"[:128],
                             86400,
                         )
-                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, timeout_sec=10.0)
+                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, max_wait_sec=10.0)
                     except Exception:
                         pass
                     with self.transaction() as cur:
@@ -2912,14 +2912,14 @@ class ManagementService:
             except Exception:
                 task_strategy = "SPECIFIC"
                 task_max_concurrency = 1
-            if eff_worker_id not in t.worker_ids and task_strategy not in {"AUTO", "LINUX_POOL", "WINDOWS_POOL"}:
+            if eff_worker_id not in t.worker_ids and task_strategy not in {"AUTO", "ROUND_ROBIN", "LEAST_LOADED", "LINUX_POOL", "WINDOWS_POOL"}:
                 raise ManagementError("MANAGEMENT_TEMPLATE_WORKER_NOT_ALLOWED", 409)
             cur.execute("SELECT archive_sha256 FROM crawler.project_versions WHERE project_version_id=%s",
                         (t.project_version_id,))
             uploaded = cur.fetchone()
         if uploaded is None and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}@[0-9a-f]{64}", t.project_version_id):
             raise ManagementError("MANAGEMENT_PROJECT_VERSION_NOT_FOUND", 409)
-        if task_strategy in {"AUTO", "LINUX_POOL", "WINDOWS_POOL"}:
+        if task_strategy in {"AUTO", "ROUND_ROBIN", "LEAST_LOADED", "LINUX_POOL", "WINDOWS_POOL"}:
             # Runtime pool load-balancing & automatic offline failover: if pinned worker
             # is offline (or lacks receipt), pick the healthiest online worker in the pool.
             try:
@@ -3813,7 +3813,7 @@ class ManagementService:
                             f"run-selfheal:{key[:34]}:{worker_id[:16]}:{p_sha_sh[:10]}"[:128],
                             86400,
                         )
-                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, timeout_sec=10.0)
+                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, max_wait_sec=10.0)
                     except Exception:
                         pass
                     with self.transaction() as cur:
@@ -8459,6 +8459,7 @@ class ManagementService:
         self, actor: str, project_id: str, edits: list[dict], *,
         base_archive_sha256: str | None = None,
         deleted_paths: list[str] | None = None,
+        max_edits: int = 32,
         note: str, key: str,
     ):
         import io
@@ -8478,7 +8479,7 @@ class ManagementService:
         if (not isinstance(note, str) or not 1 <= len(note.strip()) <= 256
                 or any(ord(c) < 32 or ord(c) == 127 for c in note)):
             raise ManagementError("MANAGEMENT_PROJECT_REQUEST_INVALID")
-        if not isinstance(edits, list) or len(edits) > 32:
+        if not isinstance(edits, list) or len(edits) > max(1, int(max_edits)):
             raise ManagementError("MANAGEMENT_PROJECT_REQUEST_INVALID")
         raw_deletes = deleted_paths if deleted_paths is not None else []
         if not isinstance(raw_deletes, list) or len(raw_deletes) > 64:
@@ -8624,7 +8625,8 @@ class ManagementService:
         )
 
     def _wait_for_deployment_receipts(
-        self, worker_ids: set[str] | list[str], project_version_id: str, *, max_wait_sec: float | None = None,
+        self, worker_ids: set[str] | list[str], project_version_id: str, *,
+        max_wait_sec: float | None = None, timeout_sec: float | None = None,
     ) -> tuple[bool, set[str]]:
         """Wait boundedly for Worker INSTALLED receipts after issuing a deployment.
 
@@ -8636,7 +8638,8 @@ class ManagementService:
         if deps is None or not targets or not project_version_id or not hasattr(deps, "has_receipt"):
             return False, set()
         ready: set[str] = set()
-        wait_limit = float(getattr(self, "_DEPLOY_RECEIPT_WAIT_SEC", 20.0) if max_wait_sec is None else max_wait_sec)
+        eff_wait = max_wait_sec if max_wait_sec is not None else timeout_sec
+        wait_limit = float(getattr(self, "_DEPLOY_RECEIPT_WAIT_SEC", 20.0) if eff_wait is None else eff_wait)
         poll_sec = max(0.01, float(getattr(self, "_DEPLOY_RECEIPT_POLL_SEC", 0.5)))
         deadline = time.monotonic() + max(0.0, wait_limit)
         while True:
@@ -10983,6 +10986,17 @@ if __name__ == "__main__":
         py_path = str(rt.get("python_path") or "").strip()
         nd_path = str(rt.get("node_path") or "").strip()
         g_env = self._active_global_env_map()
+        secret_env_keys: set[str] = set()
+        try:
+            for ev_row in (self.list_global_env_vars().get("env_vars") or []):
+                if ev_row.get("is_secret") and ev_row.get("name"):
+                    secret_env_keys.add(str(ev_row["name"]))
+        except Exception:
+            pass
+        def _mask_shell_env_val(ek: str, ev: str) -> str:
+            if ek in secret_env_keys or any(s in ek.upper() for s in ("SECRET", "PASSWORD", "TOKEN", "KEY")):
+                return "••••••••"
+            return ev
         if self._is_local_master_worker(wid):
             if ecosystem == "pip":
                 if not py_path or not Path(py_path).is_file():
@@ -11754,9 +11768,7 @@ if __name__ == "__main__":
         if not inst:
             inst = "C:/CrawlerWorker" if is_win else "/opt/crawler-worker"
         inst_clean = inst.rstrip("/\\")
-        envs_dir = str(reported.get("envs_dir") or "").strip() or os.environ.get("SPIDERPRO_ENVS_DIR", "").strip() or (
-            f"{inst_clean}/envs" if is_win else "/opt/crawler-envs"
-        )
+        envs_dir = str(reported.get("envs_dir") or "").strip() or os.environ.get("SPIDERPRO_ENVS_DIR", "").strip() or f"{inst_clean}/envs"
         projects_dir = str(reported.get("projects_dir") or "").strip() or f"{inst_clean}/projects"
         return {"install_dir": inst, "envs_dir": envs_dir, "projects_dir": projects_dir}
 
@@ -11876,6 +11888,16 @@ if __name__ == "__main__":
                                     vp = subprocess.run([resolved_py_path, "-c", "import platform; print(platform.python_version())"], capture_output=True, text=True, timeout=10)
                                     if vp.returncode == 0 and vp.stdout.strip():
                                         resolved_py_ver = vp.stdout.strip()[:32]
+                                except Exception:
+                                    pass
+                                try:
+                                    repo_sdk = Path(__file__).resolve().parents[2] / "sdk"
+                                    sdk_dir = next((str(c) for c in (Path("/app/sdk"), repo_sdk) if (c / "spiderpro_telemetry.py").is_file()), "")
+                                    if sdk_dir:
+                                        sp_candidates = list((venv_dir / "lib").glob("python*/site-packages")) + [venv_dir / "Lib" / "site-packages"]
+                                        for sp_d in sp_candidates:
+                                            if sp_d.is_dir():
+                                                (sp_d / "spiderpro_sdk.pth").write_text(sdk_dir + "\n", encoding="utf-8")
                                 except Exception:
                                     pass
                         else:
@@ -12421,12 +12443,12 @@ if __name__ == "__main__":
             "    throw (\"worker-agent --check-config 失败 (rc=\" + $chkRc + \"): \" + $chkOut.Trim())\n"
             "  }\n"
             "  if ($enableInteractive) {\n"
-            "    Get-CimInstance Win32_Process -Filter \"Name='interactive-runner.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like \"*$dir*\" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+            "    Get-CimInstance Win32_Process -Filter \"Name='interactive-runner.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf(($dir.TrimEnd('\\') + '\\'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
             "    $rpId = Start-DetachedWorkerProcess -PyExe $py -WorkDir $dir -OutPath (Join-Path $dir 'logs\\interactive-runner.out.log') -ErrPath (Join-Path $dir 'logs\\interactive-runner.err.log') -Cmd @($runnerExe, '--config', $runnerCfgPath) -BreakawayViaWmi:$false\n"
             "    Start-Sleep -Seconds 1\n"
             "    if (-not (Get-Process -Id $rpId -ErrorAction SilentlyContinue)) { Write-Host '[WARN] interactive-runner 启动后退出，有头任务暂不可用' -ForegroundColor Yellow } else { Write-Host (\"[OK] 已启动 interactive-runner.exe (PID=\" + $rpId + \", Session=\" + $sessionId + \")\") -ForegroundColor Green }\n"
             "  }\n"
-            "  Get-CimInstance Win32_Process -Filter \"Name='worker-agent.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like \"*$dir*\" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+            "  Get-CimInstance Win32_Process -Filter \"Name='worker-agent.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf(($dir.TrimEnd('\\') + '\\'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
             "  $agentOut = Join-Path $dir 'logs\\worker-agent.out.log'\n"
             "  $agentErr = Join-Path $dir 'logs\\worker-agent.err.log'\n"
             "  $apId = Start-DetachedWorkerProcess -PyExe $py -WorkDir $dir -OutPath $agentOut -ErrPath $agentErr -Cmd @($agentExe, '--config', $cfgPath) -BreakawayViaWmi:$useWmiDetached\n"
@@ -12440,7 +12462,7 @@ if __name__ == "__main__":
             "  Write-Host '[WARN] 未内置 worker-agent.exe 或 mTLS 证书，当前仅启动环境探针模式（无法执行爬虫任务）。请先在 Master 运行 deploy/scripts/onboard_worker_node.py 签发 mTLS 证书。' -ForegroundColor Yellow\n"
             "}\n"
             "# 6. 启动轻量环境探针守护进程（-u 实时刷出日志，无控制台弹窗，且支持 WinRM/SSH 退出后常驻）\n"
-            "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like \"*$dir*worker_daemon.py*\" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+            "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf((Join-Path $dir 'worker_daemon.py'), [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
             "$outLog = Join-Path $dir 'worker_daemon.out.log'\n"
             "$errLog = Join-Path $dir 'worker_daemon.err.log'\n"
             "$dpId = Start-DetachedWorkerProcess -PyExe $py -WorkDir $dir -OutPath $outLog -ErrPath $errLog -Cmd @($py, '-u', (Join-Path $dir 'worker_daemon.py')) -BreakawayViaWmi:$useWmiDetached\n"
@@ -12482,8 +12504,8 @@ if __name__ == "__main__":
             "chcp 65001 >nul\r\n"
             "cd /d \"%~dp0\"\r\n"
             "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
-            "$dir = (Get-Location).Path; "
-            "Get-CimInstance Win32_Process | Where-Object { ($_.Name -in @('python.exe','worker-agent.exe','interactive-runner.exe')) -and ($_.CommandLine -like ('*' + $dir + '*')) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host ('Stopped ' + $_.Name + ' PID=' + $_.ProcessId) }"
+            "$dir = (Get-Location).Path.TrimEnd('\\') + '\\'; "
+            "Get-CimInstance Win32_Process | Where-Object { ($_.Name -in @('python.exe','worker-agent.exe','interactive-runner.exe')) -and $_.CommandLine -and ($_.CommandLine.IndexOf($dir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host ('Stopped ' + $_.Name + ' PID=' + $_.ProcessId) }"
             "\"\r\n"
             "pause\r\n"
         )
@@ -12629,7 +12651,14 @@ if __name__ == "__main__":
             "for pf in \"$DIR/state/worker-agent.pid\" \"$DIR/state/worker-daemon.pid\"; do\n"
             "  if [ -f \"$pf\" ]; then\n"
             "    pid=\"$(cat \"$pf\" 2>/dev/null || true)\"\n"
-            "    if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then kill \"$pid\" 2>/dev/null || true; fi\n"
+            "    if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then\n"
+            "      kill \"$pid\" 2>/dev/null || true\n"
+            "      for _ in $(seq 1 30); do\n"
+            "        kill -0 \"$pid\" 2>/dev/null || break\n"
+            "        sleep 0.5\n"
+            "      done\n"
+            "      kill -9 \"$pid\" 2>/dev/null || true\n"
+            "    fi\n"
             "    rm -f \"$pf\"\n"
             "  fi\n"
             "done\n"
@@ -13225,6 +13254,17 @@ if __name__ == "__main__":
         pip_pkgs = self.list_runtime_packages(profile_id).get("packages", [])
         npm_pkgs = self.list_runtime_npm_packages(profile_id).get("packages", [])
         g_env = self._active_global_env_map()
+        secret_env_keys: set[str] = set()
+        try:
+            for ev_row in (self.list_global_env_vars().get("env_vars") or []):
+                if ev_row.get("is_secret") and ev_row.get("name"):
+                    secret_env_keys.add(str(ev_row["name"]))
+        except Exception:
+            pass
+        def _mask_shell_env_val(ek: str, ev: str) -> str:
+            if ek in secret_env_keys or any(s in ek.upper() for s in ("SECRET", "PASSWORD", "TOKEN", "KEY")):
+                return "••••••••"
+            return ev
         exit_code = 0
         output_lines: list[str] = []
         executed_realtime = False
@@ -13290,8 +13330,7 @@ if __name__ == "__main__":
                     output_lines.append(f"WORKER_ID={wid}")
                     output_lines.append(f"VIRTUAL_ENV_PROFILE={profile_id}")
                     for ek, ev in sorted(g_env.items()):
-                        masked = "••••••••" if any(s in ek.upper() for s in ("SECRET", "PASSWORD", "TOKEN", "KEY")) else ev
-                        output_lines.append(f"{ek}={masked}")
+                        output_lines.append(f"{ek}={_mask_shell_env_val(ek, ev)}")
                     if remote_out:
                         output_lines.append(remote_out)
                 elif remote_out:
@@ -13318,8 +13357,7 @@ if __name__ == "__main__":
                 output_lines.append(f"WORKER_ID={wid}")
                 output_lines.append(f"VIRTUAL_ENV_PROFILE={profile_id}")
                 for ek, ev in sorted(g_env.items()):
-                    masked = "••••••••" if any(s in ek for s in ("SECRET", "PASSWORD", "TOKEN", "KEY")) else ev
-                    output_lines.append(f"{ek}={masked}")
+                    output_lines.append(f"{ek}={_mask_shell_env_val(ek, ev)}")
             else:
                 output_lines.append(clean_workdir or f"{wid}:/opt/crawler-envs/{profile_id}")
         final_out = "\n".join(output_lines).strip()[:16000]
@@ -13649,15 +13687,19 @@ if __name__ == "__main__":
                     )
                     if proc.returncode == 0:
                         pull_mode = "git_cloned"
+                        allowed_exts = (
+                            ".py", ".js", ".mjs", ".cjs", ".ts", ".json", ".yaml", ".yml",
+                            ".toml", ".ini", ".cfg", ".sql", ".csv", ".md", ".txt", ".sh", ".ps1",
+                        )
                         for root_p, dirs, fnames in os.walk(tmpd):
-                            dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+                            dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__" and d != "node_modules"]
                             for fn in fnames:
-                                if fn.startswith(".") or not fn.endswith((".py", ".js", ".json", ".yaml", ".yml", ".md", ".txt")):
+                                if fn.startswith(".") or not fn.endswith(allowed_exts):
                                     continue
                                 full_p = Path(root_p) / fn
                                 rel_p = full_p.relative_to(tmpd).as_posix()
-                                if full_p.stat().st_size <= 131072 and len(pulled_files) < 64:
-                                    pulled_files.append({"path": rel_p, "content_text": full_p.read_text("utf-8", errors="ignore") or "# empty\n"})
+                                if full_p.stat().st_size <= 262144 and len(pulled_files) < 256:
+                                    pulled_files.append({"path": rel_p, "content_text": full_p.read_text("utf-8", errors="ignore")})
                 except Exception:
                     pull_mode = "git_registered_scaffold"
             if not pulled_files:
@@ -13680,10 +13722,11 @@ if __name__ == "__main__":
             try:
                 pub = self.publish_project_version_from_edits(
                     actor, clean_pid, pulled_files,
+                    max_edits=256,
                     note=f"Git 仓库同步 ({clean_branch})", key=f"{key[:96]}-gpub",
                 )
             except ManagementError as merr:
-                if "EXISTS" in merr.code or merr.status_code == 409:
+                if "EXISTS" in merr.code or getattr(merr, "status", 400) == 409:
                     existing_vers = self.list_project_versions(clean_pid).get("versions", [])
                     pub = existing_vers[0] if existing_vers else {}
                 else:
@@ -14014,42 +14057,72 @@ if __name__ == "__main__":
         return {"triggered": True, "workflow_id": wf_id, "trace_id": trace_id, "result": triggered}
 
     # --- Task Log File Manager (#8) ---
-    def list_task_log_files(self, days: int = 30) -> dict:
+    def export_run_logs_text(self, run_id: str) -> dict:
+        run_obj = self.get_run(run_id)
+        attempt_id = str(run_obj.get("attempt_id") or "")
+        parts: list[str] = [
+            f"# SpiderPro Run Log Export | run_id={run_id} | worker={run_obj.get('worker_id')} | state={run_obj.get('state')} | created_at={run_obj.get('created_at')}"
+        ]
+        if attempt_id:
+            try:
+                with self.transaction() as cur:
+                    for stream_name in ("STDOUT", "STDERR"):
+                        cur.execute(
+                            """SELECT data FROM crawler.stream_records
+                               WHERE run_id=%s AND attempt_id=%s AND stream=%s
+                               ORDER BY seq ASC LIMIT 4096""",
+                            (run_id, attempt_id, stream_name),
+                        )
+                        rows = cur.fetchall() or []
+                        if rows:
+                            raw_bytes = b"".join(bytes(r["data"]) for r in rows if r.get("data") is not None)
+                            if len(raw_bytes) > 8 * 1024 * 1024:
+                                raw_bytes = raw_bytes[-(8 * 1024 * 1024):]
+                            decoded = raw_bytes.decode("utf-8", errors="replace").rstrip("\n")
+                            if decoded:
+                                parts.append(f"=== {stream_name} ===\n{decoded}")
+            except Exception:
+                pass
+        return {"run_id": str(run_id), "log_text": "\n\n".join(parts) + "\n"}
+
+    def list_task_log_files(self, days: int | None = None) -> dict:
         runs = self.list_runs(100)
         schedules = self.list_schedules(100).get("schedules", [])
+        run_to_sched, _ = self._resolve_runs_ownership(runs)
+        run_bytes_map: dict[str, int] = {}
         with self.transaction() as cur:
-            cur.execute("""SELECT retention_days, auto_clean_enabled, target_task, purged_before, recorded_at
-                FROM crawler.platform_log_cleanups ORDER BY recorded_at DESC LIMIT 20""")
-            cleanups = [dict(r) for r in cur.fetchall()]
-        latest_policy = cleanups[0] if cleanups else {"retention_days": 7, "auto_clean_enabled": True}
-        purged_all_cutoff = next((c["purged_before"] for c in cleanups if c["retention_days"] == 0 and not c["target_task"]), None)
-        # cleanups is newest-first; keep the newest cutoff per task instead of
-        # letting an older row overwrite it.
-        purged_by_task: dict[str, object] = {}
-        for c in cleanups:
-            if c["target_task"]:
-                purged_by_task.setdefault(c["target_task"], c["purged_before"])
-        def _ts_value(value):
-            try:
-                return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-            except Exception:
-                return None
+            # A positive global revision configures the window. All other
+            # revisions are manual visibility cutoffs; they never replace it.
+            cur.execute("""SELECT retention_days, auto_clean_enabled FROM crawler.platform_log_cleanups
+                WHERE target_task='' AND retention_days>0 ORDER BY recorded_at DESC, cleanup_id DESC LIMIT 1""")
+            policy = cur.fetchone() or {"retention_days": 7, "auto_clean_enabled": True}
+            cur.execute("""SELECT target_task, max(purged_before) AS cutoff FROM crawler.platform_log_cleanups
+                WHERE target_task<>'' OR retention_days=0 GROUP BY target_task""")
+            cutoffs = {r["target_task"]: r["cutoff"] for r in cur.fetchall()}
+            run_ids = [str(r["run_id"]) for r in runs if r.get("run_id")]
+            if run_ids:
+                cur.execute("""SELECT run_id::text AS rid, SUM(octet_length(data))::bigint AS total_bytes
+                    FROM crawler.stream_records WHERE run_id = ANY(%s::uuid[]) GROUP BY run_id""", (run_ids,))
+                run_bytes_map = {br["rid"]: br["total_bytes"] for br in cur.fetchall()}
+        windows = [int(policy["retention_days"])] if policy["auto_clean_enabled"] else []
+        if days is not None:  # Optional caller filter, separate from the saved policy.
+            windows.append(max(1, min(3650, int(days))))
+        window_start = datetime.now(timezone.utc) - timedelta(days=min(windows)) if windows else None
         sched_by_proj_wrk = {(str(s.get("project_version_id") or "").split("@")[0], s["worker_id"]): s["schedule_id"] for s in schedules}
         grouped: dict[str, dict] = {}
         for r in runs:
+            rid_str = str(r.get("run_id") or "")
             proj = str(r.get("project_version_id") or "").split("@")[0] or "ad-hoc"
             wid = r.get("worker_id") or "node"
-            t_name = sched_by_proj_wrk.get((proj, wid)) or f"{proj}_{wid}"
+            t_name = run_to_sched.get(rid_str) or sched_by_proj_wrk.get((proj, wid)) or f"{proj}_{wid}"
             ts = str(r.get("created_at") or "")
-            if purged_all_cutoff:
-                ts_dt, cutoff_dt = _ts_value(ts), _ts_value(purged_all_cutoff)
-                if (ts_dt and cutoff_dt and ts_dt <= cutoff_dt) or (not (ts_dt and cutoff_dt) and ts <= str(purged_all_cutoff)):
-                    continue
-            task_cutoff = purged_by_task.get(t_name)
-            if task_cutoff:
-                ts_dt, cutoff_dt = _ts_value(ts), _ts_value(task_cutoff)
-                if (ts_dt and cutoff_dt and ts_dt <= cutoff_dt) or (not (ts_dt and cutoff_dt) and ts <= str(task_cutoff)):
-                    continue
+            # PG enforces finished_at IS NOT NULL iff terminal. A running
+            # task can outlive the window and can finish after a manual hide.
+            finished = r.get("finished_at")
+            if finished is not None and any(
+                cutoff is not None and finished <= cutoff for cutoff in (window_start, cutoffs.get(""), cutoffs.get(t_name))
+            ):
+                continue
             if t_name not in grouped:
                 grouped[t_name] = {
                     "task_name": t_name,
@@ -14062,11 +14135,11 @@ if __name__ == "__main__":
                     "updated_at": ts,
                 }
             grouped[t_name]["run_count"] += 1
-            grouped[t_name]["estimated_bytes"] += 1840
+            grouped[t_name]["estimated_bytes"] += run_bytes_map.get(rid_str, 0)
         return {
             "log_files": list(grouped.values()),
-            "retention_days": int(latest_policy["retention_days"] or 7),
-            "auto_clean_enabled": bool(latest_policy["auto_clean_enabled"]),
+            "retention_days": int(policy["retention_days"]),
+            "auto_clean_enabled": bool(policy["auto_clean_enabled"]),
         }
 
     def cleanup_task_log_files(
@@ -14077,17 +14150,28 @@ if __name__ == "__main__":
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
-        clean_days = max(0, min(3650, int(retention_days)))
-        clean_target = (target_task or "").strip()[:128]
+        if (type(retention_days) is not int or not 0 <= retention_days <= 3650 or not isinstance(target_task, str)
+                or len(target_task) > 128 or (target_task and not target_task.strip())):
+            raise ManagementError("MANAGEMENT_REQUEST_INVALID")
+        clean_days = retention_days
+        clean_target = target_task.strip()
         key_hash = digest(key.encode())
         req_hash = digest(f"log-clean:{clean_days}:{auto_clean_enabled}:{clean_target}".encode("utf-8"))
         with self.transaction() as cur:
             cur.execute("""INSERT INTO crawler.platform_log_cleanups(
                     cleanup_id, retention_days, auto_clean_enabled, target_task,
                     actor_id, idempotency_key_sha256, request_sha256
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (actor_id,idempotency_key_sha256) DO NOTHING""",
                 (uuid4(), clean_days, bool(auto_clean_enabled), clean_target, actor, key_hash, req_hash))
-        return self.list_task_log_files(clean_days or 7)
+            if cur.rowcount == 0:
+                cur.execute("""SELECT request_sha256 FROM crawler.platform_log_cleanups
+                    WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+                if cur.fetchone()["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+            # Only append a policy or visibility cutoff. Raw logs are durable
+            # ACK evidence; neither updating policy nor hiding history deletes them.
+        return self.list_task_log_files()
 
     @staticmethod
     def _mask_webhook_url(url: str) -> str:
@@ -14170,7 +14254,8 @@ if __name__ == "__main__":
                 ORDER BY platform, recorded_at DESC, revision_id DESC""")
             for r in cur.fetchall():
                 if r["platform"] in bots:
-                    mp = r["model_provider"] if r["model_provider"] in {"deepseek", "custom"} else "deepseek"
+                    raw_mp = str(r["model_provider"] or "deepseek").lower()
+                    mp = "custom" if raw_mp in {"custom", "openai"} else "deepseek"
                     raw_wh = str(r["webhook_url"] or "").strip()
                     bots[r["platform"]] = {
                         "platform": r["platform"],
@@ -14209,12 +14294,21 @@ if __name__ == "__main__":
             clean_model = (model_name or "").strip()[:128]
             if action == "UPSERT" and (not clean_url.startswith(("http://", "https://")) or not clean_model):
                 raise ManagementError("MANAGEMENT_AI_CONFIG_INVALID")
+            prev_cust_key = ""
+            try:
+                prev_cust = self._latest_entity_map("notification_config").get("ai_custom_provider:custom")
+                if prev_cust and prev_cust.get("action") == "UPSERT":
+                    prev_cust_key = str((prev_cust.get("payload") or {}).get("api_key_secret") or "")
+            except Exception:
+                prev_cust_key = ""
+            in_ck = (api_key_secret or "").strip()
+            eff_ck = "" if action == "DELETE" else (prev_cust_key if (not in_ck or in_ck == "••••••••") else in_ck[:512])
             self.record_entity_lifecycle(
                 actor, "notification_config", "ai_custom_provider:custom", action,
                 {} if action == "DELETE" else {
                     "model_name": clean_model,
                     "base_url": clean_url,
-                    "api_key_secret": (api_key_secret or "")[:512],
+                    "api_key_secret": eff_ck,
                     "thinking_mode": bool(thinking_mode),
                 },
                 key=f"aicust:{key[:96]}"[:128],
@@ -14223,12 +14317,21 @@ if __name__ == "__main__":
         key_hash = digest(key.encode())
         req_hash = digest(f"ai-cfg:{provider}:{model_name}:{action}".encode("utf-8"))
         with self.transaction() as cur:
+            prev_ai_key = ""
+            if action == "UPSERT":
+                cur.execute("""SELECT api_key_secret FROM crawler.platform_ai_configs
+                    WHERE provider=%s AND action='UPSERT' ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (provider,))
+                prev_ai_row = cur.fetchone()
+                if prev_ai_row:
+                    prev_ai_key = str(prev_ai_row["api_key_secret"] or "")
+            in_ak = (api_key_secret or "").strip()
+            eff_ak = "" if action == "DELETE" else (prev_ai_key if (not in_ak or in_ak == "••••••••") else in_ak[:512])
             cur.execute("""INSERT INTO crawler.platform_ai_configs(
                     revision_id, provider, model_name, base_url, api_key_secret, thinking_mode, is_active,
                     action, actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)""",
                 (uuid4(), provider, (model_name or "deepseek-chat")[:128], (base_url or "https://api.deepseek.com")[:512],
-                 "" if action == "DELETE" else (api_key_secret or "")[:512], bool(thinking_mode), action, actor, key_hash, req_hash))
+                 eff_ak, bool(thinking_mode), action, actor, key_hash, req_hash))
         return self.get_ai_and_bot_settings()
 
     def save_bot_platform_config(
@@ -14244,7 +14347,13 @@ if __name__ == "__main__":
             cur.execute("""SELECT app_secret, webhook_url FROM crawler.platform_bot_configs
                 WHERE platform=%s ORDER BY recorded_at DESC LIMIT 1""", (platform,))
             prev = cur.fetchone()
-            eff_secret = (app_secret or (prev["app_secret"] if prev else ""))[:512]
+            in_sec = (app_secret or "").strip()
+            if in_sec == "__CLEAR__":
+                eff_secret = ""
+            elif not in_sec or in_sec == "••••••••":
+                eff_secret = (str(prev["app_secret"] or "") if prev else "")[:512]
+            else:
+                eff_secret = in_sec[:512]
             in_wh = (webhook_url or "").strip()
             prev_wh = str(prev["webhook_url"] or "").strip() if prev else ""
             if in_wh == "__CLEAR__":
@@ -14430,6 +14539,24 @@ if __name__ == "__main__":
             "updated_at": row["recorded_at"],
         }
 
+    @staticmethod
+    def resolve_smtp_password(previous: dict | None, new: dict, supplied: str) -> str:
+        if supplied and supplied != "••••••••":
+            return supplied[:512]
+        if not previous or not previous.get("smtp_password"):
+            return ""
+
+        def destination(cfg):
+            return (str(cfg.get("smtp_host") or "").strip().lower(), int(cfg.get("smtp_port") or 465),
+                    str(cfg.get("smtp_user") or "").strip(), bool(cfg.get("use_tls", True)))
+
+        if destination(new) != destination(previous):
+            if not str(new.get("smtp_user") or "").strip():  # intentionally anonymous destination
+                return ""
+            raise ManagementError("MANAGEMENT_SMTP_PASSWORD_REQUIRED", 400,
+                                  "服务器、端口、账号或 TLS 设置已变更，请重新输入 SMTP 密码。")
+        return str(previous["smtp_password"])[:512]
+
     def save_smtp_email_config(
         self, actor: str, enabled: bool, smtp_host: str, smtp_port: int,
         smtp_user: str, smtp_password: str, from_email: str, to_emails: str, use_tls: bool = True, *, key: str,
@@ -14437,16 +14564,18 @@ if __name__ == "__main__":
         key_hash = digest(key.encode())
         req_hash = digest(f"smtp:{enabled}:{smtp_host}:{smtp_port}:{from_email}".encode("utf-8"))
         with self.transaction() as cur:
-            cur.execute("""SELECT smtp_password FROM crawler.platform_smtp_configs
-                ORDER BY recorded_at DESC LIMIT 1""")
+            cur.execute("""SELECT smtp_host, smtp_port, smtp_user, smtp_password, use_tls FROM crawler.platform_smtp_configs
+                ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""")
             prev = cur.fetchone()
-            eff_pwd = (smtp_password if smtp_password and smtp_password != "••••••••" else (prev["smtp_password"] if prev else ""))[:512]
+            destination = {"smtp_host": (smtp_host or "").strip()[:256], "smtp_port": max(1, min(65535, int(smtp_port))),
+                           "smtp_user": (smtp_user or "").strip()[:256], "use_tls": bool(use_tls)}
+            eff_pwd = self.resolve_smtp_password(prev, destination, smtp_password)
             cur.execute("""INSERT INTO crawler.platform_smtp_configs(
                     revision_id, enabled, smtp_host, smtp_port, smtp_user, smtp_password,
                     from_email, to_emails, use_tls, actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (uuid4(), bool(enabled), (smtp_host or "").strip()[:256], max(1, min(65535, int(smtp_port))),
-                 (smtp_user or "").strip()[:256], eff_pwd, (from_email or "").strip()[:256],
+                (uuid4(), bool(enabled), destination["smtp_host"], destination["smtp_port"],
+                 destination["smtp_user"], eff_pwd, (from_email or "").strip()[:256],
                  (to_emails or "").strip()[:1024], bool(use_tls), actor, key_hash, req_hash))
         return self.get_smtp_email_config()
 
@@ -14616,12 +14745,15 @@ if __name__ == "__main__":
                     self.set_schedule_state(actor, sid_p, False, key=f"{key[:90]}-sdis{idx_s}"[:128])
                 except Exception:
                     pass
-            prev_tpl = str(prev_task_payload.get("template_id") or "").strip()
-            if prev_tpl:
-                try:
-                    self.set_template_catalog_state(actor, prev_tpl, False, "task deleted", key=f"{key[:90]}-tdis"[:128])
-                except Exception:
-                    pass
+            for idx_t, prev_tpl in enumerate({
+                str(prev_task_payload.get("template_id") or "").strip(),
+                str(prev_task_payload.get("backfill_template_id") or "").strip(),
+            }):
+                if prev_tpl:
+                    try:
+                        self.set_template_catalog_state(actor, prev_tpl, False, "task deleted", key=f"{key[:88]}-tdis{idx_t}"[:128])
+                    except Exception:
+                        pass
         elif entity_type == "node" and action == "DELETE":
             try:
                 self.set_worker_state(actor, clean_id, "DISABLED", "SpiderPro 节点管理移除", f"{key[:96]}-wdis")
@@ -14634,21 +14766,24 @@ if __name__ == "__main__":
         import shlex
         raw = (command or "python main.py").strip()
         try:
-            parts = shlex.split(raw)
+            if "\\" in raw:
+                parts = [tok.strip("\"'") for tok in shlex.split(raw, posix=False)]
+            else:
+                parts = shlex.split(raw)
         except ValueError:
             parts = raw.split()
         parts = [p for p in parts if p]
         if not parts:
             parts = ["python", "main.py"]
         # Drop leading interpreter token (python / python3 / node / absolute path to interpreter)
-        head_base = Path(parts[0]).name.lower()
+        head_base = Path(parts[0].replace("\\", "/")).name.lower()
         if head_base in {"python", "python3", "python.exe", "node", "node.exe"} or head_base.startswith("python3."):
             rest = parts[1:]
         else:
             rest = parts
         script_idx = next((i for i, p in enumerate(rest) if p.endswith((".py", ".js", ".mjs", ".cjs"))), -1)
         if script_idx >= 0:
-            script_candidate = rest[script_idx]
+            script_candidate = rest[script_idx].replace("\\", "/")
             script_args = rest[script_idx + 1:]
         else:
             script_candidate = "main.py"
@@ -14944,13 +15079,13 @@ if __name__ == "__main__":
         runtimes = self.list_environments(100).get("runtimes", [])
         env_worker = next((r["worker_id"] for r in runtimes if r["profile_id"] == preferred_env_id and r.get("enabled")), "")
 
-        def pick_best(pool: list[dict], fallback: str = def_wid) -> str:
+        def pick_best(pool: list[dict], fallback: str = def_wid, *, honor_env_pin: bool = False) -> str:
             mtls_ready = [w for w in pool if w.get("task_capable") or w.get("mtls_online")]
             online = mtls_ready or [w for w in pool if w.get("online") and w.get("connection_mode") != "portable_probe"] or [w for w in pool if w.get("online")]
-            candidates = online or pool
+            candidates = list(online or pool)
             if not candidates:
                 return fallback
-            if env_worker and any(w["worker_id"] == env_worker for w in candidates):
+            if honor_env_pin and env_worker and any(w["worker_id"] == env_worker for w in candidates):
                 return env_worker
             candidates.sort(key=lambda w: (
                 int(w.get("active_runs") or 0),
@@ -14959,18 +15094,27 @@ if __name__ == "__main__":
             ))
             return candidates[0]["worker_id"]
 
-        if token == "AUTO":
-            return pick_best(workers_ov), "AUTO"
-        if token == "MASTER":
+        upper_tok = token.upper()
+        if upper_tok == "AUTO":
+            return pick_best(workers_ov, honor_env_pin=True), "AUTO"
+        if upper_tok in {"LEAST_LOADED", "ROUND_ROBIN"}:
+            if upper_tok == "ROUND_ROBIN":
+                online_pool = [w for w in workers_ov if w.get("task_capable") or w.get("mtls_online")] or [w for w in workers_ov if w.get("online")] or workers_ov
+                if online_pool:
+                    rr_idx = int(getattr(self, "_rr_worker_cursor", 0))
+                    setattr(self, "_rr_worker_cursor", rr_idx + 1)
+                    return online_pool[rr_idx % len(online_pool)]["worker_id"], "ROUND_ROBIN"
+            return pick_best(workers_ov, honor_env_pin=False), upper_tok
+        if upper_tok == "MASTER":
             local_w = next((w["worker_id"] for w in workers_ov if w.get("is_local_master")), def_wid)
             return local_w, "MASTER"
-        if token == "LINUX_POOL":
-            linux_pool = [w for w in workers_ov if str(w.get("os") or "linux").lower() != "windows" and "win" not in w["worker_id"].lower()]
-            return pick_best(linux_pool, def_wid), "LINUX_POOL"
-        if token == "WINDOWS_POOL":
+        if upper_tok == "LINUX_POOL":
+            linux_pool = [w for w in workers_ov if _infer_os_from_hints(w["worker_id"], w.get("os")) != "windows"]
+            return pick_best(linux_pool, def_wid, honor_env_pin=False), "LINUX_POOL"
+        if upper_tok == "WINDOWS_POOL":
             win_pool = [w for w in workers_ov if _infer_os_from_hints(w["worker_id"], w.get("os")) == "windows"]
             win_fallback = win_pool[0]["worker_id"] if win_pool else def_wid
-            return pick_best(win_pool, win_fallback), "WINDOWS_POOL"
+            return pick_best(win_pool, win_fallback, honor_env_pin=False), "WINDOWS_POOL"
         return token, "SPECIFIC"
 
     def upsert_taskpyro_task(
@@ -15291,23 +15435,27 @@ if __name__ == "__main__":
             })
         return {"workflows": enriched, "step_runs": wf_body.get("step_runs", [])}
 
+    # This module is already covered by both the incremental payload's hash / rollback
+    # and full package deployments. It identifies the *running management build*, not
+    # whichever whole-package VERSION file an older installer left on disk. Release
+    # tests require this value to match the source archive's VERSION before shipment.
+    MANAGEMENT_BUILD_VERSION = "v1.0.21"
+
     @staticmethod
-    def _current_platform_version() -> str:
+    def _installed_bundle_version() -> str | None:
         here = Path(__file__).resolve()
         for cand in (
             here.parents[2] / "VERSION",
             here.parents[3] / "VERSION",
-            Path("/home/crawler-platform-master/VERSION"),
-            Path("/home/crawler-platform-master/app/VERSION"),
         ):
             try:
                 if cand.is_file():
                     v = cand.read_text(encoding="utf-8").strip()
-                    if v:
+                    if re.fullmatch(r"[vV]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", v):
                         return v
-            except Exception:
-                pass
-        return "v1.0.0"
+            except (OSError, UnicodeError):
+                continue
+        return None
 
     @staticmethod
     def _parse_semver_tuple(ver_str: str) -> tuple[int, ...]:
@@ -15412,7 +15560,9 @@ if __name__ == "__main__":
         return None
 
     def get_system_update_status(self) -> dict:
-        cur_ver = self._current_platform_version()
+        import shlex
+        cur_ver = self.MANAGEMENT_BUILD_VERSION
+        bundle_ver = self._installed_bundle_version()
         env_repo = self._normalize_github_repo(os.environ.get("SPIDERPRO_GITHUB_REPO", ""))
         rec = None
         try:
@@ -15421,13 +15571,25 @@ if __name__ == "__main__":
             rec = None
         pl = (rec.get("payload") or {}) if (rec and rec.get("action") == "UPSERT") else {}
         repo = self._normalize_github_repo(str(pl.get("github_repo") or "")) or env_repo or self.DEFAULT_GITHUB_REPO
-        latest_ver = str(pl.get("latest_version") or "").strip()
-        has_upd = bool(latest_ver and self._parse_semver_tuple(latest_ver) > self._parse_semver_tuple(cur_ver))
+        source = str(pl.get("source") or "")
+        # Older cache records substituted the local version when a repo had no tags.
+        latest_ver = "" if source == "github_empty" else str(pl.get("latest_version") or "").strip()
+        current_key = self._parse_semver_tuple(cur_ver)
+        latest_key = self._parse_semver_tuple(latest_ver)
+        if not latest_ver:
+            version_status = "no_releases" if source == "github_empty" else "unchecked"
+        elif latest_key > current_key:
+            version_status = "update_available"
+        elif latest_key < current_key:
+            version_status = "ahead"
+        else:
+            version_status = "up_to_date"
+        has_upd = version_status == "update_available"
         is_container = self._is_container_deployment()
         if is_container:
             cmd = "cd deploy/quickstart && git pull && docker compose up -d --build"
         else:
-            ver_arg = f" --version {latest_ver}" if (has_upd and latest_ver) else ""
+            ver_arg = f" --version {shlex.quote(latest_ver)}" if has_upd else ""
             here = Path(__file__).resolve()
             upg_script = "/home/crawler-platform-master/deploy/scripts/upgrade-master.sh"
             env_mroot = (os.environ.get("SPIDERPRO_MASTER_ROOT") or "").strip()
@@ -15444,9 +15606,11 @@ if __name__ == "__main__":
                 except OSError:
                     continue
             eff_repo = repo or self.DEFAULT_GITHUB_REPO
-            cmd = f"sudo bash {upg_script} --repo {eff_repo}{ver_arg}"
+            cmd = f"sudo bash {shlex.quote(upg_script)} --repo {shlex.quote(eff_repo)}{ver_arg}"
         return {
             "current_version": cur_ver,
+            "bundle_version": bundle_ver,
+            "version_status": version_status,
             "github_repo": repo,
             "latest_version": latest_ver or None,
             "has_update": has_upd,
@@ -15455,8 +15619,8 @@ if __name__ == "__main__":
             "release_notes": str(pl.get("release_notes") or ""),
             "checked_at": pl.get("checked_at"),
             "deploy_mode": "docker" if is_container else "systemd",
-            "source": str(pl.get("source") or ""),
-            "upgrade_command": cmd,
+            "source": source,
+            "upgrade_command": cmd if has_upd else "",
         }
 
     def check_github_system_update(self, actor: str, github_repo: str = "", *, key: str) -> dict:
@@ -15503,7 +15667,6 @@ if __name__ == "__main__":
                         release_url = f"https://github.com/{repo}/releases/tag/{latest_ver}"
                         source = "github_tags"
                     else:
-                        latest_ver = cur_status["current_version"]
                         release_notes = "该 GitHub 仓库暂未发布 Release / Tag。"
                         source = "github_empty"
                 except Exception:
@@ -15513,7 +15676,7 @@ if __name__ == "__main__":
         except Exception:
             api_failed = True
 
-        if api_failed or not latest_ver:
+        if api_failed or (not latest_ver and source != "github_empty"):
             fallback = self._fetch_github_latest_release_fallback(repo, user_agent)
             if fallback is None:
                 raise ManagementError("MANAGEMENT_UPDATE_CHECK_FAILED", 502)
@@ -15665,6 +15828,17 @@ if __name__ == "__main__":
             raise ManagementError("MANAGEMENT_SHELL_COMMAND_FORBIDDEN")
 
         g_env = self._active_global_env_map()
+        secret_env_keys: set[str] = set()
+        try:
+            for ev_row in (self.list_global_env_vars().get("env_vars") or []):
+                if ev_row.get("is_secret") and ev_row.get("name"):
+                    secret_env_keys.add(str(ev_row["name"]))
+        except Exception:
+            pass
+        def _mask_shell_env_val(ek: str, ev: str) -> str:
+            if ek in secret_env_keys or any(s in ek.upper() for s in ("SECRET", "PASSWORD", "TOKEN", "KEY")):
+                return "••••••••"
+            return ev
         custom_env_vars = {
             **g_env,
             **{str(k): str(v) for k, v in (env_overrides or {}).items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(k))},
@@ -16163,29 +16337,13 @@ if __name__ == "__main__":
         bot_map = {b.get("platform"): b for b in (self.get_ai_and_bot_settings().get("bots") or [])}
         hist_ent = self._latest_entity_map("notification_config").get("alert_history")
         events = list(((hist_ent or {}).get("payload") or {}).get("events") or [])
-        channels = [
-            {
-                "id": "dingtalk",
-                "name": "钉钉机器人 (Webhook / 加签)",
-                "configured": bool((bot_map.get("dingtalk") or {}).get("enabled") or (bot_map.get("dingtalk") or {}).get("webhook_url")),
-                "enabled": bool(notif["enabled"] and ((bot_map.get("dingtalk") or {}).get("enabled") or (bot_map.get("dingtalk") or {}).get("webhook_url"))),
-                "route": "/chat/bot",
-            },
-            {
-                "id": "feishu",
-                "name": "飞书自定义机器人",
-                "configured": bool((bot_map.get("feishu") or {}).get("enabled") or (bot_map.get("feishu") or {}).get("webhook_url")),
-                "enabled": bool(notif["enabled"] and ((bot_map.get("feishu") or {}).get("enabled") or (bot_map.get("feishu") or {}).get("webhook_url"))),
-                "route": "/chat/bot",
-            },
-            {
-                "id": "wecom",
-                "name": "企业微信群机器人",
-                "configured": bool((bot_map.get("wecom") or {}).get("enabled") or (bot_map.get("wecom") or {}).get("webhook_url")),
-                "enabled": bool(notif["enabled"] and ((bot_map.get("wecom") or {}).get("enabled") or (bot_map.get("wecom") or {}).get("webhook_url"))),
-                "route": "/chat/bot",
-            },
-        ]
+        channels = []
+        for platform, name in (("dingtalk", "钉钉机器人 (Webhook / 加签)"), ("feishu", "飞书自定义机器人"),
+                               ("wecom", "企业微信群机器人")):
+            bot = bot_map.get(platform) or {}
+            configured = bool(bot.get("webhook_configured") or bot.get("webhook_url"))
+            channels.append({"id": platform, "name": name, "configured": configured,
+                             "enabled": bool(notif["enabled"] and bot.get("enabled") and configured), "route": "/chat/bot"})
         return {
             "monitoring_enabled": bool(notif["enabled"] or node_chk.get("enabled")),
             "online_workers": sum(1 for w in workers if w.get("online")),

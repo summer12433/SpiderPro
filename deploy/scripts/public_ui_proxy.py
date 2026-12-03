@@ -23,7 +23,7 @@ UPSTREAM_IP = os.environ.get('SPIDERPRO_UPSTREAM_IP', '127.0.0.1')
 UPSTREAM_PORT = int(os.environ.get('SPIDERPRO_UPSTREAM_PORT', '18445'))
 UPSTREAM_NAME = os.environ.get('SPIDERPRO_UPSTREAM_SNI', 'manage.crawler.internal')
 CLIENT_SOCKET_TIMEOUT_SEC = float(os.environ.get('SPIDERPRO_UI_CLIENT_TIMEOUT_SEC', '60.0'))
-UPSTREAM_TIMEOUT_SEC = max(90.0, float(os.environ.get('SPIDERPRO_UPSTREAM_TIMEOUT_SEC', '300.0')))
+UPSTREAM_TIMEOUT_SEC = max(90.0, float(os.environ.get('SPIDERPRO_UPSTREAM_TIMEOUT_SEC', '660.0')))
 MAX_CONCURRENT_REQUESTS = max(16, int(os.environ.get('SPIDERPRO_UI_MAX_CONCURRENCY', '128')))
 MAX_UPSTREAM_RESPONSE_BYTES = max(16 * 1024**2, int(os.environ.get('SPIDERPRO_UI_MAX_RESPONSE_BYTES', str(64 * 1024**2))))
 
@@ -329,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             if read not in ('/spiderpro', '/spiderpro/app.js', '/spiderpro/app.css', '/spiderpro/redesign.css', '/healthz') and not re.fullmatch(r'/api/v1/[A-Za-z0-9_./@-]+', read):
                 return self.send_error_code(404)
         elif self.command == 'POST':
-            if not any(pattern.fullmatch(self.path) for pattern in POST_PATHS): return self.send_error_code(405)
+            if not any(pattern.fullmatch(read) for pattern in POST_PATHS): return self.send_error_code(405)
         else:
             return self.send_error_code(405)
         lengths = self.headers.get_all('Content-Length') or []

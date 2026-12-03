@@ -165,7 +165,24 @@ PY
   local PLAN_JSON MIG_COUNT TARGET_VER
   PLAN_JSON="$("$PYTHON_BIN" -I -B "$SRC_ROOT/migrate_database.py" --plan)"
   MIG_COUNT="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read()); print(len(d.get("revisions") or d.get("migrations") or []))' <<<"$PLAN_JSON")"
-  TARGET_VER="$(tr -d '\r\n' < "$SRC_ROOT/VERSION" 2>/dev/null || echo "$RESOLVED_TAG")"
+  # Identify the full artifact before touching services or files. Older packages
+  # have a VERSION but no embedded management-build marker; keep them installable.
+  TARGET_VER="$("$PYTHON_BIN" -I -B - "$SRC_ROOT" "$RESOLVED_TAG" <<'PY'
+from pathlib import Path
+import re, sys
+root, tag = Path(sys.argv[1]), sys.argv[2]
+version = (root / "VERSION").read_text(encoding="utf-8").strip()
+if not re.fullmatch(r"[vV]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version):
+    raise SystemExit("BUNDLE_VERSION_INVALID")
+if re.fullmatch(r"[vV]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag) and version != tag:
+    raise SystemExit("BUNDLE_VERSION_TAG_MISMATCH")
+module = (root / "src/crawler_management/service.py").read_text(encoding="utf-8")
+markers = re.findall(r'^    MANAGEMENT_BUILD_VERSION = "([^"\n]+)"\s*$', module, re.M)
+if markers and markers != [version]:
+    raise SystemExit("MANAGEMENT_BUILD_VERSION_MISMATCH")
+print(version)
+PY
+)"
   echo "[PREFLIGHT] 发布包校验通过: version=${TARGET_VER}, migrations_verified=${MIG_COUNT}"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then

@@ -132,7 +132,9 @@ class QuickstartBundleTests(unittest.TestCase):
                 # Build real project-cache if Go is installed, otherwise create a tiny .cmd shim.
                 if use_go:
                     res = subprocess.run(
-                        ["go", "build", "-o", str(helper_bin), "./worker/cmd/project-cache"],
+                        # A temporary config-test executable must also work in a
+                        # source archive or a checkout without readable VCS metadata.
+                        ["go", "build", "-buildvcs=false", "-o", str(helper_bin), "./worker/cmd/project-cache"],
                         cwd=REPO_ROOT, capture_output=True, text=True, timeout=120,
                     )
                     self.assertEqual(res.returncode, 0, res.stderr)

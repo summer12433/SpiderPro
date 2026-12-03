@@ -110,10 +110,20 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 	} else if !os.IsNotExist(err) {
 		return result, errors.New("WORKER_PROJECT_INSTALL_STORAGE_FAILED")
 	}
-	manifest, err := (ProjectDownloader{BaseURL: o.BaseURL, Client: o.Client, Timeout: o.Timeout,
-		StagingRoot: o.StagingRoot}).FetchAndPublish(ctx, o.Root, o.ProjectID, version, o.Digest)
-	if err != nil {
-		return result, err
+	var manifest project.Manifest
+	usedCached := false
+	if old, mapped := bindings[version]; mapped && old == o.Digest && o.ManifestSHA256 != "" {
+		if cached, rErr := project.Resolve(ctx, o.Root, o.Digest); rErr == nil && manifestDigest(cached) == o.ManifestSHA256 {
+			manifest = cached
+			usedCached = true
+		}
+	}
+	if !usedCached {
+		manifest, err = (ProjectDownloader{BaseURL: o.BaseURL, Client: o.Client, Timeout: o.Timeout,
+			StagingRoot: o.StagingRoot}).FetchAndPublish(ctx, o.Root, o.ProjectID, version, o.Digest)
+		if err != nil {
+			return result, err
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return result, err

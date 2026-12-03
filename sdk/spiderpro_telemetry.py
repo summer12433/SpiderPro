@@ -22,6 +22,7 @@ Usage:
 """
 from __future__ import annotations
 
+import atexit
 import json
 import sys
 import threading
@@ -46,6 +47,7 @@ class SpiderProReporter:
         self._auto_flush = auto_flush
         self._lock = threading.Lock()
         self._t0 = time.monotonic()
+        self._finished = False
         self.succeeded = 0
         self.empty_results = 0
         self.tech_failures = 0
@@ -54,6 +56,27 @@ class SpiderProReporter:
         self.stored_failed = 0
         self.bytes_total = 0
         self.retries = 0
+        if stream is None:
+            atexit.register(self._flush_on_exit)
+
+    def __enter__(self) -> "SpiderProReporter":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if not self._finished:
+            self.finish(ok=(exc_type is None))
+
+    def _flush_on_exit(self) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            has_work = (self.succeeded + self.empty_results + self.tech_failures + self.stored_total) > 0
+        if has_work:
+            try:
+                self.finish(ok=True)
+            except Exception:
+                pass
 
     def _emit_event(self, payload: dict[str, Any]) -> str:
         line = "SPIDERPRO-EVENT " + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -147,6 +170,7 @@ class SpiderProReporter:
     def finish(self, *, completed_batches: int = 1, total_batches: int = 1, ok: bool = True) -> str:
         elapsed = round(max(0.0, time.monotonic() - self._t0), 1)
         with self._lock:
+            self._finished = True
             processed = self.succeeded + self.empty_results + self.tech_failures
             failed_all = self.empty_results + self.tech_failures
             payload: dict[str, Any] = {

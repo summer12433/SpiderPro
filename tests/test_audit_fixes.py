@@ -1095,6 +1095,62 @@ class AuditFixesRegressionTests(unittest.TestCase):
             sh_txt = lzf.read("start_worker.sh").decode("utf-8")
             self.assertIn("Joined Master:", sh_txt)
 
+    def test_v1021_global_audit_backend_and_sdk_fixes(self):
+        import hashlib
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+        from crawler_management.service import _infer_os_from_hints
+
+        # 1) _infer_os_from_hints does not misclassify Linux worker names containing 'win' substring
+        self.assertEqual(_infer_os_from_hints("wind-crawler-01"), "linux")
+        self.assertEqual(_infer_os_from_hints("darwin-edge-02"), "linux")
+        self.assertEqual(_infer_os_from_hints("twins-node-03"), "linux")
+        self.assertEqual(_infer_os_from_hints("win-worker-01"), "windows")
+        self.assertEqual(_infer_os_from_hints("node-01", "windows"), "windows")
+
+        # 2) _parse_task_command preserves Windows backslash script paths
+        script, args = ManagementService._parse_task_command(r"python spiders\hotel_run.py --days 7")
+        self.assertEqual(script, "spiders/hotel_run.py")
+        self.assertEqual(args, ["--days", "7"])
+
+        # 3) _wait_for_deployment_receipts accepts both max_wait_sec and timeout_sec
+        svc = object.__new__(ManagementService)
+        svc.deployments = None
+        ok_a, _ = svc._wait_for_deployment_receipts({"worker-01"}, "proj@a", max_wait_sec=0.05)
+        ok_b, _ = svc._wait_for_deployment_receipts({"worker-01"}, "proj@a", timeout_sec=0.05)
+        self.assertFalse(ok_a)
+        self.assertFalse(ok_b)
+
+        # 4) BodyBounds xl_json allows >2 MiB wheel payloads on /environments/runtimes/{id}/admin
+        tok = "op-v1021-token-01234567890123456789"
+        svc.manage_env_admin_or_offline = lambda *a, **kw: {"profile_id": "env-a", "action": "OFFLINE_PKG", "offline_sha256": "0" * 64}
+        app = create_app(svc, (Credential("alice", "operator", hashlib.sha256(tok.encode()).hexdigest()),))
+        client = TestClient(app)
+        big_b64 = "A" * (3 * 1024 * 1024)
+        r_admin = client.post(
+            "/api/v1/environments/runtimes/env-a/admin",
+            headers={"Authorization": "Bearer " + tok, "Idempotency-Key": "k-xl-whl"},
+            json={"action": "OFFLINE_PKG", "offline_filename": "pkg-1.0.0-py3-none-any.whl", "offline_content_b64": big_b64},
+        )
+        self.assertEqual(r_admin.status_code, 200)
+
+        # 5) SpiderProReporter context manager emits start and summary(ok=False) on exception
+        import sys as _sys
+        sdk_dir = str(CODE / "sdk")
+        if sdk_dir not in _sys.path:
+            _sys.path.insert(0, sdk_dir)
+        from spiderpro_telemetry import SpiderProReporter
+
+        buf = io.StringIO()
+        with self.assertRaises(RuntimeError):
+            with SpiderProReporter(total_tasks=4, target_label="ctx-test", stream=buf) as rep:
+                rep.record_success("k1", items=3)
+                raise RuntimeError("boom")
+        out_txt = buf.getvalue()
+        self.assertIn('"event":"start"', out_txt)
+        self.assertIn('"event":"summary"', out_txt)
+        self.assertIn('"ok":false', out_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

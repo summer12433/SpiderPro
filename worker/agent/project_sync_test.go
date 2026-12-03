@@ -244,6 +244,20 @@ func TestProjectSynchronizerInstallsValidatedReceiptBoundPage(t *testing.T) {
 	if calls.polls.Load() != 1 || calls.archiveGets.Load() != 1 || calls.receipts.Load() != 1 {
 		t.Fatalf("request counts poll=%d archive=%d receipt=%d", calls.polls.Load(), calls.archiveGets.Load(), calls.receipts.Load())
 	}
+
+	// Renewed grant for an already mapped + integrity-verified version skips archive re-download
+	renewedEntry := entry
+	renewedEntry.GrantID = projectSyncGrantID(9)
+	renewedPage := projectSyncPage(installTestWorker, installTestCertificate, []pendingDeployment{renewedEntry})
+	renewSyncer, renewCalls, _ := syncWithInstallFixture(t, f, renewedPage, http.StatusOK)
+	installed2, err2 := renewSyncer.SyncOnce(context.Background())
+	if err2 != nil || installed2 != 1 {
+		t.Fatalf("renewed SyncOnce installed=%d err=%v", installed2, err2)
+	}
+	if renewCalls.polls.Load() != 1 || renewCalls.archiveGets.Load() != 0 || renewCalls.receipts.Load() != 1 {
+		t.Fatalf("renewed grant should skip archive GET: poll=%d archive=%d receipt=%d",
+			renewCalls.polls.Load(), renewCalls.archiveGets.Load(), renewCalls.receipts.Load())
+	}
 }
 
 func TestProjectSynchronizerManifestMismatchPublishesWithoutMapOrReceipt(t *testing.T) {

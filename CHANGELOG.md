@@ -2,6 +2,24 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.21] - 2026-12-03
+
+Task-card scrolling, notification configuration and trustworthy management-version reporting, plus fixes across the frontend, API, Go Worker and SDK.
+
+### Fixed & Improved
+- **Task Card Telemetry Slider Redesign (`src/crawler_management/spiderpro/{app.js,redesign.css}`)**:
+  - Separated `<progress>` bar directly beneath the progress title and moved `.tp-crawl-progress-stats` to the bottom of the card box with a comfortable `9px` rounded pill scrollbar, eliminating stacked-bar misclicks
+  - Added auto-shown `‹` / `›` one-click quick-slide stepper buttons (`.tp-stats-nav-bar`), wrapped pills inside `.tp-crawl-progress-stats-inner` with zero `mousedown` `preventDefault()` so native OS scrollbar dragging never conflicts with content grab-pan on any DPI scale, and added `requestAnimationFrame` inertial coasting + amplified wheel notches
+- **Frontend UI, Binary Encoding & Dark-Mode Fixes (`src/crawler_management/spiderpro/{index.html,app.js,redesign.css}`)**:
+  - Fixed `ReferenceError: tpTasksCache is not defined` in batch task pause/resume, removed the 64 KB truncation on offline `.whl`/`.tgz` uploads (supporting full multi-MB archives), switched multi-MB Worker ZIP downloads from `data:` URIs to `Blob` object URLs, and isolated Pro IDE Undo/Redo stacks & file renames per file with lazy file loading
+  - Added SMTP configuration, an independent delivery switch and test-message UI. Saved SMTP credentials are not reused across a change of authentication destination. Fixed dark-mode confirmation contrast, preserved semantic state colors, auto-dismissed warning toasts and debounced task/run search inputs
+  - Clearing a previously configured bot Webhook now removes the active address for WeCom, DingTalk or Feishu. Leaving the masked address untouched preserves it; changing another field or switching tabs no longer conflates keeping with deleting
+  - Maintenance reports the build of the running **management component**, the installed **full-bundle baseline** and the **last checked GitHub release** separately. A successful management-only hotfix no longer displays the old bundle version as the current management version; checking a release never installs it
+- **Backend, Go Worker, SDK & Proxy Hardening (`src/crawler_management/{api.py,service.py}`, `worker/agent/project_install.go`, `sdk/spiderpro_telemetry.py`, `deploy/**`)**:
+  - Raised `BodyBounds` to 32 MiB (`xl_json`) for offline wheels, multi-file IDE publishes, and debug bundles; fixed `_wait_for_deployment_receipts` `timeout_sec` keyword compatibility; skipped redundant mTLS archive re-downloads in Go `InstallProject` when cached digest/manifest already match
+  - Fixed Linux venv path fallback (`<install_dir>/envs`), injected `spiderpro_sdk.pth` into local `master-local` venvs, fixed `'win'` substring OS false positives (`wind-*`/`darwin-*`), preserved Windows backslashes in `_parse_task_command`, added `GET /api/v1/runs/{run_id}/logs/download`, masked `is_secret=True` keys in Web Shell `env`, and added `atexit` / context-manager flush to `SpiderProReporter`
+  - Log retention affects which finished task-log groups are shown in maintenance, not the immutable acknowledged stream records. Saving a policy or hiding history must not delete live logs or alter the durable ACK ledger
+
 ## [v1.0.20] - 2026-12-03
 
 ### Fixed & Improved

@@ -21,7 +21,8 @@
 - **全局环境变量 (`env-var`)**（`GET/POST /api/v1/settings/env-vars`、`POST /api/v1/settings/env-vars/{var_name}/delete`）：集中维护供受控任务/工作流引用的全局非敏感或加密配置项（变量名遵循 `[A-Z][A-Z0-9_]{0,63}` 规范），避免在几十个爬虫代码中硬编码重复参数。
 - **任务日志保留与自动清理**：配置日志保留天数并按需触发 `POST /api/v1/logs/cleanup`。
 - **LocalFS 存储水位与过期清理**：实时观测主控存储占用并触发 `POST /api/v1/files/purge-expired`。
-- **系统更新检查**（`GET /api/v1/settings/update-status`、`POST /api/v1/settings/check-update`）：检查当前部署版本与发布基线状态。
+- **系统维护 → 更新**：主数字是正在运行的主控管理端版本（`current_version`）；「完整安装包」是本机整包 `VERSION`（`bundle_version`，缺失时显示「未记录」）。管理端独立热更新不会改写完整包基线，两者不同不等于 Worker 已升级。
+- `GET /api/v1/settings/update-status` 只读本地构建及上次查询结果。仓库框填写 GitHub 更新来源，不填则沿用已配置来源或官方仓库。点击检查（`POST /api/v1/settings/check-update`）只查询并记录发布信息；仅存在比管理端更新的发布版时显示可复制命令，不自动安装。
 
 ---
 

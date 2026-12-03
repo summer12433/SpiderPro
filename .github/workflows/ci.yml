@@ -161,7 +161,9 @@ jobs:
           import json, sys
           d = json.loads(sys.argv[1])
           assert d["github_repo"] == "summer12433/SpiderPro", d
-          assert d["current_version"].startswith("v"), d
+          from pathlib import Path
+          build = Path("../../VERSION").read_text(encoding="utf-8").strip()
+          assert d["current_version"] == d["bundle_version"] == build, d
           assert d["latest_version"] and d["latest_version"].startswith("v"), d
           assert d["deploy_mode"] == "docker", d
           print("CHECK_OK: live GitHub update API verified:", d["github_repo"], d["current_version"], "->", d["latest_version"], "source=" + d.get("source", ""))

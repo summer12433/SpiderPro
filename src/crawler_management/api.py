@@ -24,7 +24,7 @@ from starlette.exceptions import HTTPException
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from .service import IDENTIFIER, ManagementError
+from .service import IDENTIFIER, ManagementError, ManagementService
 from .service import TASKPYRO_ALLOWED_PATHS
 from .projects import MAX_UPLOAD_BYTES, PROJECT_ID, SHA256
 
@@ -43,23 +43,30 @@ class BodyBounds:
         lengths = [v for k, v in headers if k.lower() == b"content-length"]
         upload = scope["method"] == "POST" and re.fullmatch(
             r"/api/v1/projects/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/versions", scope["path"])
-        large_json = scope["method"] == "POST" and re.fullmatch(
+        xl_json = scope["method"] == "POST" and re.fullmatch(
             r"/api/v1/(?:"
             r"projects/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/(?:versions/from-edits|debug-run)|"
+            r"environments/runtimes/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/admin"
+            r")",
+            scope["path"],
+        )
+        large_json = scope["method"] == "POST" and re.fullmatch(
+            r"/api/v1/(?:"
             r"projects/git-sync|"
-            r"environments/runtimes/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/(?:debug-code|admin|provision|shell)|"
+            r"environments/runtimes/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/(?:debug-code|provision|shell|packages|npm-packages)|"
             r"environments/distributed|"
             r"workers/[A-Za-z0-9._-]{1,128}/(?:probe-result|bootstrap-complete)|"
             r"templates/catalog|"
             r"workflows(?:/hooks/[A-Za-z0-9_-]{20,128})?|"
             r"ai/chat|"
             r"settings/env-vars|"
+            r"users(?:/[A-Za-z0-9._-]{1,64}/update)?|"
             r"files|"
-            r"(?:spiderpro|taskpyro)/(?:workflows/save|tasks|entities)"
+            r"(?:spiderpro|taskpyro)/(?:workflows/save|workflows/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/run|tasks|entities)"
             r")",
             scope["path"],
         )
-        cap = MAX_UPLOAD_BYTES if upload else (2 * 1024 * 1024 if large_json else 4096)
+        cap = MAX_UPLOAD_BYTES if (upload or xl_json) else (2 * 1024 * 1024 if large_json else 4096)
         code, status = None, 400
         if any(k.lower() == b"transfer-encoding" for k, _ in headers) or len(lengths) > 1 or len(scope.get("query_string", b"")) > 2048:
             code = "MANAGEMENT_REQUEST_INVALID"
@@ -90,7 +97,7 @@ class BodyBounds:
             # checked before routing can perform a side effect.
             body = bytearray()
             try:
-                with anyio.fail_after(15):
+                with anyio.fail_after(60 if xl_json else 15):
                     while True:
                         message = await receive()
                         if message["type"] == "http.disconnect":
@@ -793,9 +800,9 @@ class WorkflowWebhookPublicTriggerRequest(BaseModel):
 
 class LogCleanupRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    retention_days: int = 7
+    retention_days: int = Field(default=7, ge=0, le=3650)
     auto_clean_enabled: bool = True
-    target_task: str = ""
+    target_task: str = Field(default="", max_length=128)
 
 
 class AIProviderConfigRequest(BaseModel):
@@ -843,6 +850,17 @@ class SmtpEmailConfigRequest(BaseModel):
     from_email: str = ""
     to_emails: str = ""
     use_tls: bool = True
+
+
+class SmtpEmailTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    smtp_host: str = ""
+    smtp_port: int = Field(default=0, ge=0, le=65535)
+    smtp_user: str = ""
+    smtp_password: str = ""
+    from_email: str = ""
+    to_emails: str = ""
+    use_tls: bool | None = None
 
 
 class TaskPyroEntityLifecycleRequest(BaseModel):
@@ -1353,7 +1371,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     def upsert_global_env_var(
         body: GlobalEnvVarUpsertRequest, request: Request,
         idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
-        p: Credential = Depends(operator),
+        p: Credential = Depends(admin_principal),
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
@@ -1365,7 +1383,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     def delete_global_env_var(
         var_name: str, body: GlobalEnvVarDeleteRequest, request: Request,
         idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
-        p: Credential = Depends(operator),
+        p: Credential = Depends(admin_principal),
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
@@ -1518,7 +1536,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     def create_worker_join_token(
         body: WorkerJoinTokenIssueRequest, request: Request,
         idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
-        p: Credential = Depends(operator),
+        p: Credential = Depends(admin_principal),
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
@@ -1632,6 +1650,13 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                     except Exception:
                         pass
             res["deployed_workers"] = deployed_cnt
+        if res.get("project_version_id") and hasattr(service, "_auto_sync_project_tasks_version"):
+            try:
+                res["synced_tasks"] = service._auto_sync_project_tasks_version(
+                    p.actor_id, project_id, res["project_version_id"], key=f"{idempotency_key[:92]}-gpsync",
+                )
+            except Exception:
+                res["synced_tasks"] = 0
         return res
 
     @app.post("/api/v1/projects/{project_id}/git-pull")
@@ -1657,6 +1682,13 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                     except Exception:
                         pass
             res["deployed_workers"] = deployed_cnt
+        if res.get("project_version_id") and hasattr(service, "_auto_sync_project_tasks_version"):
+            try:
+                res["synced_tasks"] = service._auto_sync_project_tasks_version(
+                    p.actor_id, project_id, res["project_version_id"], key=f"{idempotency_key[:92]}-gpsync",
+                )
+            except Exception:
+                res["synced_tasks"] = 0
         return res
 
     @app.get("/api/v1/environments/python-versions")
@@ -1701,7 +1733,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         return service.trigger_workflow_by_webhook(hook_token, body.trace_id, body.node_inputs, key=idempotency_key)
 
     @app.get("/api/v1/logs/files")
-    def get_task_log_files(days: int = Query(default=30, ge=1, le=3650), p: Credential = Depends(principal)):
+    def get_task_log_files(days: int | None = Query(default=None, ge=1, le=3650), p: Credential = Depends(principal)):
         return service.list_task_log_files(days)
 
     @app.post("/api/v1/logs/cleanup")
@@ -1782,18 +1814,56 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         )
 
     @app.post("/api/v1/settings/email/test")
-    def test_email_smtp(body: EmptyMutationRequest, p: Credential = Depends(operator)):
+    def test_email_smtp(body: SmtpEmailTestRequest, p: Credential = Depends(operator)):
         import socket
-        cfg = service.get_smtp_email_config()
-        if not cfg.get("smtp_host"):
+        saved = service.get_smtp_email_config()
+        raw_saved = service._get_raw_smtp_config() if hasattr(service, "_get_raw_smtp_config") else None
+        merged = dict(raw_saved or saved or {})
+        if body.smtp_host.strip():
+            merged["smtp_host"] = body.smtp_host.strip()
+        if body.smtp_port > 0:
+            merged["smtp_port"] = int(body.smtp_port)
+        if body.smtp_user.strip():
+            merged["smtp_user"] = body.smtp_user.strip()
+        if body.from_email.strip():
+            merged["from_email"] = body.from_email.strip()
+        if body.to_emails.strip():
+            merged["to_emails"] = body.to_emails.strip()
+        if body.use_tls is not None:
+            merged["use_tls"] = bool(body.use_tls)
+        host = str(merged.get("smtp_host") or "").strip()
+        port = int(merged.get("smtp_port") or 465)
+        if not host:
             raise ManagementError("MANAGEMENT_SMTP_HOST_REQUIRED")
+        merged["smtp_password"] = ManagementService.resolve_smtp_password(raw_saved, merged, body.smtp_password)
+        if merged.get("from_email") and merged.get("to_emails") and hasattr(service, "_deliver_smtp_email"):
+            res = service._deliver_smtp_email(
+                merged,
+                "[SpiderPro] SMTP 邮件告警连通性测试",
+                f"这是一封来自 SpiderPro 分布式爬虫监控平台的测试邮件（操作人: {p.actor_id}）。",
+                timeout=8.0,
+            )
+            ok = bool(res.get("delivered"))
+            return {
+                "reachable": ok,
+                "delivered": ok,
+                "detail": "SMTP 测试邮件发送成功" if ok else f"SMTP 发送失败 ({res.get('detail') or 'unknown'})",
+                "smtp_host": host,
+                "smtp_port": port,
+            }
         reachable = False
         try:
-            with socket.create_connection((cfg["smtp_host"], int(cfg["smtp_port"] or 465)), timeout=3.0):
+            with socket.create_connection((host, port), timeout=4.0):
                 reachable = True
         except Exception:
             reachable = False
-        return {"reachable": reachable, "smtp_host": cfg["smtp_host"], "smtp_port": cfg["smtp_port"]}
+        return {
+            "reachable": reachable,
+            "delivered": False,
+            "detail": "SMTP 端口连通正常（填写发件人与收件人可实测发信）" if reachable else "SMTP 端口连接超时或被拒绝",
+            "smtp_host": host,
+            "smtp_port": port,
+        }
 
     # --- Unified SpiderPro CRUD Lifecycle Endpoints (with legacy /taskpyro aliases) ---
     @app.post("/api/v1/spiderpro/entities")
@@ -2806,7 +2876,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     def delete_worker(
         worker_id: str, body: EmptyMutationRequest, request: Request,
         idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
-        p: Credential = Depends(operator),
+        p: Credential = Depends(admin_principal),
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
@@ -2893,8 +2963,33 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
              tail: bool = Query(default=False),
              before: int | None = Query(default=None, ge=0, le=2**63-1),
              p: Credential = Depends(principal)):
+        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
+        if eff_tp != "admin" and p.allowed_projects and "*" not in p.allowed_projects:
+            getter = getattr(service, "get_run", None)
+            if callable(getter):
+                try:
+                    r_obj = getter(run_id)
+                except ManagementError:
+                    r_obj = None
+                if isinstance(r_obj, dict):
+                    proj_id = str(r_obj.get("project_version_id") or "").split("@", 1)[0]
+                    if proj_id:
+                        _check_project_scope(p, proj_id)
         if tail or before is not None:
             return service.logs(run_id, attempt_id, stream, after, limit, tail=tail, before=before)
         return service.logs(run_id, attempt_id, stream, after, limit)
+
+    @app.get("/api/v1/runs/{run_id}/logs/download")
+    def download_run_logs(run_id: str, p: Credential = Depends(principal)):
+        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
+        if eff_tp != "admin" and p.allowed_projects and "*" not in p.allowed_projects:
+            getter = getattr(service, "get_run", None)
+            if callable(getter):
+                r_obj = getter(run_id)
+                if isinstance(r_obj, dict):
+                    proj_id = str(r_obj.get("project_version_id") or "").split("@", 1)[0]
+                    if proj_id:
+                        _check_project_scope(p, proj_id)
+        return service.export_run_logs_text(run_id)
 
     return app

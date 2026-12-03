@@ -4,7 +4,9 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 import urllib.error
@@ -86,11 +88,60 @@ class SystemUpdateTests(unittest.TestCase):
             st = svc.get_system_update_status()
             self.assertEqual(st["github_repo"], "summer12433/SpiderPro")
             self.assertEqual(st["deploy_mode"], "systemd")
-            self.assertIn("upgrade-master.sh --repo summer12433/SpiderPro", st["upgrade_command"])
+            self.assertEqual(st["version_status"], "unchecked")
+            self.assertFalse(st["upgrade_command"])
         with mock.patch.dict(os.environ, {"SPIDERPRO_DEPLOY_MODE": "docker"}, clear=False):
+            svc.record_entity_lifecycle("admin", "notification_config", "system_update:config", "UPSERT",
+                                        {"latest_version": "v99.0.0"}, key="fixture")
             st_docker = svc.get_system_update_status()
             self.assertEqual(st_docker["deploy_mode"], "docker")
             self.assertIn("docker compose up -d --build", st_docker["upgrade_command"])
+
+    def test_hot_update_reports_loaded_management_build_separately_from_full_install(self):
+        svc = _MemoryUpdateService()
+        build = (CODE_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(ManagementService.MANAGEMENT_BUILD_VERSION, build, "release VERSION and running management build disagree")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "host"
+            app = root / "app"
+            app.mkdir(parents=True)
+            (app / "VERSION").write_text("v1.0.8\n", encoding="utf-8")
+            (root / "VERSION").write_text("v0.1.2", encoding="utf-8")
+            with mock.patch("crawler_management.service.__file__", str(app / "src/crawler_management/service.py")):
+                with mock.patch("urllib.request.urlopen", side_effect=AssertionError("status must not contact GitHub")):
+                    for tag, relation, available in (("v0.1.0", "ahead", False), (build, "up_to_date", False), ("v99.0.0", "update_available", True)):
+                        svc.record_entity_lifecycle("admin", "notification_config", "system_update:config", "UPSERT",
+                                                    {"latest_version": tag}, key="fixture")
+                        st = svc.get_system_update_status()
+                        self.assertEqual((st["current_version"], st["bundle_version"], st["latest_version"]), (build, "v1.0.8", tag))
+                        self.assertEqual((st["version_status"], st["has_update"], bool(st["upgrade_command"])), (relation, available, available))
+                (app / "VERSION").unlink()
+                self.assertEqual(svc.get_system_update_status()["bundle_version"], "v0.1.2")
+                (root / "VERSION").unlink()
+                st = svc.get_system_update_status()
+                self.assertIsNone(st["bundle_version"])
+                self.assertEqual(st["current_version"], build)
+
+    def test_empty_check_uses_configured_repo_and_does_not_invent_latest_version(self):
+        svc = _MemoryUpdateService()
+        svc.record_entity_lifecycle("admin", "notification_config", "system_update:config", "UPSERT",
+                                    {"github_repo": "demo/mirror", "latest_version": "v99.0.0"}, key="fixture")
+        def no_tags(req, timeout=12):
+            self.assertIn("/repos/demo/mirror/", req.full_url)
+            if req.full_url.endswith("releases/latest"):
+                raise urllib.error.HTTPError(req.full_url, 404, "no releases", hdrs=None, fp=None)
+            self.assertTrue(req.full_url.endswith("tags?per_page=1"))
+            return _FakeHTTPResponse(b"[]")
+        with mock.patch("urllib.request.urlopen", side_effect=no_tags):
+            st = svc.check_github_system_update("admin", "", key="blank")
+        self.assertEqual((st["github_repo"], st["version_status"]), ("demo/mirror", "no_releases"))
+        self.assertIsNone(st["latest_version"])
+        self.assertFalse(st["has_update"])
+        self.assertFalse(st["upgrade_command"])
+        # Legacy cache represented no tags by recording the then-current version.
+        svc.record_entity_lifecycle("admin", "notification_config", "system_update:config", "UPSERT",
+                                    {"source": "github_empty", "latest_version": "v99.0.0"}, key="fixture")
+        self.assertIsNone(svc.get_system_update_status()["latest_version"])
 
     def test_check_update_falls_back_to_releases_atom_when_api_rate_limited(self):
         svc = _MemoryUpdateService()
@@ -147,6 +198,29 @@ class SystemUpdateTests(unittest.TestCase):
             svc.check_github_system_update("admin", "https://not-github.example/foo/bar", key="k-bad")
         self.assertEqual(ctx.exception.code, "MANAGEMENT_UPDATE_REPO_NOT_CONFIGURED")
         self.assertEqual(ctx.exception.status, 400)
+
+    def test_upgrade_preflight_rejects_mislabeled_metadata_and_accepts_legacy_bundle(self):
+        script = (CODE_ROOT / "deploy/scripts/upgrade-master.sh").read_text(encoding="utf-8")
+        # Exercise the actual preflight used by the systemd shell wrapper on every OS.
+        checker = script.split("\"$SRC_ROOT\" \"$RESOLVED_TAG\" <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            impl = src / "src/crawler_management/service.py"
+            impl.parent.mkdir(parents=True)
+            version = ManagementService.MANAGEMENT_BUILD_VERSION
+            (src / "VERSION").write_text(version, encoding="utf-8")
+            def check(tag):
+                return subprocess.run([sys.executable, "-I", "-B", "-", str(src), tag], input=checker,
+                                      text=True, capture_output=True, timeout=15)
+            impl.write_text(f'class ManagementService:\n    MANAGEMENT_BUILD_VERSION = "{version}"\n', encoding="utf-8")
+            self.assertEqual(check(version).stdout.strip(), version)
+            self.assertIn("BUNDLE_VERSION_TAG_MISMATCH", check("v0.0.1").stderr)
+            impl.write_text('class ManagementService:\n    MANAGEMENT_BUILD_VERSION = "v0.0.1"\n', encoding="utf-8")
+            self.assertIn("MANAGEMENT_BUILD_VERSION_MISMATCH", check("latest").stderr)
+            impl.write_text("class ManagementService: pass", encoding="utf-8")
+            self.assertEqual(check(version).returncode, 0)
+            (src / "VERSION").write_text("garbage", encoding="utf-8")
+            self.assertIn("BUNDLE_VERSION_INVALID", check("latest").stderr)
 
     def test_upgrade_master_script_and_dockerfile_contract(self):
         script_path = CODE_ROOT / "deploy" / "scripts" / "upgrade-master.sh"

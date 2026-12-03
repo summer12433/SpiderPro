@@ -6349,6 +6349,27 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   border: 1px solid rgba(45, 212, 191, 0.28) !important;
   color: #6ee7b7 !important;
 }
+#app-shell:not(.light-theme) .state-pill.failed {
+  background: rgba(244, 63, 94, 0.16) !important;
+  border-color: rgba(251, 113, 133, 0.36) !important;
+  color: #fda4af !important;
+}
+#app-shell:not(.light-theme) .state-pill.active,
+#app-shell:not(.light-theme) .pill.tp-ai-status-unconfigured {
+  background: rgba(245, 158, 11, 0.16) !important;
+  border-color: rgba(251, 191, 36, 0.36) !important;
+  color: #fcd34d !important;
+}
+#app-shell:not(.light-theme) .state-pill.info {
+  background: rgba(56, 189, 248, 0.16) !important;
+  border-color: rgba(125, 211, 252, 0.34) !important;
+  color: #7dd3fc !important;
+}
+#app-shell:not(.light-theme) .state-pill.neutral {
+  background: rgba(148, 163, 184, 0.14) !important;
+  border-color: rgba(148, 163, 184, 0.28) !important;
+  color: #cbd5e1 !important;
+}
 #app-shell:not(.light-theme) #tp-python-versions-table code {
   background: rgba(255, 255, 255, 0.05) !important;
   border: 1px solid rgba(255, 255, 255, 0.10) !important;
@@ -7226,7 +7247,7 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   color: #fda4af !important;
 }
 #tp-confirm-modal {
-  z-index: 990 !important;
+  z-index: 3200 !important;
 }
 #tp-confirm-modal .tp-confirm-card {
   width: min(460px, calc(100vw - 32px));
@@ -7247,43 +7268,58 @@ input[type="checkbox"].sp-ios-switch:checked::after {
 #tp-confirm-modal .tp-confirm-foot {
   padding: 12px 22px 18px;
 }
+#app-shell:not(.light-theme) #tp-confirm-modal .tp-confirm-card,
 #app-shell.dark-theme #tp-confirm-modal .tp-confirm-card {
   background: rgba(17, 19, 24, 0.96) !important;
   border: 1px solid rgba(255, 255, 255, 0.14) !important;
   box-shadow: 0 28px 64px rgba(0, 0, 0, 0.62) !important;
 }
+#app-shell:not(.light-theme) #tp-confirm-modal .tp-confirm-msg,
 #app-shell.dark-theme #tp-confirm-modal .tp-confirm-msg {
   color: #e2e8f0 !important;
+}
+.toast:empty {
+  display: none !important;
+  border: 0 !important;
+  padding: 0 !important;
+}
+.toast.toast-warn {
+  background: #fffbeb !important;
+  border-color: #f59e0b !important;
+  color: #92400e !important;
+}
+#app-shell:not(.light-theme) .toast.toast-warn {
+  background: rgba(69, 26, 3, 0.94) !important;
+  border-color: rgba(245, 158, 11, 0.52) !important;
+  color: #fde68a !important;
 }
 
 /* Live Crawl Progress & Success/Failure Telemetry Strip on Task Cards */
 .tp-crawl-progress-box {
+  position: relative;
   width: 100%;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
   margin-top: 6px;
-  padding: 8px 11px;
+  padding: 8px 11px 7px;
   border-radius: 10px;
   border: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(248, 250, 252, 0.85);
+  background: rgba(248, 250, 252, 0.88);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 .tp-crawl-progress-box.is-idle {
   background: rgba(248, 250, 252, 0.55);
   border-style: dashed;
 }
 .tp-crawl-progress-head {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
-  min-width: 0;
-  font-size: 12px;
+  display: contents;
 }
 .tp-crawl-progress-title {
+  order: 1;
+  font-size: 12px;
   font-weight: 600;
   color: #0f172a;
   white-space: nowrap;
@@ -7293,44 +7329,106 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
 }
+.tp-crawl-progress-box.has-stats-overflow .tp-crawl-progress-title {
+  padding-right: 58px;
+}
 .tp-crawl-progress-title::-webkit-scrollbar {
   display: none;
 }
 .tp-crawl-progress-box.is-idle .tp-crawl-progress-title {
   color: #64748b;
 }
-.tp-crawl-progress-stats {
-  display: flex;
+.tp-stats-nav-bar {
+  position: absolute;
+  top: 6px;
+  right: 9px;
+  z-index: 3;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
+  gap: 3px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  border-radius: 999px;
+  padding: 1px 3px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
+.tp-stats-nav-bar[hidden] {
+  display: none !important;
+}
+.tp-stats-nav-btn {
+  appearance: none;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  width: 20px !important;
+  min-width: 20px !important;
+  height: 18px !important;
+  min-height: 18px !important;
+  padding: 0 !important;
+  border-radius: 999px !important;
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px !important;
+  font-weight: 700 !important;
+  line-height: 1 !important;
+  color: #2563eb !important;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+.tp-stats-nav-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.13) !important;
+  color: #1d4ed8 !important;
+}
+.tp-stats-nav-btn:disabled {
+  color: #cbd5e1 !important;
+  opacity: 0.55;
+  cursor: default;
+}
+.tp-crawl-progress-stats {
+  order: 3;
+  display: block;
+  width: 100%;
+  min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
   white-space: nowrap;
   font-size: 11.5px;
   font-weight: 600;
-  padding-bottom: 3px;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   touch-action: pan-x;
   user-select: none;
+}
+.tp-crawl-progress-stats-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 100%;
+  padding: 2px 2px 6px;
+  box-sizing: border-box;
   cursor: grab;
+  user-select: none;
 }
-@supports (-moz-appearance: none) {
-  .tp-crawl-progress-stats {
-    scrollbar-width: thin;
-    scrollbar-color: rgba(100, 116, 139, 0.34) transparent;
-  }
-}
+.tp-crawl-progress-stats.is-dragging .tp-crawl-progress-stats-inner,
 .tp-crawl-progress-stats.is-dragging {
   cursor: grabbing;
   user-select: none;
 }
+@supports (-moz-appearance: none) {
+  .tp-crawl-progress-stats {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.42) rgba(148, 163, 184, 0.12);
+  }
+}
+.tp-crawl-progress-stats-inner > span,
 .tp-crawl-progress-stats > span {
   flex-shrink: 0;
 }
 .tp-crawl-progress-stats::-webkit-scrollbar {
-  height: 5px;
+  height: 9px;
 }
 .tp-crawl-progress-stats::-webkit-scrollbar-button {
   display: none;
@@ -7338,18 +7436,19 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   height: 0;
 }
 .tp-crawl-progress-stats::-webkit-scrollbar-track {
-  background: rgba(148, 163, 184, 0.12);
+  background: rgba(148, 163, 184, 0.16);
   border-radius: 999px;
 }
 .tp-crawl-progress-stats::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.36);
+  background: rgba(100, 116, 139, 0.46);
   border-radius: 999px;
+  min-width: 44px;
 }
 .tp-crawl-progress-stats:hover::-webkit-scrollbar-thumb {
-  background: rgba(59, 130, 246, 0.62);
+  background: rgba(37, 99, 235, 0.68);
 }
 .tp-crawl-progress-stats::-webkit-scrollbar-thumb:active {
-  background: rgba(37, 99, 235, 0.85);
+  background: rgba(29, 78, 216, 0.90);
 }
 .tp-crawl-progress-box.is-idle .tp-crawl-progress-stats {
   color: #94a3b8;
@@ -7377,8 +7476,9 @@ input[type="checkbox"].sp-ios-switch:checked::after {
 .tp-crawl-progress-stats .tp-stat-store { color: #2563eb; }
 .tp-crawl-progress-stats .tp-stat-retry { color: #d97706; }
 .tp-crawl-progress-bar {
+  order: 2;
   width: 100%;
-  height: 7px;
+  height: 6px;
   border: 0;
   border-radius: 999px;
   overflow: hidden;
@@ -7422,22 +7522,36 @@ input[type="checkbox"].sp-ios-switch:checked::after {
 #app-shell:not(.light-theme) .tp-crawl-progress-box.is-idle .tp-crawl-progress-stats {
   color: #71717a;
 }
+#app-shell:not(.light-theme) .tp-stats-nav-bar {
+  background: rgba(15, 23, 42, 0.88);
+  border-color: rgba(148, 163, 184, 0.24);
+}
+#app-shell:not(.light-theme) .tp-stats-nav-btn {
+  color: #2dd4bf !important;
+}
+#app-shell:not(.light-theme) .tp-stats-nav-btn:hover:not(:disabled) {
+  background: rgba(45, 212, 191, 0.16) !important;
+  color: #5eead4 !important;
+}
+#app-shell:not(.light-theme) .tp-stats-nav-btn:disabled {
+  color: #475569 !important;
+}
 @supports (-moz-appearance: none) {
   #app-shell:not(.light-theme) .tp-crawl-progress-stats {
-    scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+    scrollbar-color: rgba(255, 255, 255, 0.30) rgba(255, 255, 255, 0.06);
   }
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-stats::-webkit-scrollbar-track {
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.08);
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-stats::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.26);
+  background: rgba(255, 255, 255, 0.32);
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-stats:hover::-webkit-scrollbar-thumb {
-  background: rgba(45, 212, 191, 0.62);
+  background: rgba(45, 212, 191, 0.68);
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-stats::-webkit-scrollbar-thumb:active {
-  background: rgba(45, 212, 191, 0.85);
+  background: rgba(45, 212, 191, 0.90);
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-bar,
 #app-shell:not(.light-theme) .tp-crawl-progress-bar::-webkit-progress-bar {
@@ -7870,4 +7984,34 @@ main > .page {
   color: #34d399 !important;
   background: rgba(52, 211, 153, 0.14);
   border-color: rgba(52, 211, 153, 0.32);
+}
+#app-shell:not(.light-theme) #tp-daily-trend-chart line {
+  stroke: rgba(148, 163, 184, 0.18) !important;
+}
+#app-shell:not(.light-theme) #tp-daily-trend-chart text {
+  fill: #94a3b8 !important;
+}
+#app-shell:not(.light-theme) #tp-daily-trend-chart .tp-daily-empty-bar {
+  fill: rgba(148, 163, 184, 0.24) !important;
+}
+#app-shell:not(.light-theme) #tp-wfc-edges-svg path {
+  stroke: #94a3b8 !important;
+}
+#app-shell:not(.light-theme) #tp-wfc-edges-svg circle {
+  fill: #38bdf8 !important;
+}
+@media (max-width: 980px) {
+  #sp-island-bar .nav-list {
+    overflow-x: auto !important;
+    scrollbar-width: none;
+  }
+  #sp-island-bar .nav-list::-webkit-scrollbar {
+    display: none;
+  }
+  #sp-island-bar #sp-top-cluster-pill {
+    display: none !important;
+  }
+  #tp-pro-ide-workspace .tp-pro-ide-grid {
+    grid-template-columns: 1fr !important;
+  }
 }

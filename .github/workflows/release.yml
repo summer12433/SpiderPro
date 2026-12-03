@@ -48,6 +48,11 @@ jobs:
           python3 - "${TAG}" <<'PY'
           import pathlib, re, sys
           tag = sys.argv[1]
+          version = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
+          service = pathlib.Path("src/crawler_management/service.py").read_text(encoding="utf-8")
+          markers = re.findall(r'^    MANAGEMENT_BUILD_VERSION = "([^"\n]+)"\s*$', service, re.M)
+          if tag != version or markers != [version]:
+              raise SystemExit("Release tag, package VERSION and management build must agree")
           changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
           pat = re.compile(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
           m = pat.search(changelog)
@@ -60,9 +65,6 @@ jobs:
           else
             gh release create "${TAG}" --title "SpiderPro ${TAG}" --notes-file /tmp/release_notes.md --latest
           fi
-          # Enforce source-only releases: remove any manually attached binary/checksum clutter
-          for rtag in $(gh release list --limit 25 --json tagName --jq '.[].tagName'); do
-            for asset in $(gh release view "${rtag}" --json assets --jq '.assets[].name'); do
-              gh release delete-asset "${rtag}" "${asset}" --yes
-            done
-          done
+          # A source-only publish uploads no assets. Do not delete historical or
+          # manually attached assets as a side effect of publishing a new tag.
+          test "$(gh release view "${TAG}" --json assets --jq '.assets | length')" = 0

@@ -57,6 +57,7 @@ function setup(handler = () => ({})) {
       selector === "main > .page" ? [...nodes.values()].filter((n) => n.dataset.view || n.id === "detail-section") : [] },
     Node: Element, TextDecoder, TextEncoder, Uint8Array, AbortController, crypto: webcrypto,
     atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
     setTimeout: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
     clearTimeout: (id) => timers.delete(id),
     setInterval: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
@@ -788,6 +789,33 @@ test("access page creates ACL policy, checks access, and system update checks Gi
   await s.nodes.get("tp-check-update-btn").click();
   assert.match(s.nodes.get("tp-check-update-status").textContent, /发现新版本 v1\.2\.0/);
   assert.match(s.nodes.get("tp-update-cmd-preview").textContent, /upgrade-master\.sh --repo demo-org\/crawler-monitor --version v1\.2\.0/);
+});
+
+test("maintenance distinguishes the running build, bundle baseline and release without stale commands", async () => {
+  const s = setup((url, opts) => {
+    if (!url.endsWith("/settings/check-update")) return {};
+    assert.equal(JSON.parse(opts.body).github_repo, "", "blank input delegates to the saved/default source");
+    return {current_version:"v1.0.21", bundle_version:"v1.0.8", latest_version:"v1.0.20", github_repo:"my/mirror", version_status:"ahead", has_update:false};
+  });
+  const get = id => s.nodes.get(id);
+  s.run(`renderTpSystemUpdateStatus({current_version:"v1.0.21",bundle_version:"v1.0.8",github_repo:"my/mirror",latest_version:"v1.0.22",has_update:true,upgrade_command:"old command",release_notes:"old notes"})`);
+  assert.equal(get("sp-update-ver-hero").textContent, "v1.0.21");
+  assert.match(get("tp-update-bundle-ver").textContent, /v1\.0\.8/);
+  const input = get("tp-update-repo-input");
+  input.value = "";
+  for (const onInput of input.events.input) onInput();
+  assert.equal(get("tp-copy-update-cmd-btn").disabled, true);
+  await get("tp-check-update-btn").click();
+  assert.equal(input.value, "my/mirror");
+  assert.match(get("tp-check-update-status").textContent, /领先/);
+  assert.equal(get("tp-copy-update-cmd-btn").disabled, true);
+  assert.doesNotMatch(get("tp-update-cmd-preview").textContent, /old command/);
+  assert.equal(get("tp-update-release-notes").hidden, true);
+  s.run(`renderTpSystemUpdateStatus({current_version:"v1.0.21",latest_version:"v1.0.21",version_status:"up_to_date"})`);
+  assert.match(get("tp-check-update-status").textContent, /最新版本/);
+  s.run(`renderTpSystemUpdateStatus({current_version:"v1.0.21",latest_version:null,version_status:"no_releases"})`);
+  assert.match(get("tp-check-update-status").textContent, /尚无 Release/);
+  assert.equal(get("tp-copy-update-cmd-btn").disabled, true);
 });
 
 test("settings page loads health/capacity/certificates, creates checkpoint, registers release, and transitions stage", async () => {
@@ -2448,4 +2476,241 @@ test("task stats horizontal scroll persists across 2.5s live in-place polls, sta
   const statsAfterFinish = cardAfterFinish.children[1].children[2].children[0].children[1];
   assert.notEqual(cardAfterFinish, cardBefore);
   assert.equal(statsAfterFinish.scrollLeft, 150);
+});
+
+test("task stats ‹/› quick-slide stepper buttons, inner track isolation, and batch pause/resume work cleanly", async () => {
+  const pausedIds = [];
+  const resumedIds = [];
+  const s = setup((url, options) => {
+    if (url.endsWith("/state")) {
+      const payload = JSON.parse(options.body);
+      if (payload.enabled) resumedIds.push(url);
+      else pausedIds.push(url);
+      return { status: "OK" };
+    }
+    return {};
+  });
+  const nowIso = new Date().toISOString();
+  s.run(`
+    tpTasksApiCache = [
+      {
+        id: "slider-step-task", schedule_id: "slider-step-task", is_schedule: true, template_id: "tpl-step",
+        worker_id: "linux-worker-01", project_id: "proj-step", env_id: "env-step", description: "Step slider",
+        command: "python -u crawl_step.py", trigger_kind: "CRON", cron_expr: "0 2 * * *", sched_rule: "Cron: 0 2 * * *",
+        next_run: ${JSON.stringify(nowIso)}, active: true, is_running: true, active_run_id: "run-step-1", has_error: false,
+        last_run: {
+          run_id: "run-step-1", state: "RUNNING", created_at: ${JSON.stringify(nowIso)},
+          telemetry: {
+            requests_succeeded: 40448, items_succeeded: 89061, requests_failed: 63730, empty_results: 63730, technical_failures: 0,
+            request_health_rate_pct: 100.0, task_success_rate_pct: 38.8,
+            progress_current: 104178, progress_total: 104178, progress_pct: 100.0, stored_succeeded: 89060,
+          },
+        },
+      },
+    ];
+    tpPagerStates.tasks.page = 1;
+    renderTpTasksFromCache();
+  `);
+  const card = s.nodes.get("tp-unified-tasks-list").children[0];
+  const progBox = card.children[1].children[2];
+  const statsWrap = progBox.children[0].children[1];
+  const statsInner = statsWrap.children[0];
+  const navBar = progBox.children[progBox.children.length - 1];
+  assert.match(statsInner.className, /tp-crawl-progress-stats-inner/);
+  assert.match(navBar.className, /tp-stats-nav-bar/);
+
+  // Simulate overflow and refresh ‹/› button visibility
+  statsWrap.scrollWidth = 680;
+  statsWrap.clientWidth = 300;
+  statsWrap.scrollLeft = 0;
+  s.run("renderTpTasksFromCache();");
+  assert.equal(navBar.hidden, false);
+  const [prevBtn, nextBtn] = navBar.children;
+  assert.equal(prevBtn.disabled, true);
+  assert.equal(nextBtn.disabled, false);
+
+  // Clicking › smoothly advances scrollLeft by >= 180px and enables ‹
+  await nextBtn.click();
+  assert.ok(statsWrap.scrollLeft >= 180);
+  assert.equal(prevBtn.disabled, false);
+
+  // Clicking ‹ slides back to 0
+  await prevBtn.click();
+  assert.equal(statsWrap.scrollLeft, 0);
+
+  // Direct click on outer statsWrap (native scrollbar target) does NOT call preventDefault or run reverse grab-pan
+  let prevented = false;
+  statsWrap.scrollLeft = 120;
+  for (const fn of (statsWrap.events.mousedown || [])) {
+    fn({ button: 0, target: statsWrap, clientX: 80, preventDefault() { prevented = true; } });
+  }
+  assert.equal(prevented, false);
+  for (const fn of (statsWrap.events.mousemove || [])) fn({ clientX: 220, preventDefault() {} });
+  assert.equal(statsWrap.scrollLeft, 120);
+
+  // Batch pause & resume use tpTasksApiCache without ReferenceError
+  s.run('role = "operator"; tpSelectedTaskIds.add("slider-step-task");');
+  await s.nodes.get("tp-tasks-batch-pause").click();
+  await s.nodes.get("tp-tasks-batch-resume").click();
+  assert.equal(pausedIds.length, 1);
+  assert.equal(resumedIds.length, 1);
+});
+
+test("Pro IDE isolates undo/redo per file, preserves file renames on switch, uploads full >64KB wheels, and wires SMTP tab", async () => {
+  let uploadedWheelB64 = "";
+  const s = setup((url, options) => {
+    if (url.endsWith("/admin") && options && options.body) {
+      const body = JSON.parse(options.body);
+      if (body.action === "OFFLINE_PKG") uploadedWheelB64 = body.offline_content_b64 || "";
+      return { ok: true };
+    }
+    return {};
+  });
+  s.run('role = "operator";');
+
+  // 1) Pro IDE per-file undo isolation & rename persistence
+  await s.run(`
+    tpProIdeState = {
+      mode: "project", projectId: "demo-ide", workdir: "/", versionSha: "", envProfileId: "", workerId: "w1",
+      files: new Map([["a.py", "print('A0')"], ["b.py", "print('B0')"]]),
+      lazyFiles: new Map(), readOnlyFiles: new Map(), dirtyPaths: new Set(), deletedPaths: new Set(),
+      activePath: "", dirty: false, undoByPath: new Map(), redoByPath: new Map(), newItemMode: "file",
+    };
+    selectTpProIdeFile("a.py");
+  `);
+  const ta = s.nodes.get("tp-pide-code-textarea");
+  ta.value = "print('A1')";
+  for (const fn of (ta.events.input || [])) fn({});
+  // Rename a.py -> spider_a.py and switch to b.py before saving
+  s.nodes.get("tp-pide-filepath").value = "spider_a.py";
+  await s.run('selectTpProIdeFile("b.py")');
+  assert.equal(ta.value, "print('B0')");
+  // Clicking Undo while on b.py must NOT overwrite b.py with spider_a.py's undo stack!
+  await s.nodes.get("tp-pide-undo-btn").click();
+  assert.equal(ta.value, "print('B0')");
+  const hasRenamed = s.run('tpProIdeState.files.has("spider_a.py") && !tpProIdeState.files.has("a.py")');
+  assert.equal(hasRenamed, true);
+
+  // 2) Full >64KB wheel upload without 65536-byte truncation
+  const bigBytes = new Uint8Array(100000);
+  for (let i = 0; i < bigBytes.length; i += 1) bigBytes[i] = i % 251;
+  s.nodes.get("tp-es-offline-file").files = [{
+    name: "big_pkg-2.0.0-py3-none-any.whl",
+    size: bigBytes.length,
+    arrayBuffer: async () => bigBytes.buffer,
+  }];
+  s.run('tpEnvShellCurrent = { profile_id: "env-wheel-test", worker_id: "w1" };');
+  await s.nodes.get("tp-es-upload-whl-btn").click();
+  assert.equal(Buffer.from(uploadedWheelB64, "base64").length, 100000);
+
+  // 3) SMTP channel tab switches editor pane cleanly
+  await s.nodes.get("tp-bot-tab-smtp").click();
+  assert.equal(s.nodes.get("tp-bot-smtp-pane").hidden, false);
+  assert.equal(s.nodes.get("tp-bot-im-pane").hidden, true);
+});
+
+
+test("bot webhook edit intent: keep, clear, refresh, replace, and switch platforms without clearing another bot", async () => {
+  const stored = { wecom: "https://bot.invalid/wecom?key=mask****tail", feishu: "https://bot.invalid/feishu?key=mask****tail", dingtalk: "" };
+  const masks = () => ({ bots: Object.entries(stored).map(([platform, url]) => ({
+    platform, webhook_url: url ? url.replace(/key=[^&]+/, "key=mask****tail") : "", webhook_configured: Boolean(url), enabled: true,
+  })) });
+  const sent = [];
+  const s = setup((url, opts) => {
+    if (url.endsWith("/ai/settings")) return masks();
+    if (!url.endsWith("/ai/bots")) return {};
+    const body = JSON.parse(opts.body);
+    sent.push(body);
+    if (body.webhook_url === "__CLEAR__") stored[body.platform] = "";
+    else if (body.webhook_url) stored[body.platform] = body.webhook_url;
+    return masks();
+  });
+  const refresh = () => s.run('(async () => { tpAiSettingsCache = await request("/api/v1/ai/settings"); syncTpBotFormByTab(); })()');
+  const node = (id) => s.nodes.get(id);
+  const field = node("tp-bot-webhook");
+  const edit = (value) => { field.value = value; (field.events.input || []).forEach((f) => f({ target: field })); };
+  const save = () => node("tp-bot-save-btn").click();
+  await refresh(); await node("tp-bot-tab-wecom").click();
+  assert.match(field.value, /\*\*\*\*/);
+  node("tp-bot-appid").value = "new-name";
+  await save();
+  assert.equal(sent.at(-1).webhook_url, "");  // editing another setting never resends the mask
+  assert.equal(sent.at(-1).app_secret, "");
+  edit(""); await node("tp-bot-tab-feishu").click(); await save();
+  assert.equal(sent.at(-1).platform, "feishu"); assert.equal(sent.at(-1).webhook_url, "");
+  assert.ok(stored.wecom && stored.feishu);
+  await node("tp-bot-tab-wecom").click(); edit(""); await save();
+  assert.equal(sent.at(-1).webhook_url, "__CLEAR__");
+  assert.equal(field.value, "");
+  await refresh(); assert.equal(field.value, "");
+  await save(); assert.equal(sent.at(-1).webhook_url, ""); // empty before and after: no clear request
+  const replacement = "https://bot.invalid/wecom?key=new-fixture";
+  edit(replacement); await save(); assert.equal(sent.at(-1).webhook_url, replacement);
+  await refresh(); assert.match(field.value, /\*\*\*\*/);
+  await node("tp-bot-tab-feishu").click(); assert.ok(stored.feishu); assert.match(field.value, /feishu/);
+});
+
+test("SMTP channel switch reflects persisted opt-in, saves independently of TLS and IM, and is never implicitly enabled", async () => {
+  let stored = { smtp_host: "mail.invalid", smtp_port: 587, smtp_user: "mailer", from_email: "a@example.invalid", to_emails: "b@example.invalid", use_tls: true };
+  const sent = [];
+  const s = setup((url, opts) => {
+    if (url.endsWith("/settings/email")) {
+      if (opts?.method === "POST") { const payload = JSON.parse(opts.body); sent.push(payload); stored = { ...stored, ...payload }; }
+      return stored;
+    }
+    return {};
+  });
+  const node = (id) => s.nodes.get(id);
+  const load = () => s.run('(async () => { tpAiSettingsCache.smtp = await request("/api/v1/settings/email"); syncTpBotFormByTab(); })()');
+  s.run('tpAiSettingsCache.bots = [{platform:"wecom",enabled:true}];');
+  await load(); await node("tp-bot-tab-smtp").click();
+  assert.equal(node("tp-smtp-enabled").checked, false);
+  assert.match(node("sp-bot-badge-smtp").textContent, /未启用/);
+  await node("tp-smtp-save-btn").click(); assert.equal(sent.at(-1).enabled, false);
+  node("tp-smtp-enabled").checked = true; node("tp-smtp-tls").checked = false;
+  await node("tp-smtp-save-btn").click();
+  assert.equal(sent.at(-1).enabled, true); assert.equal(sent.at(-1).use_tls, false);
+  assert.match(node("sp-bot-badge-smtp").textContent, /已启用/);
+  await node("tp-bot-tab-wecom").click(); assert.equal(node("tp-bot-smtp-pane").hidden, true);
+  assert.equal(node("tp-bot-enabled").checked, true);
+  await load(); await node("tp-bot-tab-smtp").click();
+  assert.equal(node("tp-smtp-enabled").checked, true); assert.equal(node("tp-smtp-tls").checked, false);
+  node("tp-smtp-to").value = "changed@example.invalid"; await node("tp-smtp-save-btn").click();
+  assert.equal(sent.at(-1).enabled, true); assert.equal(sent.at(-1).smtp_port, 587);
+  node("tp-smtp-enabled").checked = false; await node("tp-smtp-save-btn").click(); await load();
+  assert.equal(sent.at(-1).enabled, false); assert.equal(node("tp-smtp-enabled").checked, false);
+  assert.equal(node("tp-smtp-to").value, "changed@example.invalid");
+});
+
+test("Pro IDE rejects create and rename collisions with loaded, lazy and read-only files without publishing or losing the draft", async () => {
+  const s = setup(); const node = (id) => s.nodes.get(id);
+  await s.run(`tpProIdeState = { mode: "project", projectId: "ide", versionSha: "a".repeat(64),
+    files: new Map([["source.py","original"],["taken.py","keep me"]]), lazyFiles: new Map([["lazy.py",20]]),
+    readOnlyFiles: new Map([["big.bin",{size:999999}]]), dirtyPaths: new Set(), deletedPaths: new Set(),
+    activePath: "", undoByPath: new Map(), redoByPath: new Map(), dirty: false, newItemMode: "file" };
+    selectTpProIdeFile("source.py");`);
+  const ta = node("tp-pide-code-textarea"); ta.value = "edited draft";
+  for (const fn of ta.events.input || []) fn({});
+  const assertIntact = () => {
+    assert.equal(s.run('tpProIdeState.files.get("source.py")'), "edited draft");
+    assert.equal(s.run('tpProIdeState.files.get("taken.py")'), "keep me");
+    assert.equal(s.run('tpProIdeState.files.size === 2 && tpProIdeState.lazyFiles.get("lazy.py") === 20 && tpProIdeState.readOnlyFiles.get("big.bin").size === 999999'), true);
+    assert.equal(s.run('tpProIdeState.activePath === "source.py" && tpProIdeState.dirtyPaths.size === 1 && tpProIdeState.dirtyPaths.has("source.py") && !tpProIdeState.deletedPaths.size'), true);
+  };
+  for (const occupied of ["taken.py", "lazy.py", "big.bin"]) {
+    node("tp-pide-filepath").value = "source.py";
+    await node("tp-pide-new-file-btn").click(); node("tp-pide-newpath-input").value = occupied;
+    await node("tp-pide-newpath-ok").click();
+    assert.equal(node("tp-pide-newpath-box").hidden, false); assert.equal(node("tp-pide-newpath-input").value, occupied);
+    assertIntact();
+    node("tp-pide-filepath").value = occupied;
+    await s.run('selectTpProIdeFile("taken.py")'); await node("tp-pide-save-pub-btn").click();
+    await node("tp-pide-run-btn").click(); await node("tp-pide-to-task-btn").click();
+    assert.equal(node("tp-pide-filepath").value, occupied); assert.equal(ta.value, "edited draft"); assertIntact();
+  }
+  assert.equal(s.requests.length, 0);
+  node("tp-pide-filepath").value = "unused.py";
+  await s.run('selectTpProIdeFile("taken.py")');
+  assert.equal(s.run('tpProIdeState.files.get("unused.py")'), "edited draft");
+  assert.equal(s.run('tpProIdeState.deletedPaths.has("source.py")'), true);
 });

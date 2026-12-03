@@ -18,6 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY worker_daemon.py /app/worker_daemon.py
+COPY sp_discover.py /app/sp_discover.py
 
 VOLUME ["/data"]
 CMD ["python3", "-u", "/app/worker_daemon.py"]

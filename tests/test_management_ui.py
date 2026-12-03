@@ -236,8 +236,17 @@ class ManagementUITests(unittest.TestCase):
         self.assertIn("if (target) {", js)
         self.assertNotIn("target !== currentPage", js)
         self.assertIn("批量暂停完成，失败", js)
-        self.assertIn("purged_by_task", svc_src)
-        self.assertIn("purged_by_task.setdefault(", svc_src)
+        # Preserve each task's newest manual cutoff, even after many unrelated
+        # policy revisions. The retention integration test exercises its effect.
+        listing = svc_src.split("def list_task_log_files(", 1)[1].split("def cleanup_task_log_files(", 1)[0]
+        watermark_queries = [" ".join(sql.lower().split()) for sql in re.findall(r'"""(.*?)"""', listing, re.S)
+                             if "platform_log_cleanups" in sql and "purged_before" in sql]
+        self.assertEqual(len(watermark_queries), 1)
+        query = watermark_queries[0]
+        self.assertRegex(query, r"\bmax\s*\(\s*purged_before\s*\)")
+        self.assertRegex(query, r"\bgroup by\s+target_task\b")
+        self.assertRegex(query, r"target_task\s*(?:<>|!=)\s*''\s+or\s+retention_days\s*=\s*0\b")
+        self.assertNotRegex(query, r"\blimit\b")
 
     def test_r63_streamlined_six_nav_ia_and_drawers(self):
         html = (UI / "index.html").read_text(encoding="utf-8")

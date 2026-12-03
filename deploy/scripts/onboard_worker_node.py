@@ -65,15 +65,17 @@ def build_worker_config(
     else:
         base = base.replace("\\", "/")
     default_exes = (
-        ["C:\\ProgramData\\miniconda3\\python.exe"]
+        ["C:\\ProgramData\\miniconda3\\python.exe", "C:\\Program Files\\nodejs\\node.exe"]
         if os_name == "windows"
-        else ["/usr/bin/python3"]
+        else ["/usr/bin/python3", "/usr/local/bin/python3", "/usr/bin/node", "/usr/local/bin/node"]
     )
     exes = [
         (p.strip().replace("/", "\\") if os_name == "windows" else p.strip())
         for p in (runtime_executables or default_exes)
         if p.strip()
     ] or default_exes
+    trust_dom = os.environ.get("SPIDERPRO_TRUST_DOMAIN", "crawler.internal").strip() or "crawler.internal"
+    worker_sni = f"worker.{trust_dom}"
     def _jp(*parts: str) -> str:
         return sep.join((base, *parts))
     cfg: dict = {
@@ -86,7 +88,7 @@ def build_worker_config(
         "service_stop_seconds": 40,
         "worker_id": worker_id,
         "gateway_address": gateway_address,
-        "server_name": "worker.crawler.internal",
+        "server_name": worker_sni,
         "ca_cert_file": _jp("tls", "ca.pem"),
         "client_cert_file": _jp("tls", "worker.pem"),
         "client_key_file": _jp("tls", "worker-key.pem"),
@@ -98,9 +100,9 @@ def build_worker_config(
         "managed_runtime_dir": _jp("envs"),
         "project_sync": {
             "base_url": f"https://{gateway_address}",
-            "server_name": "worker.crawler.internal",
+            "server_name": worker_sni,
             "staging_root": _jp("data", "staging"),
-            "poll_seconds": 15,
+            "poll_seconds": 5,
             "timeout_seconds": 120,
             "max_versions": 100,
         },
