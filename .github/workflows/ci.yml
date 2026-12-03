@@ -205,7 +205,7 @@ jobs:
           PY
           # 6d. Verify built-in local mTLS worker (master-local) comes online & executes a real Python spider task end-to-end!
           python3 - "${COOKIE_JAR}" <<'PY'
-          import http.cookiejar, io, json, ssl, sys, time, urllib.request, zipfile
+          import hashlib, http.cookiejar, io, json, ssl, sys, time, urllib.error, urllib.request, zipfile
 
           cj = http.cookiejar.MozillaCookieJar(sys.argv[1])
           cj.load(ignore_discard=True, ignore_expires=True)
@@ -219,8 +219,11 @@ jobs:
                   data = json.dumps(body).encode("utf-8")
                   hdrs.setdefault("Content-Type", "application/json")
               req = urllib.request.Request("https://127.0.0.1:18446" + path, data=data, headers=hdrs, method=method)
-              with opener.open(req, timeout=45) as resp:
-                  return resp.status, json.loads(resp.read().decode("utf-8"))
+              try:
+                  with opener.open(req, timeout=45) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as err:
+                  raise RuntimeError(f"{method} {path} -> HTTP {err.code}: {err.read().decode('utf-8', 'replace')}") from None
 
           # 1) Wait up to 45s for master-local to finish mTLS handshake + runtime auto-registration
           local_w = None
@@ -255,10 +258,15 @@ jobs:
                   "print('CI_E2E_SPIDER_DONE_OK')\n"
               ))
           zip_bytes = zbuf.getvalue()
+          zip_sha = hashlib.sha256(zip_bytes).hexdigest()
           st_u, ver_res = api(
               "POST", "/api/v1/projects/ci-e2e-spider/versions",
               raw_bytes=zip_bytes,
-              headers={"Content-Type": "application/zip", "Content-Length": str(len(zip_bytes)), "Idempotency-Key": "ci-e2e-up-1"},
+              headers={
+                  "Content-Type": "application/zip",
+                  "Content-Length": str(len(zip_bytes)),
+                  "X-Archive-SHA256": zip_sha,
+              },
           )
           assert st_u in (200, 201), ver_res
 

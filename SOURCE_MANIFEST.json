@@ -4,7 +4,7 @@
   ".github/ISSUE_TEMPLATE/bug_report.yml": "88a77d7ca6b2633e1f7385396cdd5cf001b260048561840e5d9312b13971f6e0",
   ".github/ISSUE_TEMPLATE/feature_request.yml": "f79a4b1b6f93da37159dfb8d4bf442d5dd79f66d926ff5cef6acc90b63467f98",
   ".github/PULL_REQUEST_TEMPLATE.md": "f542903b8678f3bc6bffed4f509cfad93aabff6879b88ae921c341be9de27883",
-  ".github/workflows/ci.yml": "13f3b160e68a044739330625b32b2de29b5d5e30353ee9fc579c73e846d694f3",
+  ".github/workflows/ci.yml": "34619813fdc9175958182386cf156ed69ee37cce43d95c2c4bcde1e1caf4a16e",
   ".github/workflows/docs.yml": "4cbf8cf7d1fa39c8f94a8ec3642e5def1b11f6062e3d5f38f4009cf8cf6d97d4",
   ".github/workflows/release.yml": "4b7bf6fe1cf515114d9d9931c3323bc86f4576ee87948d9102d8f6498cb0b179",
   ".gitignore": "4e42e0efdd9b9d3ab247cdc63f65592efcb125042f8f2f275743f5fca0d56cc4",
