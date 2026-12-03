@@ -1,0 +1,64 @@
+name: Independent public install acceptance
+on:
+  push:
+    branches: ['audit/clean-install-20261203']
+permissions:
+  contents: read
+jobs:
+  from-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      SOURCE_MODE: public-tag
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch actual published source and verify complete inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cutdir="$RUNNER_TEMP/spiderpro-accept-$GITHUB_RUN_ID"
+          mkdir "$cutdir"
+          if [[ "$SOURCE_MODE" == public-tag ]]; then
+            curl --proto '=https' -fsSL --retry 2 https://codeload.github.com/summer12433/SpiderPro/zip/refs/tags/v1.0.21 -o "$cutdir/source.zip"
+            echo '2c40d16feb9c24988543bff0d2a69bd93c8bdd8f1c48cd7c9735279750521db9  '$cutdir/source.zip | sha256sum -c
+            unzip -q "$cutdir/source.zip" -d "$cutdir"
+            src="$cutdir/SpiderPro-1.0.21"
+            python3 - "$src" <<'PY'
+          from pathlib import Path
+          import hashlib,json,sys
+          p=Path(sys.argv[1]); m=json.loads((p/'SOURCE_MANIFEST.json').read_bytes()); assert len(m)==531
+          assert {q.relative_to(p).as_posix() for q in p.rglob('*') if q.is_file()}==set(m)|{'SOURCE_MANIFEST.json'}
+          for k,v in m.items(): assert hashlib.sha256((p/k).read_bytes()).hexdigest()==v,k
+          PY
+          else
+            mkdir "$cutdir/candidate"
+            git archive HEAD | tar -xf - -C "$cutdir/candidate"
+            src="$cutdir/candidate"
+          fi
+          echo "QUICKSTART=$src/deploy/quickstart" >> "$GITHUB_ENV"
+          echo '127.0.0.1 spiderpro-e2e.test' | sudo tee -a /etc/hosts >/dev/null
+      - name: Install using public one-command script, then launch external worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$QUICKSTART"
+          umask 077
+          export COMPOSE_PROJECT_NAME="public-accept-${GITHUB_RUN_ID}"
+          printf 'POSTGRES_PASSWORD=%s\nREDIS_PASSWORD=%s\nSPIDERPRO_DEFAULT_ADMIN_PASSWORD=%s\nSPIDERPRO_PUBLIC_HOST=spiderpro-e2e.test\nSPIDERPRO_UI_PORT=18446\nSPIDERPRO_EDGE_PORT=18443\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" "$(openssl rand -hex 16)" > .env
+          # The old installer echoes its configured bootstrap password. Never send that stdout to CI logs.
+          if ! bash ./install-master.sh > "$RUNNER_TEMP/private-install-output" 2>&1; then
+            echo '::error title=Master install failed::Public one-command install did not report healthy.'; exit 1
+          fi
+          python3 -B "$GITHUB_WORKSPACE/.github/audit/clean-install-probe.py"
+      - name: Remove only the throwaway project and private credentials
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          if [[ -n "${QUICKSTART:-}" && -s "$QUICKSTART/.env" ]]; then
+            cd "$QUICKSTART"; COMPOSE_PROJECT_NAME="public-accept-${GITHUB_RUN_ID}" docker compose down -v --remove-orphans
+          fi
+          rm -f -- "$RUNNER_TEMP/private-install-output"
