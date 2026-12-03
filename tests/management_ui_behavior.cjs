@@ -2298,3 +2298,55 @@ test("task cards render uniform equal-width boxes, idle status strip, and aligne
   assert.match(activeRaw, /采集进度 125\/500/);
   assert.match(activeRaw, /查看运行日志/);
 });
+
+test("evening cron tasks retain last 24h cycle stats across midnight and older multi-day tasks display explicit last-run timestamp", () => {
+  const s = setup(() => ({}));
+  const tenHoursAgoIso = new Date(Date.now() - 10 * 3600 * 1000).toISOString();
+  const fortyEightHoursAgoIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+  const nextEveningIso = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+  s.run(`
+    tpTasksApiCache = [
+      {
+        id: "evening-task-22h", schedule_id: "evening-task-22h", is_schedule: true, template_id: "tpl-ev",
+        worker_id: "linux-worker-01", project_id: "proj-ev", env_id: "env-ev", description: "Daily 22:00 task",
+        command: "python -u crawl_evening.py", backfill_command: "python -u crawl_evening.py --no-fresh",
+        trigger_kind: "CRON", cron_expr: "0 22 * * *", sched_rule: "Cron: 0 22 * * *",
+        next_run: ${JSON.stringify(nextEveningIso)},
+        active: true, is_running: false, has_error: true,
+        last_run: {
+          run_id: "run-ev-1", state: "FAILED", created_at: ${JSON.stringify(tenHoursAgoIso)}, finished_at: ${JSON.stringify(tenHoursAgoIso)},
+          telemetry: {
+            requests_succeeded: 45564, requests_failed: 28788, empty_results: 28765, technical_failures: 23,
+            request_health_rate_pct: 100.0, task_success_rate_pct: 61.3,
+            progress_current: 74352, progress_total: 74352, progress_pct: 100.0, stored_succeeded: 152993,
+          },
+        },
+      },
+      {
+        id: "multi-day-task", schedule_id: "multi-day-task", is_schedule: true, template_id: "tpl-3d",
+        worker_id: "linux-worker-01", project_id: "proj-3d", env_id: "env-3d", description: "Every 3 days task",
+        command: "python -u crawl_3d.py", trigger_kind: "CRON", cron_expr: "30 5 */3 * *", sched_rule: "Cron: 30 5 */3 * *",
+        next_run: ${JSON.stringify(nextEveningIso)},
+        active: true, is_running: false, has_error: false,
+        last_run: {
+          run_id: "run-3d-1", state: "SUCCEEDED", created_at: ${JSON.stringify(fortyEightHoursAgoIso)}, finished_at: ${JSON.stringify(fortyEightHoursAgoIso)},
+        },
+      },
+    ];
+    tpPagerStates.tasks.page = 1;
+    renderTpTasksFromCache();
+  `);
+  const cards = s.nodes.get("tp-unified-tasks-list").children;
+  assert.equal(cards.length, 2);
+  const evRaw = JSON.stringify(cards[0]);
+  const mdRaw = JSON.stringify(cards[1]);
+  // 10h-old run stays visible across midnight with full telemetry and minor-partial amber badge
+  assert.match(evRaw, /采集进度 74352\/74352/);
+  assert.match(evRaw, /入库 152993/);
+  assert.match(evRaw, /局部异常/);
+  assert.doesNotMatch(evRaw, /今日待运行/);
+  // 48h-old multi-day task shows explicit previous run timestamp + next scheduled plan instead of vague "今日待运行"
+  assert.match(mdRaw, /上次已于 \d{2}-\d{2} \d{2}:\d{2} 运行/);
+  assert.match(mdRaw, /本轮待触发 · 下次计划/);
+  assert.doesNotMatch(mdRaw, /今日待运行/);
+});

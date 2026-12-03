@@ -2,6 +2,13 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.16] - 2026-12-03
+
+### Fixed & Improved
+- **Cross-Midnight 24h Cycle Telemetry Retention**: Backend `list_spiderpro_tasks()` and `/tasks` Web UI `isTaskRunTodayOrLive()` now preserve run telemetry and completion progress across midnight for tasks executed within the last 24 hours (such as daily evening `22:00` schedules), labeling prior-evening runs clearly (`上轮 (MM-DD HH:MM) · 采集进度 ...`) and distinguishing minor partial network anomalies (`局部异常`) from hard failures.
+- **Explicit Idle Multi-Day Schedule Status**: Tasks whose previous run was more than 24 hours ago (e.g. `*/3` multi-day Cron schedules) now display `上次已于 MM-DD HH:MM 运行 · 本轮待触发 · 下次计划 ...` instead of `今日待运行`.
+- **Resilient Background & Focus Auto-Refresh**: `/tasks` now keeps a lightweight 15-second silent poll when idle (2.5 seconds while active runs exist), survives transient fetch errors via `finally` scheduling, and refreshes immediately on both tab `visibilitychange` and window `focus`.
+
 ## [v1.0.15] - 2026-12-02
 
 Task card layout alignment, production scalability & quota hardening, clean open-source repository pruning, and streamlined source-only GitHub Releases.

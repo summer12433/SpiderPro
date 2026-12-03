@@ -3903,6 +3903,7 @@ if (IS_REAL_BROWSER && typeof document !== "undefined" && typeof document.addEve
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       stopMetricsLivePoll();
+      if (typeof stopTpTasksPoll === "function") stopTpTasksPoll();
     } else if (isMetricsOrDashboardViewActive()) {
       loadMetrics({ silent: true }).catch(() => null);
     } else if (document.querySelector('.page[data-view="runs"].active, .page[data-view="schedules"].active')
@@ -3910,6 +3911,16 @@ if (IS_REAL_BROWSER && typeof document !== "undefined" && typeof document.addEve
       loadTpTasksList().catch(() => null);
     }
   });
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("focus", () => {
+      if (document.hidden) return;
+      if (document.querySelector('.page[data-view="runs"].active, .page[data-view="schedules"].active')
+          && typeof loadTpTasksList === "function"
+          && Date.now() - tpTasksLastLoadAt >= 3000) {
+        loadTpTasksList().catch(() => null);
+      }
+    });
+  }
 }
 
 function formatMetricBytes(bytes) {
@@ -13404,25 +13415,41 @@ function renderTpStandardPager(barId, totalCount, st, onChange) {
 }
 
 let tpTasksLivePollTimer = null;
-async function loadTpTasksList() {
-  if (!IS_REAL_BROWSER) return;
-  const res = await request("/api/v1/spiderpro/tasks").catch(() => null);
-  if (!res || !Array.isArray(res.tasks)) return;
-  tpTasksApiCache = res.tasks;
-  renderTpTasksFromCache();
-  const hasRunning = res.tasks.some((t) => Boolean(t && t.is_running));
+let tpTasksLastLoadAt = 0;
+
+function stopTpTasksPoll() {
   if (tpTasksLivePollTimer) {
     clearTimeout(tpTasksLivePollTimer);
     tpTasksLivePollTimer = null;
   }
-  if (hasRunning && document.body && !document.hidden) {
-    tpTasksLivePollTimer = setTimeout(() => {
-      tpTasksLivePollTimer = null;
-      const tasksActive = Boolean(document.querySelector('.page[data-view="runs"].active, .page[data-view="schedules"].active'));
-      if (tasksActive) {
-        loadTpTasksList().catch(() => null);
-      }
-    }, 2500);
+}
+
+async function loadTpTasksList() {
+  if (!IS_REAL_BROWSER) return;
+  tpTasksLastLoadAt = Date.now();
+  stopTpTasksPoll();
+  let hasRunning = false;
+  try {
+    const res = await request("/api/v1/spiderpro/tasks").catch(() => null);
+    if (res && Array.isArray(res.tasks)) {
+      tpTasksApiCache = res.tasks;
+      renderTpTasksFromCache();
+      hasRunning = res.tasks.some((t) => Boolean(t && t.is_running));
+    } else if (Array.isArray(tpTasksApiCache)) {
+      hasRunning = tpTasksApiCache.some((t) => Boolean(t && t.is_running));
+    }
+  } finally {
+    const tasksActive = Boolean(document.body && !document.hidden
+      && document.querySelector('.page[data-view="runs"].active, .page[data-view="schedules"].active'));
+    if (tasksActive) {
+      const intervalMs = hasRunning ? 2500 : 15000;
+      tpTasksLivePollTimer = setTimeout(() => {
+        tpTasksLivePollTimer = null;
+        if (!document.hidden && document.querySelector('.page[data-view="runs"].active, .page[data-view="schedules"].active')) {
+          loadTpTasksList().catch(() => null);
+        }
+      }, intervalMs);
+    }
   }
 }
 
@@ -13450,7 +13477,19 @@ function isTaskRunTodayOrLive(it) {
   }
   const runTs = it.lastRun.finished_at || it.lastRun.started_at || it.lastRun.created_at || "";
   if (!runTs) return false;
-  return getMasterDayKey(runTs) === getMasterDayKey(null);
+  if (getMasterDayKey(runTs) === getMasterDayKey(null)) return true;
+  const runMs = new Date(runTs).getTime();
+  if (!Number.isFinite(runMs)) return false;
+  const ageMs = Date.now() - runMs;
+  return ageMs >= -300000 && ageMs <= 24 * 3600 * 1000;
+}
+
+function isTaskRunPrevNightCycle(it) {
+  if (!it || !it.lastRun || it.isRunning) return false;
+  if (["RUNNING", "LEASED"].includes(String(it.lastRun.state || "").toUpperCase())) return false;
+  const runTs = it.lastRun.finished_at || it.lastRun.started_at || it.lastRun.created_at || "";
+  if (!runTs || getMasterDayKey(runTs) === getMasterDayKey(null)) return false;
+  return isTaskRunTodayOrLive(it);
 }
 
 function renderTpTasksFromCache() {
@@ -13594,6 +13633,7 @@ function renderTpTasksFromCache() {
     infoIco.title = it.description || "无描述";
     infoIco.textContent = "ⓘ";
     const showTodayTel = isTaskRunTodayOrLive(it);
+    const prevNightCycle = isTaskRunPrevNightCycle(it);
     const lrTel = (showTodayTel && it.lastRun && it.lastRun.telemetry) ? it.lastRun.telemetry : null;
     const effHasError = Boolean(!it.isRunning && it.hasError && showTodayTel);
     const emptyCnt = lrTel ? Number(lrTel.empty_results ?? lrTel.no_nonstop_routes ?? 0) : 0;
@@ -13604,17 +13644,27 @@ function renderTpTasksFromCache() {
       && Number(lrTel.technical_failures || 0) === 0
       && (Number(lrTel.requests_succeeded || 0) + emptyCnt) > 0
     );
+    const isMinorPartialTechFail = Boolean(
+      effHasError && lrTel && !isHighHealthNonZero
+      && Number(lrTel.progress_pct || 0) >= 99
+      && Number(lrTel.request_health_rate_pct || 0) >= 98
+      && Number(lrTel.technical_failures || 0) > 0
+      && Number(lrTel.requests_succeeded || 0) > 0
+    );
     const badge = document.createElement("span");
     badge.className = "tp-pill " + (
       it.isRunning ? "tp-pill-green"
-        : (isHighHealthNonZero ? "tp-pill-amber"
+        : ((isHighHealthNonZero || isMinorPartialTechFail) ? "tp-pill-amber"
           : (effHasError ? "tp-pill-red" : (it.active ? "tp-pill-green" : "tp-pill-amber")))
     );
     badge.textContent = it.isRunning ? "▶ 运行中"
       : (isHighHealthNonZero ? "局部空结果"
-        : (effHasError ? "错误" : (it.active ? "活跃" : "已暂停")));
+        : (isMinorPartialTechFail ? "局部异常"
+          : (effHasError ? "错误" : (it.active ? "活跃" : "已暂停"))));
     if (isHighHealthNonZero) {
-      badge.title = "今日执行退出码非 0，但技术异常 0 · 请求健康率 " + lrTel.request_health_rate_pct + "%（业务空结果不计为技术故障）";
+      badge.title = "执行退出码非 0，但技术异常 0 · 请求健康率 " + lrTel.request_health_rate_pct + "%（业务空结果不计为技术故障）";
+    } else if (isMinorPartialTechFail) {
+      badge.title = "上轮已完成主体采集（健康率 " + lrTel.request_health_rate_pct + "%），残留 " + Number(lrTel.technical_failures || 0) + " 条网络技术异常";
     }
     titleRow.appendChild(st);
     titleRow.appendChild(infoIco);
@@ -13644,10 +13694,13 @@ function renderTpTasksFromCache() {
       headLine.className = "tp-crawl-progress-head";
       const leftLbl = document.createElement("span");
       leftLbl.className = "tp-crawl-progress-title";
+      const cyclePrefix = prevNightCycle
+        ? ("上轮 (" + formatMasterTime(it.lastRun.created_at || it.lastRun.finished_at).slice(5, 16) + ") · ")
+        : "";
       if (lrTel.progress_total > 0) {
-        leftLbl.textContent = "采集进度 " + (lrTel.progress_label || (lrTel.progress_current + "/" + lrTel.progress_total + " (" + lrTel.progress_pct + "%)"));
+        leftLbl.textContent = cyclePrefix + "采集进度 " + (lrTel.progress_label || (lrTel.progress_current + "/" + lrTel.progress_total + " (" + lrTel.progress_pct + "%)"));
       } else {
-        leftLbl.textContent = "最近采集统计";
+        leftLbl.textContent = cyclePrefix + "最近采集统计";
       }
       const statWrap = document.createElement("span");
       statWrap.className = "tp-crawl-progress-stats";
@@ -13718,10 +13771,19 @@ function renderTpTasksFromCache() {
       idleHead.className = "tp-crawl-progress-head";
       const idleTitle = document.createElement("span");
       idleTitle.className = "tp-crawl-progress-title";
-      idleTitle.textContent = it.active ? "今日待运行" : "任务已暂停";
+      const prevRunShort = (it.lastRun && (it.lastRun.created_at || it.lastRun.finished_at))
+        ? formatMasterTime(it.lastRun.created_at || it.lastRun.finished_at).slice(5, 16)
+        : "";
+      idleTitle.textContent = !it.active
+        ? "任务已暂停"
+        : (prevRunShort ? ("上次已于 " + prevRunShort + " 运行") : "今日待运行");
       const idleSub = document.createElement("span");
       idleSub.className = "tp-crawl-progress-stats";
-      idleSub.textContent = it.active ? "等待下次计划触发或手动运行" : "恢复调度或手动点击运行后展示实时统计";
+      idleSub.textContent = !it.active
+        ? "恢复调度或手动点击运行后展示实时统计"
+        : ((it.nextRun && it.nextRun !== "未调度")
+          ? ((prevRunShort ? "本轮待触发 · 下次计划 " : "下次计划 ") + it.nextRun)
+          : "等待下次计划触发或手动运行");
       idleHead.appendChild(idleTitle);
       idleHead.appendChild(idleSub);
       const idleBar = document.createElement("progress");

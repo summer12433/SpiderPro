@@ -14459,7 +14459,8 @@ if __name__ == "__main__":
                 return r.get("worker_id") == entry["wid"] and str(r.get("project_version_id") or "").startswith(entry["proj_id"] + "@")
             return False
 
-        today_cst = (datetime.now(timezone.utc) + timedelta(hours=8)).date()
+        now_utc = datetime.now(timezone.utc)
+        today_cst = (now_utc + timedelta(hours=8)).date()
 
         def _is_run_today_or_live(r: dict | None) -> bool:
             if not r:
@@ -14476,7 +14477,10 @@ if __name__ == "__main__":
                     return False
             if isinstance(ts, datetime):
                 dt_utc = ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-                return (dt_utc + timedelta(hours=8)).date() == today_cst
+                if (dt_utc + timedelta(hours=8)).date() == today_cst:
+                    return True
+                age_sec = (now_utc - dt_utc).total_seconds()
+                return -300 <= age_sec <= 24 * 3600
             return False
 
         out = []
