@@ -16240,11 +16240,18 @@ if __name__ == "__main__":
                             cfg_at_dt = cfg_at_dt.replace(tzinfo=timezone.utc)
                     except Exception:
                         cfg_at_dt = None
+                owned_sids = {
+                    s for s in [
+                        str(pl.get("active_schedule_id") or "").strip(),
+                        *(str(x).strip() for x in (pl.get("retired_schedule_ids") or [])),
+                    ] if s
+                }
                 candidates.append({
                     "task_id": tid,
                     "primary_template_id": pri_tpl,
                     "backfill_template_id": bf_tpl,
                     "active_schedule_id": str(pl.get("active_schedule_id") or "").strip(),
+                    "owned_schedule_ids": owned_sids,
                     "worker_id": wid,
                     "configured_at": cfg_at_dt,
                 })
@@ -16272,7 +16279,7 @@ if __name__ == "__main__":
             for item in candidates:
                 pri_tpl = item["primary_template_id"]
                 bf_tpl = item["backfill_template_id"]
-                act_sid = item["active_schedule_id"]
+                owned_sids = item["owned_schedule_ids"]
                 bf_active = any(
                     r.get("state") in {"LEASED", "RUNNING"}
                     and run_to_tpl.get(str(r.get("run_id") or "")) == bf_tpl
@@ -16287,15 +16294,16 @@ if __name__ == "__main__":
                         continue
                     r_tpl = run_to_tpl.get(rid_s)
                     r_sid = run_to_sched.get(rid_s)
-                    if r_tpl == bf_tpl:
+                    if r_tpl == bf_tpl or (r_tpl and "-bf-" in r_tpl) or (r_tpl and r_tpl.endswith("-bf")):
                         continue
-                    if r_tpl == pri_tpl or (act_sid and r_sid == act_sid):
+                    if r_tpl == pri_tpl or (r_sid and r_sid in owned_sids):
                         latest = r
                         break
                 if not latest:
                     continue
                 rid = str(latest["run_id"])
-                if rid in handled_set or latest.get("state") != "FAILED":
+                l_state = str(latest.get("state") or "").upper()
+                if rid in handled_set or l_state not in {"FAILED", "TIMED_OUT"}:
                     continue
                 created_at = latest.get("created_at")
                 if isinstance(created_at, str):
@@ -16310,7 +16318,20 @@ if __name__ == "__main__":
                         continue
                     if item["configured_at"] is not None and created_at < item["configured_at"]:
                         continue
-                cond_ok, cond_note = self._workflow_step_condition_met(cur, latest["run_id"], latest["state"], "ON_PARTIAL_TECH_FAIL")
+                if l_state == "FAILED":
+                    cond_ok, cond_note = self._workflow_step_condition_met(cur, latest["run_id"], latest["state"], "ON_PARTIAL_TECH_FAIL")
+                else:
+                    tel_map = self._get_runs_telemetry_cached(cur, [latest["run_id"]], include_stderr=True)
+                    tel = tel_map.get(rid) or {}
+                    prog_cur = int(tel.get("progress_current") or tel.get("requests_succeeded") or 0)
+                    prog_tot = int(tel.get("progress_total") or 0)
+                    health_pct = tel.get("request_health_rate_pct")
+                    cond_ok = bool(
+                        prog_cur > 0
+                        and (prog_tot == 0 or prog_cur < prog_tot)
+                        and (health_pct is None or float(health_pct) >= 80.0)
+                    )
+                    cond_note = f"timed_out_partial={prog_cur}/{prog_tot},health={health_pct}"
                 if cond_ok:
                     to_dispatch.append({**item, "source_run_id": rid, "cond_note": cond_note})
 

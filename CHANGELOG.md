@@ -2,6 +2,11 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.18] - 2026-12-03
+
+### Improved
+- **Auto-Backfill Resume on Healthy Partial Timeout**: `_patrol_auto_backfill_partial_failures()` now tracks runs across both active and retired schedule revisions (preserving ownership when a task's timeout/template is edited mid-run) and automatically dispatches the configured checkpoint resume (`backfill_template_id`) if an in-flight run reaches `TIMED_OUT` with healthy partial progress (`0 < progress_current < progress_total`, health `>= 80%`).
+
 ## [v1.0.17] - 2026-12-03
 
 ### Improved
