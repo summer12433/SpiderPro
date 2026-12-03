@@ -2259,8 +2259,9 @@ test("task cards render uniform equal-width boxes, idle status strip, and aligne
   const fs = require("node:fs");
   const path = require("node:path");
   const cssText = fs.readFileSync(path.join(__dirname, "../src/crawler_management/spiderpro/redesign.css"), "utf8");
-  assert.match(cssText, /\.tp-task-card-with-chk\s*\{[^}]*grid-template-columns:\s*24px\s+minmax\(0,\s*1fr\)\s+348px\s+396px/);
+  assert.match(cssText, /\.tp-task-card-with-chk\s*\{[^}]*grid-template-columns:\s*24px\s+minmax\(0,\s*1fr\)\s+326px\s+372px/);
   assert.match(cssText, /\.tp-crawl-progress-box\.is-idle/);
+  assert.match(cssText, /\.tp-crawl-progress-stats\s*\{[^}]*overflow-x:\s*auto/);
 
   const s = setup(() => ({}));
   const nowIso = new Date().toISOString();
@@ -2349,4 +2350,16 @@ test("evening cron tasks retain last 24h cycle stats across midnight and older m
   assert.match(mdRaw, /上次已于 \d{2}-\d{2} \d{2}:\d{2} 运行/);
   assert.match(mdRaw, /本轮待触发 · 下次计划/);
   assert.doesNotMatch(mdRaw, /今日待运行/);
+
+  // Horizontal wheel & drag-to-scroll on overflowing stats strip
+  const statsEl = cards[0].children[1].children[2].children[0].children[1];
+  statsEl.scrollWidth = 520;
+  statsEl.clientWidth = 280;
+  statsEl.scrollLeft = 0;
+  for (const fn of (statsEl.events.wheel || [])) fn({ deltaY: 90, deltaX: 0, preventDefault() {} });
+  assert.equal(statsEl.scrollLeft, 90);
+  for (const fn of (statsEl.events.mousedown || [])) fn({ button: 0, clientX: 200 });
+  for (const fn of (statsEl.events.mousemove || [])) fn({ clientX: 120, preventDefault() {} });
+  for (const fn of (statsEl.events.mouseup || [])) fn({});
+  assert.equal(statsEl.scrollLeft, 170);
 });

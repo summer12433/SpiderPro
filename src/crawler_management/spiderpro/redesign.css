@@ -1696,6 +1696,7 @@ tr:hover td { background: #f9fafb !important; }
   gap: 7px;
   width: 100%;
   min-width: 0;
+  overflow: hidden;
   flex: 1;
 }
 .tp-task-title-row {
@@ -2496,9 +2497,9 @@ tr:hover td { background: #f9fafb !important; }
   background: #ffffff;
   padding: 16px 20px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 348px 360px;
+  grid-template-columns: minmax(0, 1fr) 326px 360px;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   width: 100%;
   box-sizing: border-box;
 }
@@ -2507,7 +2508,7 @@ tr:hover td { background: #f9fafb !important; }
 }
 .tp-horiz-meta-cols {
   display: grid;
-  grid-template-columns: 112px 118px 118px;
+  grid-template-columns: 118px 104px 104px;
   gap: 0;
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
@@ -3018,9 +3019,9 @@ tr:hover td { background: #f9fafb !important; }
 /* 2) Tasks List Card & Modal (demo-06-tasks-list.png & doc-task-new.png) */
 .tp-task-card-with-chk {
   display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) 348px 396px;
+  grid-template-columns: 24px minmax(0, 1fr) 326px 372px;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   padding: 14px 18px;
   min-height: 132px;
   width: 100%;
@@ -3034,7 +3035,7 @@ tr:hover td { background: #f9fafb !important; }
   justify-self: center;
 }
 .tp-task-card-with-chk > .tp-horiz-meta-cols {
-  width: 348px;
+  width: 326px;
 }
 .tp-task-card-with-chk > .row-actions,
 .tp-horiz-card > .row-actions {
@@ -3043,7 +3044,7 @@ tr:hover td { background: #f9fafb !important; }
   flex-wrap: nowrap;
   justify-content: flex-end;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 .tp-task-card-with-chk > .row-actions > button {
   height: 32px;
@@ -7286,8 +7287,14 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   font-weight: 600;
   color: #0f172a;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
+.tp-crawl-progress-title::-webkit-scrollbar {
+  display: none;
 }
 .tp-crawl-progress-box.is-idle .tp-crawl-progress-title {
   color: #64748b;
@@ -7297,14 +7304,42 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   align-items: center;
   gap: 8px;
   flex-wrap: nowrap;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
   white-space: nowrap;
   font-size: 11.5px;
   font-weight: 600;
+  padding-bottom: 3px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.32) transparent;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  cursor: grab;
+}
+.tp-crawl-progress-stats.is-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+.tp-crawl-progress-stats > span {
+  flex-shrink: 0;
+}
+.tp-crawl-progress-stats::-webkit-scrollbar {
+  height: 4px;
+}
+.tp-crawl-progress-stats::-webkit-scrollbar-track {
+  background: transparent;
+}
+.tp-crawl-progress-stats::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 999px;
+}
+.tp-crawl-progress-stats:hover::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.52);
 }
 .tp-crawl-progress-box.is-idle .tp-crawl-progress-stats {
   color: #94a3b8;
   font-weight: 500;
+  cursor: default;
 }
 .tp-crawl-progress-stats .tp-stat-rate {
   color: #0f766e;
@@ -7371,6 +7406,15 @@ input[type="checkbox"].sp-ios-switch:checked::after {
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-box.is-idle .tp-crawl-progress-stats {
   color: #71717a;
+}
+#app-shell:not(.light-theme) .tp-crawl-progress-stats {
+  scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+}
+#app-shell:not(.light-theme) .tp-crawl-progress-stats::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}
+#app-shell:not(.light-theme) .tp-crawl-progress-stats:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.42);
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-bar,
 #app-shell:not(.light-theme) .tp-crawl-progress-bar::-webkit-progress-bar {

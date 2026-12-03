@@ -13492,6 +13492,42 @@ function isTaskRunPrevNightCycle(it) {
   return isTaskRunTodayOrLive(it);
 }
 
+function bindTpHorizDragAndWheelScroll(el) {
+  if (!el || typeof el.addEventListener !== "function") return;
+  let dragging = false;
+  let startX = 0;
+  let startScrollLeft = 0;
+  el.addEventListener("wheel", (e) => {
+    if ((el.scrollWidth || 0) <= (el.clientWidth || 0) + 1) return;
+    const dy = Number(e && e.deltaY) || 0;
+    const dx = Number(e && e.deltaX) || 0;
+    if (dy !== 0 && Math.abs(dy) >= Math.abs(dx)) {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      el.scrollLeft = (el.scrollLeft || 0) + dy;
+    }
+  }, { passive: false });
+  el.addEventListener("mousedown", (e) => {
+    if ((e && e.button !== undefined && e.button !== 0) || (el.scrollWidth || 0) <= (el.clientWidth || 0) + 1) return;
+    dragging = true;
+    startX = Number((e && (e.pageX ?? e.clientX)) || 0);
+    startScrollLeft = Number(el.scrollLeft || 0);
+    if (el.classList && typeof el.classList.add === "function") el.classList.add("is-dragging");
+  });
+  el.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    const curX = Number((e && (e.pageX ?? e.clientX)) || 0);
+    el.scrollLeft = Math.max(0, startScrollLeft - (curX - startX));
+  });
+  const stopDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    if (el.classList && typeof el.classList.remove === "function") el.classList.remove("is-dragging");
+  };
+  el.addEventListener("mouseup", stopDrag);
+  el.addEventListener("mouseleave", stopDrag);
+}
+
 function renderTpTasksFromCache() {
   const list = Array.isArray(tpTasksApiCache) ? tpTasksApiCache : [];
   const box = $("tp-unified-tasks-list");
@@ -13753,6 +13789,8 @@ function renderTpTasksFromCache() {
         rtSpan.textContent = "重试 " + lrTel.requests_retried;
         statWrap.appendChild(rtSpan);
       }
+      bindTpHorizDragAndWheelScroll(leftLbl);
+      bindTpHorizDragAndWheelScroll(statWrap);
       headLine.appendChild(leftLbl);
       headLine.appendChild(statWrap);
       progBox.appendChild(headLine);

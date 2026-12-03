@@ -2,6 +2,12 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.17] - 2026-12-03
+
+### Improved
+- **Horizontally Scrollable & Drag-Slidable Task Telemetry Strip**: `.tp-crawl-progress-stats` and `.tp-crawl-progress-title` on `/tasks` cards now support smooth horizontal scrolling, mouse-wheel horizontal panning, and click-and-drag swiping so multi-metric telemetry (`成功率 / 健康 / 成功 / 失败 / 入库 / 重试`) is never clipped on narrower or DPI-scaled screens.
+- **Wider Main Task Column**: Compacted fixed right-side schedule/action column widths (`326px` + `372px`) and enforced `overflow: hidden` on `.tp-task-main` to give task progress boxes additional breathing room without sacrificing vertical alignment.
+
 ## [v1.0.16] - 2026-12-03
 
 ### Fixed & Improved
