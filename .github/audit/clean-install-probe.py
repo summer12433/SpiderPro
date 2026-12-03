@@ -106,22 +106,27 @@ with tempfile.TemporaryDirectory(prefix='spiderpro-accept-') as tmp:
         headline='Master HTTPS/login and built-in worker'
         envfile=dict(l.strip().split('=',1) for l in (source_dir/'.env').read_text().splitlines() if l and not l.startswith('#') and '=' in l)
         api('POST','/api/v1/users/login',{'username':'admin','password': envfile['SPIDERPRO_DEFAULT_ADMIN_PASSWORD']})
-        ver=api('GET','/api/v1/settings/update-status'); gate(ver['current_version']==ver['bundle_version']=='v1.0.21','wrong installed build')
+        expected=(source_dir.parent.parent/'VERSION').read_text().strip()
+        ver=api('GET','/api/v1/settings/update-status'); gate(ver['current_version']==ver['bundle_version']==expected,'wrong installed build')
         wait(lambda:profile('master-local'),'built-in worker');step('Master started, verified HTTPS, PG/Redis internal and built-in worker ready')
         headline='External Linux green starter'
         reply=api('POST','/api/v1/workers/join-tokens',{'worker_id':external,'deploy_mode':'linux_bin','os_family':'linux'})
         gate(reply.get('mtls_ready') is True,'green bundle lacks mTLS material')
         bundle=base64.b64decode(reply.pop('linux_bundle_base64'),validate=True); del reply
-        outdir=root/'standalone';outdir.mkdir(mode=0o700)
         with zipfile.ZipFile(io.BytesIO(bundle)) as z:
             gate(all(not x.startswith(('/', '\\')) and '..' not in Path(x).parts for x in z.namelist()),'unexpected bundle paths')
             gate({'etc/worker.json','tls/ca.pem','bin/worker-agent','start_worker.sh','stop_worker.sh','sdk/spiderpro_telemetry.py'}<=set(z.namelist()),'incomplete green worker bundle')
             cfg=json.loads(z.read('etc/worker.json'));gate(host in str(cfg),'external worker not pointed at advertised host')
-            z.extractall(outdir)
-        del bundle,cfg
+        del cfg
         # This container is NOT on either Master network: ONLY host-published UI/edge can be used.
         # No Master volumes or environment, no Compose service DNS and no a priori credentials.
-        docker('run','-d','--name',container,'--add-host',host+':host-gateway','-v',str(outdir)+':/opt/pack','python:3.11-slim','sleep','infinity')
+        docker('run','-d','--name',container,'--user','65534:65534','--add-host',host+':host-gateway',
+               '--tmpfs','/opt/pack:rw,exec,nosuid,nodev,mode=0700,uid=65534,gid=65534','python:3.11-slim','sleep','infinity')
+        # The *actual* worker user must unpack and own its protected directories. A host-UID
+        # bind mount under a different container UID would correctly be refused by Go.
+        docker('exec','-i',container,'python3','-c',
+               "import io,os,sys,zipfile;os.umask(0o077);zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())).extractall('/opt/pack')",data=bundle)
+        del bundle
         docker('exec',container,'bash','/opt/pack/start_worker.sh',limit=120)
         env_id=wait(lambda:profile(external),'external worker mTLS + executable profile',130)
         report['external_green_worker_ready']=True; step('independent external worker enrolled using unmodified green package, real mTLS + Python profile ready')
@@ -172,7 +177,24 @@ with tempfile.TemporaryDirectory(prefix='spiderpro-accept-') as tmp:
         gate(list(map(int,out))==list(range(n)) and list(map(int,err))==list(range(0,n,5)),'lost, duplicated or unordered task output')
         gate(all(flags.values()),'no on-the-wire live/reconnect evidence '+str(flags));trigs=[x for x in sched()['triggers'] if x.get('scheduled_for')==first['scheduled_for'] and x.get('run_id')];gate(len(trigs)==1,'duplicate run for scheduled slot')
         report.update(stdout_lines=len(out),stderr_lines=len(err),stdout_records=len(seen['STDOUT']),stderr_records=len(seen['STDERR']),due_unique=True,**flags)
-        step('PASS '+json.dumps(report,sort_keys=True))
+        if os.environ.get('SOURCE_MODE')=='candidate':
+            headline='Settings clear, save and fresh HTTP reads'
+            # Generated one-use fixtures only; no notification, credential retrieval or outbound AI request.
+            ep='/api/v1/ai/settings'; cfg={'provider':'deepseek','model_name':'acceptance','base_url':'https://fixture.invalid/v1'}
+            def configured():
+                data=api('GET',ep)['providers']; records=data.values() if isinstance(data,dict) else data
+                return next(x['configured'] for x in records if x['provider']=='deepseek')
+            api('POST',ep,{**cfg,'api_key':uuid.uuid4().hex});gate(configured() is True,'synthetic key did not save')
+            api('POST',ep,{**cfg,'action':'DELETE'});gate(not configured(),'key did not clear')
+            api('POST',ep,{**cfg,'api_key':''});gate(not configured(),'deleted key resurrected on empty save')
+            bot={'platform':'wecom','enabled':False,'app_id':'acceptance','model_provider':'deepseek'}
+            api('POST','/api/v1/ai/bots',{**bot,'webhook_url':'https://example.invalid/test/'+uuid.uuid4().hex})
+            api('POST','/api/v1/ai/bots',{**bot,'webhook_url':'__CLEAR__'});api('POST','/api/v1/ai/bots',{**bot,'webhook_url':''})
+            after=next(x for x in api('GET',ep)['bots'] if x['platform']=='wecom');gate(not after['webhook_configured'] and not after['webhook_url'],'webhook resurrected')
+            report['settings_fresh_reads']=True
+        msg='PASS '+json.dumps(report,sort_keys=True,separators=(',',':'))
+        step(msg)
+        print('::notice title=Independent acceptance passed::'+msg,flush=True)
     except Exception as e:
         print('::error title=Public install acceptance::stage='+headline+'; '+type(e).__name__+': '+str(e)[:450],flush=True)
         raise SystemExit(1)
