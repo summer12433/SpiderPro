@@ -2,6 +2,14 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.20] - 2026-12-03
+
+### Fixed & Improved
+- **Zero-Reset Task Telemetry Strip Scrolling & In-Place Card Reconciliation (`src/crawler_management/spiderpro/app.js`, `src/crawler_management/spiderpro/redesign.css`)**:
+  - Replaced full-container `box.textContent = ""` teardown in `renderTpTasksFromCache()` with keyed in-place DOM updates (`tpTaskCardMeta` + `syncTpStatPillsInPlace`) and `tpTaskScrollState` scroll-offset persistence so `2.5s` live polling and `window.focus` refreshes never reset `.tp-crawl-progress-stats` / `.tp-crawl-progress-title` `scrollLeft` or close open filter dropdowns
+  - Fixed native horizontal scrollbar thumb dragging fighting reverse grab-pan (`offsetY` / `getBoundingClientRect` hit guard + `window` drag tracking + active-drag render deferral until `mouseup`/`touchend`)
+  - Removed Chromium `scrollbar-width: thin` override (scoping Firefox `scrollbar-width` via `@supports (-moz-appearance: none)`) so Chrome/Edge/Safari render a clean borderless 5px pill scrollbar without native `<` `>` arrow buttons
+
 ## [v1.0.19] - 2026-12-03
 
 End-to-end open-source deployment, Worker onboarding, and zero-config task execution hardening.

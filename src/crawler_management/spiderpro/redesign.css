@@ -7310,11 +7310,17 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   font-size: 11.5px;
   font-weight: 600;
   padding-bottom: 3px;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(100, 116, 139, 0.32) transparent;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  user-select: none;
   cursor: grab;
+}
+@supports (-moz-appearance: none) {
+  .tp-crawl-progress-stats {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.34) transparent;
+  }
 }
 .tp-crawl-progress-stats.is-dragging {
   cursor: grabbing;
@@ -7324,17 +7330,26 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   flex-shrink: 0;
 }
 .tp-crawl-progress-stats::-webkit-scrollbar {
-  height: 4px;
+  height: 5px;
+}
+.tp-crawl-progress-stats::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 .tp-crawl-progress-stats::-webkit-scrollbar-track {
-  background: transparent;
+  background: rgba(148, 163, 184, 0.12);
+  border-radius: 999px;
 }
 .tp-crawl-progress-stats::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.28);
+  background: rgba(100, 116, 139, 0.36);
   border-radius: 999px;
 }
 .tp-crawl-progress-stats:hover::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.52);
+  background: rgba(59, 130, 246, 0.62);
+}
+.tp-crawl-progress-stats::-webkit-scrollbar-thumb:active {
+  background: rgba(37, 99, 235, 0.85);
 }
 .tp-crawl-progress-box.is-idle .tp-crawl-progress-stats {
   color: #94a3b8;
@@ -7407,14 +7422,22 @@ input[type="checkbox"].sp-ios-switch:checked::after {
 #app-shell:not(.light-theme) .tp-crawl-progress-box.is-idle .tp-crawl-progress-stats {
   color: #71717a;
 }
-#app-shell:not(.light-theme) .tp-crawl-progress-stats {
-  scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+@supports (-moz-appearance: none) {
+  #app-shell:not(.light-theme) .tp-crawl-progress-stats {
+    scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+  }
+}
+#app-shell:not(.light-theme) .tp-crawl-progress-stats::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.06);
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-stats::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.26);
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-stats:hover::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.42);
+  background: rgba(45, 212, 191, 0.62);
+}
+#app-shell:not(.light-theme) .tp-crawl-progress-stats::-webkit-scrollbar-thumb:active {
+  background: rgba(45, 212, 191, 0.85);
 }
 #app-shell:not(.light-theme) .tp-crawl-progress-bar,
 #app-shell:not(.light-theme) .tp-crawl-progress-bar::-webkit-progress-bar {

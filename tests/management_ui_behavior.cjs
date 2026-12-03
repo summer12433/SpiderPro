@@ -2384,3 +2384,68 @@ test("add-node modal supports Docker-free Linux green bundle mode alongside Dock
   assert.doesNotMatch(s.nodes.get("tp-an-mode-docker").className, /\bactive\b/);
   assert.match(s.nodes.get("tp-an-cmd-preview").textContent, /bash start_worker\.sh/);
 });
+
+test("task stats horizontal scroll persists across 2.5s live in-place polls, state remounts, and scrollbar-thumb clicks", () => {
+  const s = setup(() => ({}));
+  const nowIso = new Date().toISOString();
+  s.run(`
+    tpTasksApiCache = [
+      {
+        id: "live-crawl-task", schedule_id: "live-crawl-task", is_schedule: true, template_id: "tpl-live",
+        worker_id: "linux-worker-01", project_id: "proj-live", env_id: "env-live", description: "Live crawl",
+        command: "python -u crawl_live.py", trigger_kind: "CRON", cron_expr: "0 5 */3 * *", sched_rule: "Cron: 0 5 */3 * *",
+        next_run: ${JSON.stringify(nowIso)}, active: true, is_running: true, active_run_id: "run-live-1", has_error: false,
+        last_run: {
+          run_id: "run-live-1", state: "RUNNING", created_at: ${JSON.stringify(nowIso)},
+          telemetry: {
+            requests_succeeded: 2860, items_succeeded: 10134, requests_failed: 743, empty_results: 742, technical_failures: 1,
+            request_health_rate_pct: 100.0, task_success_rate_pct: 79.4,
+            progress_current: 3603, progress_total: 12392, progress_pct: 29.1, stored_succeeded: 10134,
+          },
+        },
+      },
+    ];
+    tpPagerStates.tasks.page = 1;
+    renderTpTasksFromCache();
+  `);
+  const cardBefore = s.nodes.get("tp-unified-tasks-list").children[0];
+  const statsBefore = cardBefore.children[1].children[2].children[0].children[1];
+  statsBefore.scrollWidth = 640;
+  statsBefore.clientWidth = 300;
+  statsBefore.clientHeight = 18;
+  statsBefore.offsetHeight = 24;
+
+  // 1) Native scrollbar-thumb click (offsetY >= clientHeight) must NOT trigger reverse grab-pan
+  statsBefore.scrollLeft = 150;
+  for (const fn of (statsBefore.events.mousedown || [])) fn({ button: 0, target: statsBefore, offsetY: 21, clientX: 100 });
+  for (const fn of (statsBefore.events.mousemove || [])) fn({ clientX: 220, preventDefault() {} });
+  assert.equal(statsBefore.scrollLeft, 150);
+  for (const fn of (statsBefore.events.scroll || [])) fn({});
+
+  // 2) Live 2.5s poll updates telemetry IN PLACE without destroying card/statsEl or resetting scrollLeft
+  s.run(`
+    tpTasksApiCache[0].last_run.telemetry.progress_current = 3688;
+    tpTasksApiCache[0].last_run.telemetry.progress_pct = 29.8;
+    tpTasksApiCache[0].last_run.telemetry.stored_succeeded = 10410;
+    renderTpTasksFromCache();
+  `);
+  const cardAfterPoll = s.nodes.get("tp-unified-tasks-list").children[0];
+  const statsAfterPoll = cardAfterPoll.children[1].children[2].children[0].children[1];
+  assert.equal(cardAfterPoll, cardBefore);
+  assert.equal(statsAfterPoll, statsBefore);
+  assert.equal(statsAfterPoll.scrollLeft, 150);
+  assert.match(JSON.stringify(cardAfterPoll), /3688\/12392/);
+  assert.match(JSON.stringify(cardAfterPoll), /入库 10410/);
+
+  // 3) Structural state transition (RUNNING -> SUCCEEDED) remounts card and restores persisted scrollLeft
+  s.run(`
+    tpTasksApiCache[0].is_running = false;
+    tpTasksApiCache[0].active_run_id = "";
+    tpTasksApiCache[0].last_run.state = "SUCCEEDED";
+    renderTpTasksFromCache();
+  `);
+  const cardAfterFinish = s.nodes.get("tp-unified-tasks-list").children[0];
+  const statsAfterFinish = cardAfterFinish.children[1].children[2].children[0].children[1];
+  assert.notEqual(cardAfterFinish, cardBefore);
+  assert.equal(statsAfterFinish.scrollLeft, 150);
+});

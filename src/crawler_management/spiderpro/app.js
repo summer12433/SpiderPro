@@ -3914,9 +3914,10 @@ if (IS_REAL_BROWSER && typeof document !== "undefined" && typeof document.addEve
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("focus", () => {
       if (document.hidden) return;
+      if (typeof tpTaskStripActiveDragCount === "number" && tpTaskStripActiveDragCount > 0) return;
       if (document.querySelector('.page[data-view="runs"].active, .page[data-view="schedules"].active')
           && typeof loadTpTasksList === "function"
-          && Date.now() - tpTasksLastLoadAt >= 3000) {
+          && Date.now() - tpTasksLastLoadAt >= 8000) {
         loadTpTasksList().catch(() => null);
       }
     });
@@ -13445,6 +13446,18 @@ function stopTpTasksPoll() {
   }
 }
 
+let tpTaskStripActiveDragCount = 0;
+let tpTasksRenderDeferred = false;
+const tpTaskScrollState = new Map();
+const tpTaskCardMeta = new WeakMap();
+
+function flushDeferredTpTasksRender() {
+  if (tpTaskStripActiveDragCount <= 0 && tpTasksRenderDeferred) {
+    tpTasksRenderDeferred = false;
+    renderTpTasksFromCache();
+  }
+}
+
 async function loadTpTasksList() {
   if (!IS_REAL_BROWSER) return;
   tpTasksLastLoadAt = Date.now();
@@ -13454,7 +13467,12 @@ async function loadTpTasksList() {
     const res = await request("/api/v1/spiderpro/tasks").catch(() => null);
     if (res && Array.isArray(res.tasks)) {
       tpTasksApiCache = res.tasks;
-      renderTpTasksFromCache();
+      if (tpTaskStripActiveDragCount > 0) {
+        tpTasksRenderDeferred = true;
+      } else {
+        tpTasksRenderDeferred = false;
+        renderTpTasksFromCache();
+      }
       hasRunning = res.tasks.some((t) => Boolean(t && t.is_running));
     } else if (Array.isArray(tpTasksApiCache)) {
       hasRunning = tpTasksApiCache.some((t) => Boolean(t && t.is_running));
@@ -13513,100 +13531,662 @@ function isTaskRunPrevNightCycle(it) {
   return isTaskRunTodayOrLive(it);
 }
 
-function bindTpHorizDragAndWheelScroll(el) {
+function bindTpHorizDragAndWheelScroll(el, scrollKey = "") {
   if (!el || typeof el.addEventListener !== "function") return;
   let dragging = false;
   let startX = 0;
   let startScrollLeft = 0;
+  const hasWinEvents = Boolean(typeof window !== "undefined" && typeof window.addEventListener === "function" && typeof window.removeEventListener === "function");
+
+  const persistScroll = (val) => {
+    if (scrollKey) tpTaskScrollState.set(scrollKey, Math.max(0, Number(val) || 0));
+  };
+
+  el.addEventListener("scroll", () => {
+    persistScroll(el.scrollLeft);
+  });
+
   el.addEventListener("wheel", (e) => {
-    if ((el.scrollWidth || 0) <= (el.clientWidth || 0) + 1) return;
+    const maxScroll = Math.max(0, (el.scrollWidth || 0) - (el.clientWidth || 0));
+    if (maxScroll <= 1) return;
     const dy = Number(e && e.deltaY) || 0;
     const dx = Number(e && e.deltaX) || 0;
-    if (dy !== 0 && Math.abs(dy) >= Math.abs(dx)) {
+    const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+    if (delta === 0) return;
+    const prev = Number(el.scrollLeft || 0);
+    const next = Math.max(0, Math.min(maxScroll, prev + delta));
+    if (next !== prev) {
       if (typeof e.preventDefault === "function") e.preventDefault();
-      el.scrollLeft = (el.scrollLeft || 0) + dy;
+      el.scrollLeft = next;
+      persistScroll(next);
     }
   }, { passive: false });
-  el.addEventListener("mousedown", (e) => {
-    if ((e && e.button !== undefined && e.button !== 0) || (el.scrollWidth || 0) <= (el.clientWidth || 0) + 1) return;
-    dragging = true;
-    startX = Number((e && (e.pageX ?? e.clientX)) || 0);
-    startScrollLeft = Number(el.scrollLeft || 0);
-    if (el.classList && typeof el.classList.add === "function") el.classList.add("is-dragging");
-  });
-  el.addEventListener("mousemove", (e) => {
+
+  const onMove = (e) => {
     if (!dragging) return;
     if (e && typeof e.preventDefault === "function") e.preventDefault();
-    const curX = Number((e && (e.pageX ?? e.clientX)) || 0);
-    el.scrollLeft = Math.max(0, startScrollLeft - (curX - startX));
-  });
+    const maxScroll = Math.max(0, (el.scrollWidth || 0) - (el.clientWidth || 0));
+    const curX = Number((e && (e.clientX ?? e.pageX)) || 0);
+    const next = Math.max(0, Math.min(maxScroll > 0 ? maxScroll : Infinity, startScrollLeft - (curX - startX)));
+    el.scrollLeft = next;
+    persistScroll(next);
+  };
+
   const stopDrag = () => {
     if (!dragging) return;
     dragging = false;
+    tpTaskStripActiveDragCount = Math.max(0, tpTaskStripActiveDragCount - 1);
     if (el.classList && typeof el.classList.remove === "function") el.classList.remove("is-dragging");
+    if (hasWinEvents) {
+      window.removeEventListener("mousemove", onMove, true);
+      window.removeEventListener("mouseup", stopDrag, true);
+    }
+    flushDeferredTpTasksRender();
   };
-  el.addEventListener("mouseup", stopDrag);
-  el.addEventListener("mouseleave", stopDrag);
+
+  el.addEventListener("mousedown", (e) => {
+    if ((e && e.button !== undefined && e.button !== 0) || (el.scrollWidth || 0) <= (el.clientWidth || 0) + 1) return;
+    const ch = Number(el.clientHeight || 0);
+    if (ch > 0 && e && e.target === el) {
+      const hitScrollbarByOffset = typeof e.offsetY === "number" && (el.offsetHeight || 0) > ch && e.offsetY >= ch;
+      let hitScrollbarByRect = false;
+      if (!hitScrollbarByOffset && typeof el.getBoundingClientRect === "function" && typeof e.clientY === "number") {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.height > ch && (e.clientY - rect.top) >= ch) {
+          hitScrollbarByRect = true;
+        }
+      }
+      if (hitScrollbarByOffset || hitScrollbarByRect) {
+        // User clicked the native horizontal scrollbar thumb/track: never run reverse grab-pan,
+        // and pause background DOM refreshes until mouseup so thumb dragging never snaps back.
+        tpTaskStripActiveDragCount += 1;
+        const onScrollbarUp = () => {
+          tpTaskStripActiveDragCount = Math.max(0, tpTaskStripActiveDragCount - 1);
+          if (hasWinEvents) window.removeEventListener("mouseup", onScrollbarUp, true);
+          persistScroll(el.scrollLeft);
+          flushDeferredTpTasksRender();
+        };
+        if (hasWinEvents) window.addEventListener("mouseup", onScrollbarUp, true);
+        return;
+      }
+    }
+    dragging = true;
+    tpTaskStripActiveDragCount += 1;
+    startX = Number((e && (e.clientX ?? e.pageX)) || 0);
+    startScrollLeft = Number(el.scrollLeft || 0);
+    if (el.classList && typeof el.classList.add === "function") el.classList.add("is-dragging");
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    if (hasWinEvents) {
+      window.addEventListener("mousemove", onMove, true);
+      window.addEventListener("mouseup", stopDrag, true);
+    }
+  });
+
+  if (!hasWinEvents) {
+    el.addEventListener("mousemove", onMove);
+    el.addEventListener("mouseup", stopDrag);
+    el.addEventListener("mouseleave", stopDrag);
+  }
+
+  el.addEventListener("touchstart", () => {
+    tpTaskStripActiveDragCount += 1;
+  }, { passive: true });
+  const onTouchEnd = () => {
+    tpTaskStripActiveDragCount = Math.max(0, tpTaskStripActiveDragCount - 1);
+    persistScroll(el.scrollLeft);
+    flushDeferredTpTasksRender();
+  };
+  el.addEventListener("touchend", onTouchEnd, { passive: true });
+  el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+}
+
+function syncTpSelectOptionsIfChanged(sel, defaultLabel, pairs) {
+  if (!sel) return;
+  const prev = sel.value;
+  const sig = pairs.map((p) => p[0] + "\t" + p[1]).join("\n");
+  if (sel.dataset && sel.dataset.optSig === sig && sel.children && sel.children.length === pairs.length + 1) {
+    return;
+  }
+  if (sel.dataset) sel.dataset.optSig = sig;
+  sel.textContent = "";
+  const b0 = document.createElement("option");
+  b0.value = "";
+  b0.textContent = defaultLabel;
+  sel.appendChild(b0);
+  const valSet = new Set();
+  for (const [val, lbl] of pairs) {
+    valSet.add(val);
+    const o = document.createElement("option");
+    o.value = val;
+    o.textContent = lbl;
+    sel.appendChild(o);
+  }
+  if (valSet.has(prev)) sel.value = prev;
+}
+
+function syncTpStatPillsInPlace(statWrap, pillSpecs) {
+  for (let i = 0; i < pillSpecs.length; i += 1) {
+    const spec = pillSpecs[i];
+    let sp = statWrap.children[i];
+    if (!sp) {
+      sp = document.createElement("span");
+      statWrap.appendChild(sp);
+    }
+    if (sp.className !== spec.cls) sp.className = spec.cls;
+    if (sp.textContent !== spec.text) sp.textContent = spec.text;
+    if (spec.title) {
+      if (sp.title !== spec.title) sp.title = spec.title;
+    } else if (sp.title) {
+      sp.removeAttribute("title");
+    }
+  }
+  while (statWrap.children.length > pillSpecs.length) {
+    if (typeof statWrap.removeChild === "function") {
+      statWrap.removeChild(statWrap.lastElementChild || statWrap.children[statWrap.children.length - 1]);
+    } else {
+      statWrap.children.pop();
+    }
+  }
+}
+
+function reconcileTpTaskCardsContainer(box, desiredCards) {
+  if (!box) return;
+  if (typeof box.insertBefore !== "function" || typeof box.removeChild !== "function") {
+    const same = Array.isArray(box.children)
+      && box.children.length === desiredCards.length
+      && desiredCards.every((c, idx) => box.children[idx] === c);
+    if (!same) {
+      box.textContent = "";
+      for (const c of desiredCards) box.appendChild(c);
+    }
+    return;
+  }
+  const desiredSet = new Set(desiredCards);
+  for (const child of Array.from(box.childNodes)) {
+    if (!desiredSet.has(child)) {
+      box.removeChild(child);
+    }
+  }
+  let cursor = box.firstChild;
+  for (const card of desiredCards) {
+    if (card === cursor) {
+      cursor = cursor.nextSibling;
+    } else {
+      box.insertBefore(card, cursor);
+    }
+  }
+}
+
+function buildTpTaskCardView(t) {
+  const it = {
+    id: t.id,
+    scheduleId: t.schedule_id || t.id,
+    isSchedule: t.is_schedule,
+    schedule: { schedule_id: t.schedule_id || t.id },
+    templateId: t.template_id,
+    workerId: t.worker_id,
+    nodeStrategy: t.node_strategy || "SPECIFIC",
+    firstStartAt: t.first_start_at || "",
+    onceAt: t.once_at || "",
+    timeoutSec: Number(t.timeout_sec) || 900,
+    maxConcurrency: Number(t.max_concurrency) || 1,
+    tags: t.tags || [],
+    activeRunId: t.active_run_id || "",
+    isRunning: Boolean(t.is_running),
+    hasError: Boolean(t.has_error),
+    projectId: t.project_id,
+    envId: t.env_id,
+    description: t.description,
+    command: t.command,
+    backfillCommand: t.backfill_command || "",
+    backfillTemplateId: t.backfill_template_id || "",
+    headed: Boolean(t.headed),
+    triggerKind: t.trigger_kind,
+    intervalValue: t.interval_value,
+    intervalUnit: t.interval_unit,
+    cronExpr: t.cron_expr,
+    schedRule: t.sched_rule,
+    nextRun: t.next_run ? formatMasterTime(t.next_run) : "未调度",
+    lastRun: t.last_run,
+    active: t.active,
+  };
+  const showTodayTel = isTaskRunTodayOrLive(it);
+  const prevNightCycle = isTaskRunPrevNightCycle(it);
+  const lrTel = (showTodayTel && it.lastRun && it.lastRun.telemetry) ? it.lastRun.telemetry : null;
+  const effHasError = Boolean(!it.isRunning && it.hasError && showTodayTel);
+  const emptyCnt = lrTel ? Number(lrTel.empty_results ?? lrTel.no_nonstop_routes ?? 0) : 0;
+  const isHighHealthNonZero = Boolean(
+    effHasError && lrTel
+    && lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined
+    && Number(lrTel.request_health_rate_pct) >= 95
+    && Number(lrTel.technical_failures || 0) === 0
+    && (Number(lrTel.requests_succeeded || 0) + emptyCnt) > 0
+  );
+  const isMinorPartialTechFail = Boolean(
+    effHasError && lrTel && !isHighHealthNonZero
+    && Number(lrTel.progress_pct || 0) >= 99
+    && Number(lrTel.request_health_rate_pct || 0) >= 98
+    && Number(lrTel.technical_failures || 0) > 0
+    && Number(lrTel.requests_succeeded || 0) > 0
+  );
+  const badgeCls = "tp-pill " + (
+    it.isRunning ? "tp-pill-green"
+      : ((isHighHealthNonZero || isMinorPartialTechFail) ? "tp-pill-amber"
+        : (effHasError ? "tp-pill-red" : (it.active ? "tp-pill-green" : "tp-pill-amber")))
+  );
+  const badgeText = it.isRunning ? "▶ 运行中"
+    : (isHighHealthNonZero ? "局部空结果"
+      : (isMinorPartialTechFail ? "局部异常"
+        : (effHasError ? "错误" : (it.active ? "活跃" : "已暂停"))));
+  let badgeTitle = "";
+  if (isHighHealthNonZero) {
+    badgeTitle = "执行退出码非 0，但技术异常 0 · 请求健康率 " + lrTel.request_health_rate_pct + "%（业务空结果不计为技术故障）";
+  } else if (isMinorPartialTechFail) {
+    badgeTitle = "上轮已完成主体采集（健康率 " + lrTel.request_health_rate_pct + "%），残留 " + Number(lrTel.technical_failures || 0) + " 条网络技术异常";
+  }
+
+  const hasTelBox = Boolean(
+    lrTel && (lrTel.progress_total > 0 || (lrTel.requests_succeeded || 0) + (lrTel.requests_failed || 0) + (lrTel.items_succeeded || 0) + (lrTel.items_failed || 0) > 0)
+  );
+  let titleText = "";
+  const statPills = [];
+  let hasBar = false;
+  let barCls = "";
+  let barVal = 0;
+  let idleTitleText = "";
+  let idleSubText = "";
+
+  if (hasTelBox) {
+    const cyclePrefix = prevNightCycle
+      ? ("上轮 (" + formatMasterTime(it.lastRun.created_at || it.lastRun.finished_at).slice(5, 16) + ") · ")
+      : "";
+    titleText = lrTel.progress_total > 0
+      ? (cyclePrefix + "采集进度 " + (lrTel.progress_label || (lrTel.progress_current + "/" + lrTel.progress_total + " (" + lrTel.progress_pct + "%)")))
+      : (cyclePrefix + "最近采集统计");
+    const reqTot = (lrTel.requests_succeeded || 0) + (lrTel.requests_failed || 0);
+    const rateSrc = (lrTel.task_success_rate_pct !== null && lrTel.task_success_rate_pct !== undefined)
+      ? lrTel.task_success_rate_pct
+      : lrTel.route_success_rate_pct;
+    const rateVal = rateSrc !== null && rateSrc !== undefined
+      ? rateSrc
+      : (reqTot > 0 ? Number(((lrTel.requests_succeeded || 0) * 100 / reqTot).toFixed(1)) : null);
+    if (rateVal !== null) {
+      statPills.push({
+        cls: "tp-stat-rate",
+        text: "成功率 " + rateVal + "%",
+        title: (lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined)
+          ? ("有数据命中率 " + rateVal + "% · 非技术异常率 " + lrTel.request_health_rate_pct + "%")
+          : "",
+      });
+    }
+    if (lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined && emptyCnt > 0) {
+      const hVal = Number(lrTel.request_health_rate_pct);
+      statPills.push({
+        cls: "tp-stat-health" + (hVal < 95 ? " is-warn" : ""),
+        text: "健康 " + hVal + "%",
+        title: "非技术异常健康率（仅排除真实超时/协议异常，业务空结果不计为技术故障）",
+      });
+    }
+    statPills.push({
+      cls: "tp-stat-ok",
+      text: "成功 " + (lrTel.requests_succeeded ?? 0) + (lrTel.items_succeeded && lrTel.items_succeeded !== lrTel.requests_succeeded ? (" (数据 " + lrTel.items_succeeded + ")") : ""),
+      title: "",
+    });
+    const techFailCnt = Number(lrTel.technical_failures || 0);
+    const hasSplit = emptyCnt > 0 || techFailCnt > 0;
+    statPills.push({
+      cls: "tp-stat-fail",
+      text: "失败 " + (lrTel.requests_failed ?? 0) + (hasSplit ? (" (" + (emptyCnt > 0 ? ("空结果" + emptyCnt + "·") : "") + "异常" + techFailCnt + ")") : ""),
+      title: (Array.isArray(lrTel.top_failure_reasons) && lrTel.top_failure_reasons.length)
+        ? lrTel.top_failure_reasons.map((fr) => fr.reason + " (" + fr.count + ")").join(" | ")
+        : "",
+    });
+    if ((lrTel.stored_succeeded || 0) > 0 || (lrTel.stored_failed || 0) > 0) {
+      statPills.push({
+        cls: "tp-stat-store",
+        text: "入库 " + (lrTel.stored_succeeded ?? 0) + (lrTel.stored_failed ? ("/败" + lrTel.stored_failed) : ""),
+        title: "",
+      });
+    }
+    if ((lrTel.requests_retried || 0) > 0) {
+      statPills.push({
+        cls: "tp-stat-retry",
+        text: "重试 " + lrTel.requests_retried,
+        title: "",
+      });
+    }
+    if (lrTel.progress_total > 0) {
+      hasBar = true;
+      barCls = "tp-crawl-progress-bar" + (it.isRunning ? " is-running" : "");
+      barVal = Math.max(0, Math.min(100, Number(lrTel.progress_pct) || 0));
+    }
+  } else {
+    const prevRunShort = (it.lastRun && (it.lastRun.created_at || it.lastRun.finished_at))
+      ? formatMasterTime(it.lastRun.created_at || it.lastRun.finished_at).slice(5, 16)
+      : "";
+    idleTitleText = !it.active
+      ? "任务已暂停"
+      : (prevRunShort ? ("上次已于 " + prevRunShort + " 运行") : "今日待运行");
+    idleSubText = !it.active
+      ? "恢复调度或手动点击运行后展示实时统计"
+      : ((it.nextRun && it.nextRun !== "未调度")
+        ? ((prevRunShort ? "本轮待触发 · 下次计划 " : "下次计划 ") + it.nextRun)
+        : "等待下次计划触发或手动运行");
+  }
+
+  const hasLogRun = Boolean(it.lastRun && it.lastRun.run_id);
+  const metaTriplet = [
+    it.schedRule,
+    it.nextRun,
+    it.lastRun ? formatMasterTime(it.lastRun.created_at) : "-",
+  ];
+  const structSig = [
+    it.id,
+    Boolean(it.isSchedule),
+    Boolean(it.active),
+    Boolean(it.isRunning),
+    String(it.activeRunId || ""),
+    String(it.templateId || ""),
+    String(it.workerId || ""),
+    String(it.backfillTemplateId || ""),
+    Boolean(it.backfillCommand),
+    hasTelBox,
+    hasBar,
+    hasLogRun,
+  ].join("\x1f");
+
+  return {
+    it, hasTelBox, hasBar, hasLogRun,
+    badgeCls, badgeText, badgeTitle,
+    titleText, statPills, barCls, barVal,
+    idleTitleText, idleSubText, metaTriplet, structSig,
+  };
+}
+
+function applyTpTaskCardViewInPlace(meta, view) {
+  meta.it = view.it;
+  const { it } = view;
+  const wantChecked = tpSelectedTaskIds.has(it.id);
+  if (meta.chk.checked !== wantChecked) meta.chk.checked = wantChecked;
+  const descTitle = it.description || "无描述";
+  if (meta.infoIco.title !== descTitle) meta.infoIco.title = descTitle;
+  if (meta.badge.className !== view.badgeCls) meta.badge.className = view.badgeCls;
+  if (meta.badge.textContent !== view.badgeText) meta.badge.textContent = view.badgeText;
+  if (view.badgeTitle) {
+    if (meta.badge.title !== view.badgeTitle) meta.badge.title = view.badgeTitle;
+  } else if (meta.badge.title) {
+    meta.badge.removeAttribute("title");
+  }
+  if (meta.bfBadge && it.backfillCommand) {
+    const bfTitle = "局部技术异常时自动触发断点补采:\n" + it.backfillCommand;
+    if (meta.bfBadge.title !== bfTitle) meta.bfBadge.title = bfTitle;
+  }
+  const cmdTxt = it.command || "python main.py";
+  const cmdTitle = "点击展开/收起完整命令\n" + cmdTxt;
+  if (meta.cmdLine.textContent !== cmdTxt) meta.cmdLine.textContent = cmdTxt;
+  if (meta.cmdLine.title !== cmdTitle) meta.cmdLine.title = cmdTitle;
+
+  if (view.hasTelBox) {
+    if (meta.leftLbl.textContent !== view.titleText) meta.leftLbl.textContent = view.titleText;
+    syncTpStatPillsInPlace(meta.statWrap, view.statPills);
+    if (view.hasBar && meta.bar) {
+      if (meta.bar.className !== view.barCls) meta.bar.className = view.barCls;
+      if (Number(meta.bar.value) !== view.barVal) meta.bar.value = view.barVal;
+    }
+  } else {
+    if (meta.idleTitle.textContent !== view.idleTitleText) meta.idleTitle.textContent = view.idleTitleText;
+    if (meta.idleSub.textContent !== view.idleSubText) meta.idleSub.textContent = view.idleSubText;
+  }
+
+  for (let i = 0; i < 3; i += 1) {
+    if (meta.metaVals[i] && meta.metaVals[i].textContent !== view.metaTriplet[i]) {
+      meta.metaVals[i].textContent = view.metaTriplet[i];
+    }
+  }
+}
+
+function createTpTaskCardElement(view) {
+  const { it } = view;
+  const meta = { it, structSig: view.structSig, metaVals: [] };
+  const card = document.createElement("article");
+  card.className = "tp-task-card-with-chk";
+
+  const chk = document.createElement("input");
+  chk.type = "checkbox";
+  chk.checked = tpSelectedTaskIds.has(it.id);
+  chk.addEventListener("change", () => {
+    const curId = meta.it.id;
+    if (chk.checked) tpSelectedTaskIds.add(curId);
+    else tpSelectedTaskIds.delete(curId);
+    syncTpTasksBatchBar();
+  });
+  meta.chk = chk;
+
+  const main = document.createElement("div");
+  main.className = "tp-task-main";
+  const titleRow = document.createElement("div");
+  titleRow.className = "tp-task-title-row";
+  const st = document.createElement("strong");
+  st.textContent = it.id;
+  const infoIco = document.createElement("span");
+  infoIco.className = "panel-meta";
+  infoIco.title = it.description || "无描述";
+  infoIco.textContent = "ⓘ";
+  meta.infoIco = infoIco;
+
+  const badge = document.createElement("span");
+  badge.className = view.badgeCls;
+  badge.textContent = view.badgeText;
+  if (view.badgeTitle) badge.title = view.badgeTitle;
+  meta.badge = badge;
+
+  titleRow.appendChild(st);
+  titleRow.appendChild(infoIco);
+  titleRow.appendChild(badge);
+  if (it.backfillCommand) {
+    const bfBadge = document.createElement("span");
+    bfBadge.className = "tp-pill tp-pill-blue sp-backfill-pill";
+    bfBadge.textContent = "🔄 自动补采";
+    bfBadge.title = "局部技术异常时自动触发断点补采:\n" + it.backfillCommand;
+    titleRow.appendChild(bfBadge);
+    meta.bfBadge = bfBadge;
+  }
+
+  const cmdLine = document.createElement("code");
+  cmdLine.className = "tp-cmd-code-line";
+  cmdLine.textContent = it.command || "python main.py";
+  cmdLine.title = "点击展开/收起完整命令\n" + (it.command || "python main.py");
+  cmdLine.addEventListener("click", () => {
+    if (cmdLine.classList) cmdLine.classList.toggle("is-expanded");
+  });
+  meta.cmdLine = cmdLine;
+  main.appendChild(titleRow);
+  main.appendChild(cmdLine);
+
+  if (view.hasTelBox) {
+    const progBox = document.createElement("div");
+    progBox.className = "tp-crawl-progress-box";
+    const headLine = document.createElement("div");
+    headLine.className = "tp-crawl-progress-head";
+    const leftLbl = document.createElement("span");
+    leftLbl.className = "tp-crawl-progress-title";
+    leftLbl.textContent = view.titleText;
+    const statWrap = document.createElement("span");
+    statWrap.className = "tp-crawl-progress-stats";
+    syncTpStatPillsInPlace(statWrap, view.statPills);
+    bindTpHorizDragAndWheelScroll(leftLbl, it.id + ":title");
+    bindTpHorizDragAndWheelScroll(statWrap, it.id + ":stats");
+    headLine.appendChild(leftLbl);
+    headLine.appendChild(statWrap);
+    progBox.appendChild(headLine);
+    meta.leftLbl = leftLbl;
+    meta.statWrap = statWrap;
+    if (view.hasBar) {
+      const bar = document.createElement("progress");
+      bar.className = view.barCls;
+      bar.max = 100;
+      bar.value = view.barVal;
+      progBox.appendChild(bar);
+      meta.bar = bar;
+    }
+    main.appendChild(progBox);
+  } else {
+    const idleBox = document.createElement("div");
+    idleBox.className = "tp-crawl-progress-box is-idle";
+    const idleHead = document.createElement("div");
+    idleHead.className = "tp-crawl-progress-head";
+    const idleTitle = document.createElement("span");
+    idleTitle.className = "tp-crawl-progress-title";
+    idleTitle.textContent = view.idleTitleText;
+    const idleSub = document.createElement("span");
+    idleSub.className = "tp-crawl-progress-stats";
+    idleSub.textContent = view.idleSubText;
+    idleHead.appendChild(idleTitle);
+    idleHead.appendChild(idleSub);
+    const idleBar = document.createElement("progress");
+    idleBar.className = "tp-crawl-progress-bar is-idle";
+    idleBar.max = 100;
+    idleBar.value = 0;
+    idleBox.appendChild(idleHead);
+    idleBox.appendChild(idleBar);
+    main.appendChild(idleBox);
+    meta.idleTitle = idleTitle;
+    meta.idleSub = idleSub;
+  }
+
+  const metaCols = document.createElement("div");
+  metaCols.className = "tp-horiz-meta-cols";
+  for (const [mLbl, mVal] of [
+    ["调度", view.metaTriplet[0]],
+    ["下次运行", view.metaTriplet[1]],
+    ["上次运行", view.metaTriplet[2]],
+  ]) {
+    const mc = document.createElement("div");
+    const ms = document.createElement("small");
+    ms.textContent = mLbl;
+    const mv = document.createElement("span");
+    mv.textContent = mVal;
+    mc.appendChild(ms);
+    mc.appendChild(mv);
+    metaCols.appendChild(mc);
+    meta.metaVals.push(mv);
+  }
+
+  const acts = document.createElement("div");
+  acts.className = "row-actions";
+  if (it.isSchedule) {
+    const pBtn = button(it.active ? "⏸" : "▶", async () => {
+      const cur = meta.it;
+      await post("/api/v1/schedules/" + segment(cur.scheduleId || cur.id) + "/state", { enabled: !cur.active });
+      showToast((cur.active ? "已暂停" : "已恢复") + "任务 " + cur.id);
+      await Promise.all([loadSchedules(), loadTpTasksList()]);
+    }, true, "secondary-button tp-icon-act-btn");
+    pBtn.title = it.active ? "暂停调度" : "恢复调度";
+    acts.appendChild(pBtn);
+  }
+  acts.appendChild(button("▶ 运行", async () => {
+    const cur = meta.it;
+    try {
+      const created = await post("/api/v1/runs", { template_id: cur.templateId, worker_id: cur.workerId });
+      showToast("已派发任务 Run " + short(created.run_id, 12));
+      await Promise.all([loadRuns(), loadTpTasksList()]);
+    } catch (err) {
+      const code = String((err && (err.code || err.message)) || err || "");
+      if (code.includes("MANAGEMENT_PROJECT_NOT_DEPLOYED")) {
+        showToast("项目版本尚未同步到节点 " + cur.workerId + "（刚上传请等 3–15 秒重试；远程节点请确认 Go Worker Agent 已连 443 端口）", "warn");
+        return;
+      }
+      throw err;
+    }
+  }, true, "primary-button tp-dark-btn tp-task-act-pill"));
+  if (it.backfillTemplateId) {
+    const bfBtn = button("🔄 补采", async () => {
+      const cur = meta.it;
+      try {
+        const created = await post("/api/v1/runs", { template_id: cur.backfillTemplateId, worker_id: cur.workerId });
+        showToast("已派发断点补采 Run " + short(created.run_id, 12));
+        await Promise.all([loadRuns(), loadTpTasksList()]);
+      } catch (err) {
+        const code = String((err && (err.code || err.message)) || err || "");
+        if (code.includes("MANAGEMENT_PROJECT_NOT_DEPLOYED")) {
+          showToast("项目版本尚未同步到节点 " + cur.workerId + "，请稍后重试", "warn");
+          return;
+        }
+        throw err;
+      }
+    }, true, "secondary-button tp-task-act-pill");
+    bfBtn.title = "手动触发一次断点补采:\n" + (it.backfillCommand || it.backfillTemplateId);
+    acts.appendChild(bfBtn);
+  }
+  if (it.activeRunId) {
+    acts.appendChild(button("⏹ 终止", async () => {
+      const cur = meta.it;
+      await post("/api/v1/runs/" + segment(cur.activeRunId) + "/cancel", {});
+      showToast("已强制终止运行实例 " + short(cur.activeRunId, 10));
+      await Promise.all([loadRuns(), loadTpTasksList()]);
+    }, true, "danger-button tp-icon-act-btn tp-task-act-pill"));
+  }
+  const hBtn = button("🕒", () => openTpTaskHistoryModal(meta.it), false, "secondary-button tp-icon-act-btn");
+  hBtn.title = "执行历史";
+  acts.appendChild(hBtn);
+  const lBtn = button("▤", () => {
+    const cur = meta.it;
+    if (cur.lastRun && cur.lastRun.run_id) openTpLogDrawer(cur.lastRun.run_id, cur.id);
+  }, false, "secondary-button tp-icon-act-btn");
+  if (view.hasLogRun) {
+    lBtn.title = "查看运行日志";
+  } else {
+    lBtn.disabled = true;
+    lBtn.title = "暂无运行日志";
+  }
+  acts.appendChild(lBtn);
+  const eBtn = button("✎", () => openTpCreateTaskModal(meta.it), true, "secondary-button tp-icon-act-btn");
+  eBtn.title = "编辑任务";
+  acts.appendChild(eBtn);
+  const dBtn = button("🗑", async () => {
+    const cur = meta.it;
+    await post("/api/v1/spiderpro/entities", { entity_type: "task", entity_id: cur.id, action: "DELETE", payload: {} });
+    tpSelectedTaskIds.delete(cur.id);
+    syncTpTasksBatchBar();
+    showToast("已删除任务 " + cur.id);
+    await loadTpTasksList();
+  }, true, "danger-button tp-icon-act-btn");
+  dBtn.title = "删除任务";
+  acts.appendChild(dBtn);
+
+  card.appendChild(chk);
+  card.appendChild(main);
+  card.appendChild(metaCols);
+  card.appendChild(acts);
+  tpTaskCardMeta.set(card, meta);
+  return card;
 }
 
 function renderTpTasksFromCache() {
   const list = Array.isArray(tpTasksApiCache) ? tpTasksApiCache : [];
   const box = $("tp-unified-tasks-list");
   if (!box) return;
-  box.textContent = "";
   const nSel = $("tp-task-card-node-filter");
   const pSel = $("tp-task-card-proj-filter");
   const eSel = $("tp-task-card-env-filter");
   const tSel = $("tp-task-card-tag-filter");
 
-  // Dynamically populate filter dropdowns (nodes, projects, envs, tags)
-  if (nSel) {
-    const prev = nSel.value;
-    nSel.textContent = "";
-    const b0 = document.createElement("option"); b0.value = ""; b0.textContent = "⊕ 节点"; nSel.appendChild(b0);
-    const nSet = new Set((cache.workers || []).map((w) => w.worker_id));
-    for (const t of list) if (t.worker_id) nSet.add(t.worker_id);
-    for (const wid of nSet) {
-      const o = document.createElement("option");
-      o.value = wid;
-      o.textContent = formatWorkerDisplayLabel(wid);
-      nSel.appendChild(o);
-    }
-    if (nSet.has(prev)) nSel.value = prev;
-  }
-  if (pSel) {
-    const prev = pSel.value;
-    pSel.textContent = "";
-    const b0 = document.createElement("option"); b0.value = ""; b0.textContent = "⊕ 项目"; pSel.appendChild(b0);
-    const pSet = new Set((cache.projects || []).map((p) => p.project_id));
-    for (const t of list) if (t.project_id) pSet.add(t.project_id);
-    for (const pid of pSet) {
-      const o = document.createElement("option"); o.value = pid; o.textContent = pid; pSel.appendChild(o);
-    }
-    if (pSet.has(prev)) pSel.value = prev;
-  }
-  if (eSel) {
-    const prev = eSel.value;
-    eSel.textContent = "";
-    const b0 = document.createElement("option"); b0.value = ""; b0.textContent = "⊕ 环境"; eSel.appendChild(b0);
-    const eSet = new Set((cache.runtimes || []).map((r) => r.profile_id));
-    for (const t of list) if (t.env_id) eSet.add(t.env_id);
-    for (const eid of eSet) {
-      const o = document.createElement("option"); o.value = eid; o.textContent = eid; eSel.appendChild(o);
-    }
-    if (eSet.has(prev)) eSel.value = prev;
-  }
-  if (tSel) {
-    const prev = tSel.value;
-    tSel.textContent = "";
-    const b0 = document.createElement("option"); b0.value = ""; b0.textContent = "⊕ 标签"; tSel.appendChild(b0);
-    const tagSet = new Set();
-    for (const t of list) for (const tg of (t.tags || [])) tagSet.add(tg);
-    for (const tg of tagSet) {
-      const o = document.createElement("option"); o.value = tg; o.textContent = "🏷 " + tg; tSel.appendChild(o);
-    }
-    if (tagSet.has(prev)) tSel.value = prev;
-  }
+  // Dynamically populate filter dropdowns only when option list changes (never slam open dropdowns on 2.5s poll)
+  const nSet = new Set((cache.workers || []).map((w) => w.worker_id));
+  for (const t of list) if (t.worker_id) nSet.add(t.worker_id);
+  syncTpSelectOptionsIfChanged(nSel, "⊕ 节点", [...nSet].map((wid) => [wid, formatWorkerDisplayLabel(wid)]));
+
+  const pSet = new Set((cache.projects || []).map((p) => p.project_id));
+  for (const t of list) if (t.project_id) pSet.add(t.project_id);
+  syncTpSelectOptionsIfChanged(pSel, "⊕ 项目", [...pSet].map((pid) => [pid, pid]));
+
+  const eSet = new Set((cache.runtimes || []).map((r) => r.profile_id));
+  for (const t of list) if (t.env_id) eSet.add(t.env_id);
+  syncTpSelectOptionsIfChanged(eSel, "⊕ 环境", [...eSet].map((eid) => [eid, eid]));
+
+  const tagSet = new Set();
+  for (const t of list) for (const tg of (t.tags || [])) tagSet.add(tg);
+  syncTpSelectOptionsIfChanged(tSel, "⊕ 标签", [...tagSet].map((tg) => [tg, "🏷 " + tg]));
 
   const nodeF = nSel ? nSel.value : "";
   const projF = pSel ? pSel.value : "";
@@ -13629,329 +14209,60 @@ function renderTpTasksFromCache() {
     if (qF && ![t.id, t.description, t.project_id, t.env_id, t.worker_id, t.command, ...(t.tags || [])].join(" ").toLowerCase().includes(qF)) return false;
     return true;
   });
+
+  // Snapshot existing cards & their live scrollLeft before any reconciliation
+  const existingByTaskId = new Map();
+  const prevChildren = Array.from(box.children || []);
+  for (const child of prevChildren) {
+    const m = tpTaskCardMeta.get(child);
+    if (m && m.it && m.it.id) {
+      if (m.leftLbl && Number(m.leftLbl.scrollLeft) > 0) {
+        tpTaskScrollState.set(m.it.id + ":title", Number(m.leftLbl.scrollLeft));
+      }
+      if (m.statWrap && Number(m.statWrap.scrollLeft) > 0) {
+        tpTaskScrollState.set(m.it.id + ":stats", Number(m.statWrap.scrollLeft));
+      }
+      existingByTaskId.set(m.it.id, { card: child, meta: m });
+    }
+  }
+
   if (!filtered.length) {
     emptyText(box, "未找到匹配任务，点击右上角「+ 创建任务」开始。");
     renderTpStandardPager("tp-tasks-pager-bar", 0, tpPagerStates.tasks, renderTpTasksFromCache);
+    syncTpTasksBatchBar();
     return;
   }
+
   const pagedTasks = sliceByTpPager(filtered, tpPagerStates.tasks);
   renderTpStandardPager("tp-tasks-pager-bar", filtered.length, tpPagerStates.tasks, renderTpTasksFromCache);
+
+  const desiredCards = [];
+  const newlyMounted = [];
   for (const t of pagedTasks) {
-    const it = {
-      id: t.id,
-      scheduleId: t.schedule_id || t.id,
-      isSchedule: t.is_schedule,
-      schedule: { schedule_id: t.schedule_id || t.id },
-      templateId: t.template_id,
-      workerId: t.worker_id,
-      nodeStrategy: t.node_strategy || "SPECIFIC",
-      firstStartAt: t.first_start_at || "",
-      onceAt: t.once_at || "",
-      timeoutSec: Number(t.timeout_sec) || 900,
-      maxConcurrency: Number(t.max_concurrency) || 1,
-      tags: t.tags || [],
-      activeRunId: t.active_run_id || "",
-      isRunning: Boolean(t.is_running),
-      hasError: Boolean(t.has_error),
-      projectId: t.project_id,
-      envId: t.env_id,
-      description: t.description,
-      command: t.command,
-      backfillCommand: t.backfill_command || "",
-      backfillTemplateId: t.backfill_template_id || "",
-      headed: Boolean(t.headed),
-      triggerKind: t.trigger_kind,
-      intervalValue: t.interval_value,
-      intervalUnit: t.interval_unit,
-      cronExpr: t.cron_expr,
-      schedRule: t.sched_rule,
-      nextRun: t.next_run ? formatMasterTime(t.next_run) : "未调度",
-      lastRun: t.last_run,
-      active: t.active,
-    };
-    const card = document.createElement("article");
-    card.className = "tp-task-card-with-chk";
-    const chk = document.createElement("input");
-    chk.type = "checkbox";
-    chk.checked = tpSelectedTaskIds.has(it.id);
-    chk.addEventListener("change", () => {
-      if (chk.checked) tpSelectedTaskIds.add(it.id);
-      else tpSelectedTaskIds.delete(it.id);
-      syncTpTasksBatchBar();
-    });
-    const main = document.createElement("div");
-    main.className = "tp-task-main";
-    const titleRow = document.createElement("div");
-    titleRow.className = "tp-task-title-row";
-    const st = document.createElement("strong");
-    st.textContent = it.id;
-    const infoIco = document.createElement("span");
-    infoIco.className = "panel-meta";
-    infoIco.title = it.description || "无描述";
-    infoIco.textContent = "ⓘ";
-    const showTodayTel = isTaskRunTodayOrLive(it);
-    const prevNightCycle = isTaskRunPrevNightCycle(it);
-    const lrTel = (showTodayTel && it.lastRun && it.lastRun.telemetry) ? it.lastRun.telemetry : null;
-    const effHasError = Boolean(!it.isRunning && it.hasError && showTodayTel);
-    const emptyCnt = lrTel ? Number(lrTel.empty_results ?? lrTel.no_nonstop_routes ?? 0) : 0;
-    const isHighHealthNonZero = Boolean(
-      effHasError && lrTel
-      && lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined
-      && Number(lrTel.request_health_rate_pct) >= 95
-      && Number(lrTel.technical_failures || 0) === 0
-      && (Number(lrTel.requests_succeeded || 0) + emptyCnt) > 0
-    );
-    const isMinorPartialTechFail = Boolean(
-      effHasError && lrTel && !isHighHealthNonZero
-      && Number(lrTel.progress_pct || 0) >= 99
-      && Number(lrTel.request_health_rate_pct || 0) >= 98
-      && Number(lrTel.technical_failures || 0) > 0
-      && Number(lrTel.requests_succeeded || 0) > 0
-    );
-    const badge = document.createElement("span");
-    badge.className = "tp-pill " + (
-      it.isRunning ? "tp-pill-green"
-        : ((isHighHealthNonZero || isMinorPartialTechFail) ? "tp-pill-amber"
-          : (effHasError ? "tp-pill-red" : (it.active ? "tp-pill-green" : "tp-pill-amber")))
-    );
-    badge.textContent = it.isRunning ? "▶ 运行中"
-      : (isHighHealthNonZero ? "局部空结果"
-        : (isMinorPartialTechFail ? "局部异常"
-          : (effHasError ? "错误" : (it.active ? "活跃" : "已暂停"))));
-    if (isHighHealthNonZero) {
-      badge.title = "执行退出码非 0，但技术异常 0 · 请求健康率 " + lrTel.request_health_rate_pct + "%（业务空结果不计为技术故障）";
-    } else if (isMinorPartialTechFail) {
-      badge.title = "上轮已完成主体采集（健康率 " + lrTel.request_health_rate_pct + "%），残留 " + Number(lrTel.technical_failures || 0) + " 条网络技术异常";
-    }
-    titleRow.appendChild(st);
-    titleRow.appendChild(infoIco);
-    titleRow.appendChild(badge);
-    if (it.backfillCommand) {
-      const bfBadge = document.createElement("span");
-      bfBadge.className = "tp-pill tp-pill-blue sp-backfill-pill";
-      bfBadge.textContent = "🔄 自动补采";
-      bfBadge.title = "局部技术异常时自动触发断点补采:\n" + it.backfillCommand;
-      titleRow.appendChild(bfBadge);
-    }
-
-    const cmdLine = document.createElement("code");
-    cmdLine.className = "tp-cmd-code-line";
-    cmdLine.textContent = it.command || "python main.py";
-    cmdLine.title = "点击展开/收起完整命令\n" + (it.command || "python main.py");
-    cmdLine.addEventListener("click", () => {
-      if (cmdLine.classList) cmdLine.classList.toggle("is-expanded");
-    });
-    main.appendChild(titleRow);
-    main.appendChild(cmdLine);
-
-    if (lrTel && (lrTel.progress_total > 0 || (lrTel.requests_succeeded || 0) + (lrTel.requests_failed || 0) + (lrTel.items_succeeded || 0) + (lrTel.items_failed || 0) > 0)) {
-      const progBox = document.createElement("div");
-      progBox.className = "tp-crawl-progress-box";
-      const headLine = document.createElement("div");
-      headLine.className = "tp-crawl-progress-head";
-      const leftLbl = document.createElement("span");
-      leftLbl.className = "tp-crawl-progress-title";
-      const cyclePrefix = prevNightCycle
-        ? ("上轮 (" + formatMasterTime(it.lastRun.created_at || it.lastRun.finished_at).slice(5, 16) + ") · ")
-        : "";
-      if (lrTel.progress_total > 0) {
-        leftLbl.textContent = cyclePrefix + "采集进度 " + (lrTel.progress_label || (lrTel.progress_current + "/" + lrTel.progress_total + " (" + lrTel.progress_pct + "%)"));
-      } else {
-        leftLbl.textContent = cyclePrefix + "最近采集统计";
-      }
-      const statWrap = document.createElement("span");
-      statWrap.className = "tp-crawl-progress-stats";
-      const reqTot = (lrTel.requests_succeeded || 0) + (lrTel.requests_failed || 0);
-      const rateSrc = (lrTel.task_success_rate_pct !== null && lrTel.task_success_rate_pct !== undefined)
-        ? lrTel.task_success_rate_pct
-        : lrTel.route_success_rate_pct;
-      const rateVal = rateSrc !== null && rateSrc !== undefined
-        ? rateSrc
-        : (reqTot > 0 ? Number(((lrTel.requests_succeeded || 0) * 100 / reqTot).toFixed(1)) : null);
-      if (rateVal !== null) {
-        const rateSpan = document.createElement("span");
-        rateSpan.className = "tp-stat-rate";
-        rateSpan.textContent = "成功率 " + rateVal + "%";
-        if (lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined) {
-          rateSpan.title = "有数据命中率 " + rateVal + "% · 非技术异常率 " + lrTel.request_health_rate_pct + "%";
-        }
-        statWrap.appendChild(rateSpan);
-      }
-      if (lrTel.request_health_rate_pct !== null && lrTel.request_health_rate_pct !== undefined && emptyCnt > 0) {
-        const hVal = Number(lrTel.request_health_rate_pct);
-        const hSpan = document.createElement("span");
-        hSpan.className = "tp-stat-health" + (hVal < 95 ? " is-warn" : "");
-        hSpan.textContent = "健康 " + hVal + "%";
-        hSpan.title = "非技术异常健康率（仅排除真实超时/协议异常，业务空结果不计为技术故障）";
-        statWrap.appendChild(hSpan);
-      }
-      const okSpan = document.createElement("span");
-      okSpan.className = "tp-stat-ok";
-      okSpan.textContent = "成功 " + (lrTel.requests_succeeded ?? 0) + (lrTel.items_succeeded && lrTel.items_succeeded !== lrTel.requests_succeeded ? (" (数据 " + lrTel.items_succeeded + ")") : "");
-      const failSpan = document.createElement("span");
-      failSpan.className = "tp-stat-fail";
-      const techFailCnt = Number(lrTel.technical_failures || 0);
-      const hasSplit = emptyCnt > 0 || techFailCnt > 0;
-      failSpan.textContent = "失败 " + (lrTel.requests_failed ?? 0) + (hasSplit ? (" (" + (emptyCnt > 0 ? ("空结果" + emptyCnt + "·") : "") + "异常" + techFailCnt + ")") : "");
-      if (Array.isArray(lrTel.top_failure_reasons) && lrTel.top_failure_reasons.length) {
-        failSpan.title = lrTel.top_failure_reasons.map((fr) => fr.reason + " (" + fr.count + ")").join(" | ");
-      }
-      statWrap.appendChild(okSpan);
-      statWrap.appendChild(failSpan);
-      if ((lrTel.stored_succeeded || 0) > 0 || (lrTel.stored_failed || 0) > 0) {
-        const stSpan = document.createElement("span");
-        stSpan.className = "tp-stat-store";
-        stSpan.textContent = "入库 " + (lrTel.stored_succeeded ?? 0) + (lrTel.stored_failed ? ("/败" + lrTel.stored_failed) : "");
-        statWrap.appendChild(stSpan);
-      }
-      if ((lrTel.requests_retried || 0) > 0) {
-        const rtSpan = document.createElement("span");
-        rtSpan.className = "tp-stat-retry";
-        rtSpan.textContent = "重试 " + lrTel.requests_retried;
-        statWrap.appendChild(rtSpan);
-      }
-      bindTpHorizDragAndWheelScroll(leftLbl);
-      bindTpHorizDragAndWheelScroll(statWrap);
-      headLine.appendChild(leftLbl);
-      headLine.appendChild(statWrap);
-      progBox.appendChild(headLine);
-      if (lrTel.progress_total > 0) {
-        const bar = document.createElement("progress");
-        bar.className = "tp-crawl-progress-bar" + (it.isRunning ? " is-running" : "");
-        bar.max = 100;
-        bar.value = Math.max(0, Math.min(100, Number(lrTel.progress_pct) || 0));
-        progBox.appendChild(bar);
-      }
-      main.appendChild(progBox);
+    const view = buildTpTaskCardView(t);
+    const prevEntry = existingByTaskId.get(view.it.id);
+    if (prevEntry && prevEntry.meta.structSig === view.structSig) {
+      applyTpTaskCardViewInPlace(prevEntry.meta, view);
+      desiredCards.push(prevEntry.card);
     } else {
-      const idleBox = document.createElement("div");
-      idleBox.className = "tp-crawl-progress-box is-idle";
-      const idleHead = document.createElement("div");
-      idleHead.className = "tp-crawl-progress-head";
-      const idleTitle = document.createElement("span");
-      idleTitle.className = "tp-crawl-progress-title";
-      const prevRunShort = (it.lastRun && (it.lastRun.created_at || it.lastRun.finished_at))
-        ? formatMasterTime(it.lastRun.created_at || it.lastRun.finished_at).slice(5, 16)
-        : "";
-      idleTitle.textContent = !it.active
-        ? "任务已暂停"
-        : (prevRunShort ? ("上次已于 " + prevRunShort + " 运行") : "今日待运行");
-      const idleSub = document.createElement("span");
-      idleSub.className = "tp-crawl-progress-stats";
-      idleSub.textContent = !it.active
-        ? "恢复调度或手动点击运行后展示实时统计"
-        : ((it.nextRun && it.nextRun !== "未调度")
-          ? ((prevRunShort ? "本轮待触发 · 下次计划 " : "下次计划 ") + it.nextRun)
-          : "等待下次计划触发或手动运行");
-      idleHead.appendChild(idleTitle);
-      idleHead.appendChild(idleSub);
-      const idleBar = document.createElement("progress");
-      idleBar.className = "tp-crawl-progress-bar is-idle";
-      idleBar.max = 100;
-      idleBar.value = 0;
-      idleBox.appendChild(idleHead);
-      idleBox.appendChild(idleBar);
-      main.appendChild(idleBox);
+      const freshCard = createTpTaskCardElement(view);
+      desiredCards.push(freshCard);
+      newlyMounted.push(freshCard);
     }
-
-    const metaCols = document.createElement("div");
-    metaCols.className = "tp-horiz-meta-cols";
-    for (const [mLbl, mVal] of [
-      ["调度", it.schedRule],
-      ["下次运行", it.nextRun],
-      ["上次运行", it.lastRun ? formatMasterTime(it.lastRun.created_at) : "-"],
-    ]) {
-      const mc = document.createElement("div");
-      const ms = document.createElement("small");
-      ms.textContent = mLbl;
-      const mv = document.createElement("span");
-      mv.textContent = mVal;
-      mc.appendChild(ms);
-      mc.appendChild(mv);
-      metaCols.appendChild(mc);
-    }
-
-    const acts = document.createElement("div");
-    acts.className = "row-actions";
-    if (it.isSchedule) {
-      const pBtn = button(it.active ? "⏸" : "▶", async () => {
-        await post("/api/v1/schedules/" + segment(it.scheduleId || it.id) + "/state", { enabled: !it.active });
-        showToast((it.active ? "已暂停" : "已恢复") + "任务 " + it.id);
-        await Promise.all([loadSchedules(), loadTpTasksList()]);
-      }, true, "secondary-button tp-icon-act-btn");
-      pBtn.title = it.active ? "暂停调度" : "恢复调度";
-      acts.appendChild(pBtn);
-    }
-    acts.appendChild(button("▶ 运行", async () => {
-      try {
-        const created = await post("/api/v1/runs", { template_id: it.templateId, worker_id: it.workerId });
-        showToast("已派发任务 Run " + short(created.run_id, 12));
-        await Promise.all([loadRuns(), loadTpTasksList()]);
-      } catch (err) {
-        const code = String((err && (err.code || err.message)) || err || "");
-        if (code.includes("MANAGEMENT_PROJECT_NOT_DEPLOYED")) {
-          showToast("项目版本尚未同步到节点 " + it.workerId + "（刚上传请等 3–15 秒重试；远程节点请确认 Go Worker Agent 已连 443 端口）", "warn");
-          return;
-        }
-        throw err;
-      }
-    }, true, "primary-button tp-dark-btn tp-task-act-pill"));
-    if (it.backfillTemplateId) {
-      const bfBtn = button("🔄 补采", async () => {
-        try {
-          const created = await post("/api/v1/runs", { template_id: it.backfillTemplateId, worker_id: it.workerId });
-          showToast("已派发断点补采 Run " + short(created.run_id, 12));
-          await Promise.all([loadRuns(), loadTpTasksList()]);
-        } catch (err) {
-          const code = String((err && (err.code || err.message)) || err || "");
-          if (code.includes("MANAGEMENT_PROJECT_NOT_DEPLOYED")) {
-            showToast("项目版本尚未同步到节点 " + it.workerId + "，请稍后重试", "warn");
-            return;
-          }
-          throw err;
-        }
-      }, true, "secondary-button tp-task-act-pill");
-      bfBtn.title = "手动触发一次断点补采:\n" + (it.backfillCommand || it.backfillTemplateId);
-      acts.appendChild(bfBtn);
-    }
-    if (it.activeRunId) {
-      acts.appendChild(button("⏹ 终止", async () => {
-        await post("/api/v1/runs/" + segment(it.activeRunId) + "/cancel", {});
-        showToast("已强制终止运行实例 " + short(it.activeRunId, 10));
-        await Promise.all([loadRuns(), loadTpTasksList()]);
-      }, true, "danger-button tp-icon-act-btn tp-task-act-pill"));
-    }
-    const hBtn = button("🕒", () => openTpTaskHistoryModal(it), false, "secondary-button tp-icon-act-btn");
-    hBtn.title = "执行历史";
-    acts.appendChild(hBtn);
-    const lBtn = button("▤", () => {
-      if (it.lastRun && it.lastRun.run_id) openTpLogDrawer(it.lastRun.run_id, it.id);
-    }, false, "secondary-button tp-icon-act-btn");
-    if (it.lastRun && it.lastRun.run_id) {
-      lBtn.title = "查看运行日志";
-    } else {
-      lBtn.disabled = true;
-      lBtn.title = "暂无运行日志";
-    }
-    acts.appendChild(lBtn);
-    const eBtn = button("✎", () => openTpCreateTaskModal(it), true, "secondary-button tp-icon-act-btn");
-    eBtn.title = "编辑任务";
-    acts.appendChild(eBtn);
-    const dBtn = button("🗑", async () => {
-      await post("/api/v1/spiderpro/entities", { entity_type: "task", entity_id: it.id, action: "DELETE", payload: {} });
-      tpSelectedTaskIds.delete(it.id);
-      syncTpTasksBatchBar();
-      showToast("已删除任务 " + it.id);
-      await loadTpTasksList();
-    }, true, "danger-button tp-icon-act-btn");
-    dBtn.title = "删除任务";
-    acts.appendChild(dBtn);
-    card.appendChild(chk);
-    card.appendChild(main);
-    card.appendChild(metaCols);
-    card.appendChild(acts);
-    box.appendChild(card);
   }
+
+  reconcileTpTaskCardsContainer(box, desiredCards);
+
+  // Restore persisted scrollLeft on any newly mounted cards after insertion into DOM
+  for (const card of newlyMounted) {
+    const m = tpTaskCardMeta.get(card);
+    if (!m || !m.it) continue;
+    const savedTitle = tpTaskScrollState.get(m.it.id + ":title");
+    if (m.leftLbl && savedTitle > 0) m.leftLbl.scrollLeft = savedTitle;
+    const savedStats = tpTaskScrollState.get(m.it.id + ":stats");
+    if (m.statWrap && savedStats > 0) m.statWrap.scrollLeft = savedStats;
+  }
+
   syncTpTasksBatchBar();
 }
 
