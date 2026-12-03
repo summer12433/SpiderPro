@@ -10426,12 +10426,17 @@ if ($("tp-dist-cols-select")) {
 }
 
 function setTpAddNodeMode(mode) {
-  tpAddNodeMode = mode === "windows_exe" ? "windows_exe" : "docker";
+  tpAddNodeMode = (mode === "windows_exe" || mode === "linux_bin") ? mode : "docker";
   if ($("tp-an-mode-docker")) $("tp-an-mode-docker").classList.toggle("active", tpAddNodeMode === "docker");
+  if ($("tp-an-mode-linuxbin")) $("tp-an-mode-linuxbin").classList.toggle("active", tpAddNodeMode === "linux_bin");
   if ($("tp-an-mode-winexe")) $("tp-an-mode-winexe").classList.toggle("active", tpAddNodeMode === "windows_exe");
   if ($("tp-an-dl-docker-btn")) {
     $("tp-an-dl-docker-btn").classList.toggle("primary-button", tpAddNodeMode === "docker");
     $("tp-an-dl-docker-btn").classList.toggle("secondary-button", tpAddNodeMode !== "docker");
+  }
+  if ($("tp-an-dl-linux-btn")) {
+    $("tp-an-dl-linux-btn").classList.toggle("primary-button", tpAddNodeMode === "linux_bin");
+    $("tp-an-dl-linux-btn").classList.toggle("secondary-button", tpAddNodeMode !== "linux_bin");
   }
   if ($("tp-an-dl-win-btn")) {
     $("tp-an-dl-win-btn").classList.toggle("primary-button", tpAddNodeMode === "windows_exe");
@@ -10447,9 +10452,12 @@ function setTpAddNodeMode(mode) {
       ? (mtlsNote + "\n\n# 【Linux 服务器 Docker 一键部署】\n" + tpLastIssuedNodeBundle.docker_linux_command + "\n\n"
          + "# 【Windows 已装 Docker Desktop 一键部署】\n" + tpLastIssuedNodeBundle.docker_windows_command + "\n\n"
          + "# --- docker-compose.yml 预览 ---\n" + tpLastIssuedNodeBundle.docker_compose_preview)
-      : (mtlsNote + "\n\n" + tpLastIssuedNodeBundle.windows_green_command + "\n\n"
-         + "# 说明：解压后双击「start-worker.bat」（或「一键启动节点.bat」，调用 start_worker.ps1 自动锁紧目录权限、重写 etc\\worker.json 并在后台启动 worker-agent.exe、可选 interactive-runner.exe 与环境探针），\n"
-         + "# 节点主动加密连回主控网关 (" + gwEp + ")，无需开放 Windows 防火墙端口，原生支持桌面有头 Chrome 浏览器！");
+      : (tpAddNodeMode === "linux_bin"
+        ? (mtlsNote + "\n\n" + (tpLastIssuedNodeBundle.linux_green_command || "") + "\n\n"
+           + "# 说明：无需安装 Docker 或配置 systemd，支持 Linux x86_64 与 ARM64；解压后运行 start_worker.sh 自动校验并常驻启动 Go worker-agent 与环境探针（停止可执行 bash stop_worker.sh）。")
+        : (mtlsNote + "\n\n" + tpLastIssuedNodeBundle.windows_green_command + "\n\n"
+           + "# 说明：解压后双击「start-worker.bat」（或「一键启动节点.bat」，调用 start_worker.ps1 自动锁紧目录权限、重写 etc\\worker.json 并在后台启动 worker-agent.exe、可选 interactive-runner.exe 与环境探针），\n"
+           + "# 节点主动加密连回主控网关 (" + gwEp + ")，无需开放 Windows 防火墙端口，原生支持桌面有头 Chrome 浏览器！"));
   }
 }
 
@@ -10521,6 +10529,7 @@ function openTpAddNodeModal(prefillId = "", mode = "docker") {
 
 if ($("tp-open-add-node-btn")) $("tp-open-add-node-btn").addEventListener("click", () => openTpAddNodeModal("", "docker"));
 if ($("tp-an-mode-docker")) $("tp-an-mode-docker").addEventListener("click", () => setTpAddNodeMode("docker"));
+if ($("tp-an-mode-linuxbin")) $("tp-an-mode-linuxbin").addEventListener("click", () => setTpAddNodeMode("linux_bin"));
 if ($("tp-an-mode-winexe")) $("tp-an-mode-winexe").addEventListener("click", () => setTpAddNodeMode("windows_exe"));
 if ($("tp-an-close")) $("tp-an-close").addEventListener("click", () => { if ($("tp-add-node-modal")) $("tp-add-node-modal").hidden = true; });
 if ($("tp-an-generate-btn")) {
@@ -10534,7 +10543,7 @@ if ($("tp-an-generate-btn")) {
     }
     try {
       clearError();
-      if ($("tp-an-status")) $("tp-an-status").textContent = "正在签发 JOIN_TOKEN 并打包双模部署组件…";
+      if ($("tp-an-status")) $("tp-an-status").textContent = "正在签发 JOIN_TOKEN 并打包三端部署组件…";
       const res = await post("/api/v1/workers/join-tokens", {
         worker_id: wid,
         deploy_mode: tpAddNodeMode,
@@ -10543,7 +10552,10 @@ if ($("tp-an-generate-btn")) {
         description: desc,
       });
       tpLastIssuedNodeBundle = res;
-      const bundledOk = !!(res.mtls_ready && (tpAddNodeMode === "docker" ? res.docker_agent_bundled : res.windows_agent_bundled));
+      const agentBundled = tpAddNodeMode === "windows_exe"
+        ? res.windows_agent_bundled
+        : (tpAddNodeMode === "linux_bin" ? (res.linux_agent_bundled ?? res.docker_agent_bundled) : res.docker_agent_bundled);
+      const bundledOk = !!(res.mtls_ready && agentBundled);
       if ($("tp-an-result-title")) {
         $("tp-an-result-title").textContent = bundledOk
           ? "✅ 节点「" + wid + "」完整 mTLS 一键接入包已就绪（含证书与可执行程序）"
@@ -10566,6 +10578,15 @@ if ($("tp-an-dl-docker-btn")) {
     if (tpLastIssuedNodeBundle) {
       downloadBase64Zip(tpLastIssuedNodeBundle.docker_bundle_base64, tpLastIssuedNodeBundle.docker_bundle_filename);
       showToast("已开始下载 " + tpLastIssuedNodeBundle.docker_bundle_filename);
+    }
+  });
+}
+if ($("tp-an-dl-linux-btn")) {
+  $("tp-an-dl-linux-btn").addEventListener("click", () => {
+    setTpAddNodeMode("linux_bin");
+    if (tpLastIssuedNodeBundle && tpLastIssuedNodeBundle.linux_bundle_base64) {
+      downloadBase64Zip(tpLastIssuedNodeBundle.linux_bundle_base64, tpLastIssuedNodeBundle.linux_bundle_filename);
+      showToast("已开始下载 " + tpLastIssuedNodeBundle.linux_bundle_filename);
     }
   });
 }

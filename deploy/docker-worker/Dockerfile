@@ -9,8 +9,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl gnupg git procps tzdata \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+    && ((curl -fsSL --connect-timeout 8 --max-time 25 https://deb.nodesource.com/setup_20.x | bash - \
+         && apt-get install -y --no-install-recommends nodejs) \
+        || apt-get install -y --no-install-recommends nodejs npm) \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app /data/etc /data/envs /data/projects /data/runs /data/state /data/tls /data/data/staging \
     && chmod 0700 /data /data/etc /data/tls /data/state /data/projects /data/runs /data/data /data/data/staging

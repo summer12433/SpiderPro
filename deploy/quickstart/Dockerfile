@@ -24,7 +24,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app/src
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl git openssl && \
+    apt-get install -y --no-install-recommends ca-certificates curl git nodejs npm openssl procps && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 spiderpro && \
     useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash spiderpro
@@ -44,7 +44,8 @@ COPY deploy/scripts /app/deploy/scripts
 COPY deploy/quickstart/entrypoint.py /app/deploy/quickstart/entrypoint.py
 COPY management_api.py migrate_database.py VERSION /app/
 
-RUN chmod 0755 /app/bin/gateway-daemon /app/bin/edge-router /app/bin/project-cache /app/bin/project-install /app/worker-bins/worker-agent-linux-* && \
+RUN python3 -c "import pathlib,site; sp=[p for p in site.getsitepackages() if pathlib.Path(p).is_dir()]; sp and pathlib.Path(sp[0], 'spiderpro_sdk.pth').write_text('/app/sdk\n', encoding='utf-8')" && \
+    chmod 0755 /app/bin/gateway-daemon /app/bin/edge-router /app/bin/project-cache /app/bin/project-install /app/worker-bins/worker-agent-linux-* && \
     mkdir -p /data && \
     chown -R spiderpro:spiderpro /app /data && \
     chmod 0700 /data

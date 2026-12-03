@@ -2,6 +2,25 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.19] - 2026-12-03
+
+End-to-end open-source deployment, Worker onboarding, and zero-config task execution hardening.
+
+### Fixed & Improved
+- **Cloud VM / NAT / Domain Public Host Precedence in Worker Bundles (`src/crawler_management/service.py`, `deploy/quickstart/entrypoint.py`)**:
+  - `_detect_master_tls_endpoint()` and `_detect_master_http_url()` now prefer a valid non-loopback `X-Forwarded-Host` / `Host` header (e.g. cloud EIP or public domain) over the Master's internal NIC `SPIDERPRO_MASTER_HOST` (unless `SPIDERPRO_FORCE_MASTER_HOST=1`), falling back to `SPIDERPRO_MASTER_HOST` only when accessed via `127.0.0.1` / `localhost`
+- **Built-In `master-local` mTLS Worker in Quickstart Master (`deploy/quickstart/Dockerfile`, `deploy/quickstart/entrypoint.py`, `deploy/quickstart/docker-compose.yml`)**:
+  - Single-server `bash install-master.sh` deployments now automatically provision and supervise a built-in `master-local` mTLS worker (`SPIDERPRO_ENABLE_LOCAL_WORKER=1` default) with Python 3.11, Node.js 20, and zero-copy `spiderpro_telemetry` SDK so fresh installs can upload projects and run tasks immediately without adding a separate Worker first
+- **Docker-Free Native Linux Green Worker Bundle & Resilient Docker Node.js Setup (`src/crawler_management/service.py`, `src/crawler_management/api.py`, `src/crawler_management/spiderpro/{index.html,app.js}`, `deploy/docker-worker/Dockerfile`)**:
+  - Added `deploy_mode="linux_bin"` (`🐧 Linux 免 Docker 绿色包`, `worker-linux-green-<id>.zip` with `start_worker.sh` + `stop_worker.sh`) alongside Docker and Windows bundles in **+ 添加节点** so Linux hosts without Docker or root can connect in one command
+  - Hardened Docker Worker `Dockerfile` Node.js installation with `--connect-timeout 8 --max-time 25` and automatic Debian `apt` `nodejs npm` fallback when `deb.nodesource.com` is slow or unreachable
+- **Faster 5s Project Sync & Receipt Self-Healing Across Manual/Scheduled/Probe Runs (`src/crawler_management/service.py`)**:
+  - Lowered Worker `project_sync.poll_seconds` from `15s` to `5s` and added automatic 24h deployment grant + receipt wait self-healing in `create_run()`, `create_schedule()`, and `probe_runtime_environment()` for SpiderPro tasks and previously granted workers
+- **Online IDE Empty `0`-Byte Files (`__init__.py`), Non-Root `/root` Path Guard & Universal SDK `.pth` Injection (`src/crawler_management/service.py`, `deploy/docker-worker/sp_discover.py`)**:
+  - Allowed `0`-byte files (such as `__init__.py` or `.gitkeep`) in `publish_project_version_from_edits()`
+  - Replaced unguarded `Path(ep).is_file()` with `_safe_is_file(ep)` in `create_distributed_environment()` to prevent `PermissionError` under non-root `spiderpro (uid=10001)`
+  - Bundled `sdk/spiderpro_telemetry.py` into all Docker/Linux/Windows Worker ZIPs and auto-injected `spiderpro_sdk.pth` into newly created virtual environments
+
 ## [v1.0.18] - 2026-12-03
 
 ### Improved

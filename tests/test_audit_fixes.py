@@ -1032,6 +1032,69 @@ class AuditFixesRegressionTests(unittest.TestCase):
         svc.record_entity_lifecycle("admin", "node", "heartbeat:ephemeral-node-01", "DELETE", {}, key="k-del-hb-1")
         self.assertNotIn("ephemeral-node-01", svc._portable_heartbeats)
 
+    def test_v1019_public_host_precedence_linux_green_bundle_and_empty_init_py(self):
+        import os
+        from crawler_management.service import (
+            _detect_master_http_url,
+            _detect_master_tls_endpoint,
+            _build_worker_agent_config,
+        )
+        # 1. Public EIP/Domain in request_host overrides internal NIC SPIDERPRO_MASTER_HOST, while loopback falls back to SPIDERPRO_MASTER_HOST
+        with patch.dict("os.environ", {"SPIDERPRO_MASTER_HOST": "172.17.0.12", "SPIDERPRO_MASTER_TLS_PORT": "18443", "SPIDERPRO_UI_PORT": "18446"}, clear=False):
+            os.environ.pop("SPIDERPRO_MASTER_TLS_ENDPOINT", None)
+            os.environ.pop("SPIDERPRO_PUBLIC_URL", None)
+            os.environ.pop("SPIDERPRO_FORCE_MASTER_HOST", None)
+            self.assertEqual(_detect_master_tls_endpoint("198.51.100.42:18446"), "198.51.100.42:18443")
+            self.assertEqual(_detect_master_tls_endpoint("127.0.0.1:18446"), "172.17.0.12:18443")
+            self.assertEqual(_detect_master_http_url("198.51.100.42:18446", "https"), "https://198.51.100.42:18446")
+            self.assertEqual(_detect_master_http_url("localhost:18446", "https"), "https://172.17.0.12:18446")
+
+        # 2. Default worker-agent project_sync poll_seconds is 5s for snappy task execution
+        cfg = _build_worker_agent_config(worker_id="linux-node-01", os_name="linux", install_dir="/opt/sp", master_endpoint="198.51.100.42:18443")
+        self.assertEqual(cfg["project_sync"]["poll_seconds"], 5)
+
+        # 3. deploy_mode="linux_bin" produces Linux green bundle with start_worker.sh, stop_worker.sh, and spiderpro_telemetry.py
+        svc = object.__new__(ManagementService)
+        svc.list_package_mirrors = lambda: {"pypi": [], "npm": []}
+        svc.record_entity_lifecycle = lambda *a, **kw: None
+        recorded_params: list = []
+
+        class _LnxCur:
+            def __init__(self):
+                self._last = ""
+            def execute(self, sql, params=None):
+                self._last = sql
+                if params and "INSERT INTO crawler.platform_node_join_tokens" in sql:
+                    recorded_params.append(params)
+            def fetchone(self):
+                if "FROM crawler.worker_onboarding_records" in self._last:
+                    return {"onboarding_id": "22222222-2222-4222-8222-222222222222"}
+                if "SELECT status FROM crawler.workers" in self._last:
+                    return {"status": "ACTIVE"}
+                return None
+
+        @contextmanager
+        def lnx_tx():
+            yield _LnxCur()
+
+        svc.transaction = lnx_tx
+        res = svc.issue_worker_join_token(
+            "admin", "linux-green-01", "linux_bin", "linux",
+            host_hint="198.51.100.77", key="k-lnx-green-01",
+            request_host="198.51.100.42:18446", request_proto="https",
+        )
+        self.assertEqual(res["deploy_mode"], "linux_bin")
+        self.assertEqual(res["linux_bundle_filename"], "worker-linux-green-linux-green-01.zip")
+        # DB row maps linux_bin -> 'docker' to satisfy 0039 CHECK constraint without schema mutation
+        self.assertEqual(recorded_params[0][2], "docker")
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(res["linux_bundle_base64"]))) as lzf:
+            lnames = set(lzf.namelist())
+            self.assertIn("start_worker.sh", lnames)
+            self.assertIn("stop_worker.sh", lnames)
+            self.assertIn("sdk/spiderpro_telemetry.py", lnames)
+            sh_txt = lzf.read("start_worker.sh").decode("utf-8")
+            self.assertIn("Joined Master:", sh_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

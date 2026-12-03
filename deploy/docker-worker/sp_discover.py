@@ -678,6 +678,22 @@ def create_managed_venv(payload):
                     subprocess.run([base_cands[0], "-m", "venv", "--without-pip", venv_dir], capture_output=True, text=True, timeout=60, creationflags=no_win)
         if not os.path.isfile(venv_py):
             return {"created": False, "reason": "VENV_CREATION_FAILED", "venv_dir": venv_dir}
+        try:
+            parent_root = os.path.dirname(norm_envs)
+            for sdk_cand in (os.path.join(parent_root, "sdk"), "/app/sdk", "/data/sdk"):
+                if os.path.isfile(os.path.join(sdk_cand, "spiderpro_telemetry.py")):
+                    sp_dirs = [os.path.join(venv_dir, "Lib", "site-packages")] if is_win else [
+                        os.path.join(venv_dir, "lib", d, "site-packages")
+                        for d in (os.listdir(os.path.join(venv_dir, "lib")) if os.path.isdir(os.path.join(venv_dir, "lib")) else [])
+                        if d.startswith("python")
+                    ]
+                    for sp_d in sp_dirs:
+                        if os.path.isdir(sp_d):
+                            with open(os.path.join(sp_d, "spiderpro_sdk.pth"), "w", encoding="utf-8") as pth_f:
+                                pth_f.write(os.path.abspath(sdk_cand) + "\n")
+                    break
+        except Exception:
+            pass
         if packages:
             pypi_index = str((payload or {}).get("pypi_index_url") or "").strip()
             pip_cmd = [venv_py, "-m", "pip", "install", "--no-cache-dir"]

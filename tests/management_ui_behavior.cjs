@@ -2363,3 +2363,24 @@ test("evening cron tasks retain last 24h cycle stats across midnight and older m
   for (const fn of (statsEl.events.mouseup || [])) fn({});
   assert.equal(statsEl.scrollLeft, 170);
 });
+
+test("add-node modal supports Docker-free Linux green bundle mode alongside Docker and Windows modes", () => {
+  const s = setup(() => ({}));
+  assert.ok(s.nodes.get("tp-an-mode-linuxbin"));
+  assert.ok(s.nodes.get("tp-an-dl-linux-btn"));
+  s.run(`
+    tpLastIssuedNodeBundle = {
+      worker_id: "linux-green-01",
+      mtls_ready: true,
+      master_tls_endpoint: "198.51.100.42:18443",
+      linux_bundle_filename: "worker-linux-green-linux-green-01.zip",
+      linux_green_command: "unzip -o worker-linux-green-linux-green-01.zip -d ~/spiderpro-worker && cd ~/spiderpro-worker && bash start_worker.sh",
+      docker_linux_command: "docker compose up -d --build",
+      windows_green_command: "start-worker.bat",
+    };
+    setTpAddNodeMode("linux_bin");
+  `);
+  assert.match(s.nodes.get("tp-an-mode-linuxbin").className, /\bactive\b/);
+  assert.doesNotMatch(s.nodes.get("tp-an-mode-docker").className, /\bactive\b/);
+  assert.match(s.nodes.get("tp-an-cmd-preview").textContent, /bash start_worker\.sh/);
+});

@@ -679,6 +679,138 @@ def _preflight_configs(configs: dict[str, Path]) -> None:
         _log(f"Preflight OK: {name}")
 
 
+def _provision_builtin_local_worker(
+    *,
+    data_dir: Path,
+    pki: dict[str, Path],
+    operator_token_file: Path,
+    edge_ip: str,
+    trust_domain: str,
+    local_worker_id: str,
+) -> tuple[Path, Path, Path] | None:
+    """Provision and validate the built-in local mTLS worker inside Quickstart Master."""
+    import base64
+    import http.client
+    import io
+    import platform
+    import shutil
+    import ssl
+    import zipfile
+
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+    agent_bin = APP_ROOT / "worker-bins" / f"worker-agent-linux-{arch}"
+    if not agent_bin.is_file():
+        _log(f"Built-in local worker skipped: {agent_bin} not found")
+        return None
+
+    wdir = _ensure_private_dir(data_dir / "local-worker")
+    for sub in ("bin", "etc", "tls", "state", "projects", "runs", "envs", "data", "data/staging", "logs", "sdk"):
+        _ensure_private_dir(wdir / sub)
+
+    cfg_path = wdir / "etc" / "worker.json"
+    cert_path = wdir / "tls" / "worker.pem"
+    key_path = wdir / "tls" / "worker-key.pem"
+    ca_path = wdir / "tls" / "ca.pem"
+    daemon_path = wdir / "worker_daemon.py"
+
+    if not (cfg_path.is_file() and cert_path.is_file() and key_path.is_file() and daemon_path.is_file()):
+        _log(f"Issuing built-in local mTLS worker bundle ({local_worker_id})...")
+        op_token = operator_token_file.read_text(encoding="utf-8").strip()
+        tls_ctx = ssl.create_default_context(cafile=str(pki["ca_crt"]))
+        manage_sni = f"manage.{trust_domain}"
+        body_bytes = json.dumps({
+            "worker_id": local_worker_id,
+            "deploy_mode": "linux_bin",
+            "os_family": "linux",
+            "host_hint": f"{local_worker_id} (built-in master)",
+            "description": "Quickstart built-in local mTLS worker",
+        }).encode("utf-8")
+        conn = http.client.HTTPSConnection("127.0.0.1", INTERNAL_MGMT_HTTPS_PORT, context=tls_ctx, timeout=30)
+        raw_sock = socket.create_connection(("127.0.0.1", INTERNAL_MGMT_HTTPS_PORT), timeout=10)
+        conn.sock = tls_ctx.wrap_socket(raw_sock, server_hostname=manage_sni)
+        try:
+            conn.request(
+                "POST",
+                "/api/v1/workers/join-tokens",
+                body=body_bytes,
+                headers={
+                    "Host": manage_sni,
+                    "Authorization": f"Bearer {op_token}",
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": f"quickstart-local-worker-{local_worker_id}",
+                },
+            )
+            resp = conn.getresponse()
+            resp_raw = resp.read()
+            if resp.status not in (200, 201):
+                raise RuntimeError(f"LOCAL_WORKER_JOIN_TOKEN_FAILED ({resp.status}): {resp_raw.decode('utf-8', 'replace')[:300]}")
+            bundle_meta = json.loads(resp_raw.decode("utf-8"))
+        finally:
+            conn.close()
+        b64_zip = bundle_meta.get("linux_bundle_base64") or bundle_meta.get("docker_bundle_base64")
+        if not b64_zip:
+            raise RuntimeError("LOCAL_WORKER_BUNDLE_EMPTY")
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(b64_zip))) as zf:
+            zf.extractall(wdir)
+        _ensure_private_dir(wdir)
+        for sub in ("bin", "etc", "tls", "state", "projects", "runs", "envs", "data", "data/staging", "logs", "sdk"):
+            _ensure_private_dir(wdir / sub)
+
+    if os.name == "posix" and key_path.is_file():
+        os.chmod(key_path, 0o600)
+    if pki["ca_crt"].is_file():
+        _write_private_file(wdir / "master_ui_ca.pem", pki["ca_crt"].read_text(encoding="utf-8"), mode=0o644)
+
+    # Rewrite worker.json and .env to current container edge_ip & loopback UI proxy
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    edge_ep = f"{edge_ip}:{INTERNAL_EDGE_PORT}"
+    cfg["gateway_address"] = edge_ep
+    cfg["journal_file"] = str(wdir / "state" / "journal.json")
+    cfg["control_file"] = str(wdir / "state" / "controls.json")
+    cfg["ca_cert_file"] = str(ca_path)
+    cfg["client_cert_file"] = str(cert_path)
+    cfg["client_key_file"] = str(key_path)
+    cfg["project_root"] = str(wdir / "projects")
+    cfg["project_versions_file"] = str(wdir / "etc" / "versions.json")
+    cfg["run_root"] = str(wdir / "runs")
+    cfg["managed_runtime_dir"] = str(wdir / "envs")
+    cfg["project_sync"]["base_url"] = f"https://{edge_ep}"
+    cfg["project_sync"]["staging_root"] = str(wdir / "data" / "staging")
+    cfg["project_sync"]["poll_seconds"] = 3
+    exes: list[str] = []
+    for cand in (sys.executable, "/usr/local/bin/python3", "/usr/bin/python3", "/usr/bin/node", "/usr/local/bin/node"):
+        if cand and os.path.isabs(cand) and Path(cand).is_file() and cand not in exes:
+            exes.append(cand)
+    if exes:
+        cfg["runtime_executables"] = exes
+    _write_private_file(cfg_path, json.dumps(cfg, indent=2) + "\n", mode=0o600)
+
+    env_path = wdir / ".env"
+    if env_path.is_file():
+        env_lines = []
+        for ln in env_path.read_text(encoding="utf-8").splitlines():
+            if ln.startswith("MASTER_URL="):
+                env_lines.append(f"MASTER_URL=https://127.0.0.1:{INTERNAL_UI_PORT}")
+            elif ln.startswith("MASTER_TLS_ENDPOINT="):
+                env_lines.append(f"MASTER_TLS_ENDPOINT={edge_ep}")
+            elif ln.startswith("MASTER_CA_CERT="):
+                env_lines.append(f"MASTER_CA_CERT={wdir / 'master_ui_ca.pem'}")
+            else:
+                env_lines.append(ln)
+        if not any(ln.startswith("INSTALL_DIR=") for ln in env_lines):
+            env_lines.append(f"INSTALL_DIR={wdir}")
+        if not any(ln.startswith("MANAGED_ENVS_DIR=") for ln in env_lines):
+            env_lines.append(f"MANAGED_ENVS_DIR={wdir / 'envs'}")
+        _write_private_file(env_path, "\n".join(env_lines) + "\n", mode=0o600)
+
+    chk = subprocess.run([str(agent_bin), "--config", str(cfg_path), "--check-config"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    if chk.returncode != 0:
+        raise RuntimeError(f"LOCAL_WORKER_PREFLIGHT_FAILED: {(chk.stderr or chk.stdout).strip()}")
+    _log(f"Preflight OK: built-in local worker ({local_worker_id})")
+    return agent_bin, cfg_path, daemon_path
+
+
 def main() -> int:
     data_dir = Path(os.environ.get("SPIDERPRO_DATA_DIR", "/data")).resolve()
     trust_domain = os.environ.get("SPIDERPRO_TRUST_DOMAIN", "crawler.internal").strip() or "crawler.internal"
@@ -741,11 +873,15 @@ def main() -> int:
     )
     _preflight_configs(configs)
 
+    enable_local_worker = os.environ.get("SPIDERPRO_ENABLE_LOCAL_WORKER", "1").strip().lower() not in ("0", "false", "no")
+    local_worker_id = os.environ.get("SPIDERPRO_LOCAL_WORKER_ID", "master-local").strip() or "master-local"
     child_env = dict(os.environ)
-    child_env["PYTHONPATH"] = str(APP_ROOT / "src")
+    child_env["PYTHONPATH"] = f"{APP_ROOT / 'src'}:{APP_ROOT / 'sdk'}"
     child_env["SPIDERPRO_MASTER_TLS_PORT"] = edge_port_ext
     child_env["SPIDERPRO_UI_PORT"] = ui_port_ext
     child_env["SPIDERPRO_TRUST_DOMAIN"] = trust_domain
+    if enable_local_worker:
+        child_env.setdefault("SPIDERPRO_LOCAL_WORKER_ID", local_worker_id)
     child_env.setdefault("SPIDERPRO_WORKER_CA_CERT", str(pki["ca_crt"].resolve()))
     child_env.setdefault("SPIDERPRO_WORKER_CA_KEY", str(pki["ca_key"].resolve()))
     child_env.setdefault("SPIDERPRO_PUBLIC_UI_CA_CERT", str(pki["ca_crt"].resolve()))
@@ -756,7 +892,6 @@ def main() -> int:
         first_host = public_host.split(",")[0].strip()
         if first_host:
             child_env.setdefault("SPIDERPRO_MASTER_HOST", first_host)
-            child_env.setdefault("SPIDERPRO_PUBLIC_URL", f"https://{first_host}:{ui_port_ext}")
 
     procs: list[tuple[str, subprocess.Popen[Any]]] = []
     shutting_down = False
@@ -836,7 +971,27 @@ def main() -> int:
             p.stdin.close()
             procs.append(("public-ui-proxy", p))
 
-        _log("All 5 SpiderPro Master services running.")
+        if enable_local_worker:
+            if not _wait_tcp("127.0.0.1", INTERNAL_UI_PORT, timeout_sec=30.0):
+                raise RuntimeError("PUBLIC_UI_PROXY_STARTUP_TIMEOUT")
+            lw_spec = _provision_builtin_local_worker(
+                data_dir=data_dir,
+                pki=pki,
+                operator_token_file=configs["operator_token"],
+                edge_ip=edge_ip,
+                trust_domain=trust_domain,
+                local_worker_id=local_worker_id,
+            )
+            if lw_spec is not None:
+                lw_agent_bin, lw_cfg_path, lw_daemon_path = lw_spec
+                lw_env = dict(child_env)
+                lw_env["INSTALL_DIR"] = str(lw_daemon_path.parent)
+                lw_env["MANAGED_ENVS_DIR"] = str(lw_daemon_path.parent / "envs")
+                _log(f"Starting built-in local worker-agent ({local_worker_id})...")
+                procs.append(("local-worker-agent", subprocess.Popen([str(lw_agent_bin), "--config", str(lw_cfg_path)], env=lw_env, stdin=subprocess.DEVNULL)))
+                procs.append(("local-worker-daemon", subprocess.Popen([sys.executable, "-u", str(lw_daemon_path)], cwd=str(lw_daemon_path.parent), env=lw_env, stdin=subprocess.DEVNULL)))
+
+        _log("All SpiderPro Master services running.")
         while not shutting_down:
             for name, proc in procs:
                 rc = proc.poll()

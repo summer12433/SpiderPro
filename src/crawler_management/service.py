@@ -353,7 +353,8 @@ def _detect_master_tls_endpoint(request_host: str = "") -> str:
     env_ep = os.environ.get("SPIDERPRO_MASTER_TLS_ENDPOINT", "").strip()
     if env_ep:
         return env_ep
-    if os.environ.get("SPIDERPRO_MASTER_HOST", "").strip():
+    force_host = os.environ.get("SPIDERPRO_FORCE_MASTER_HOST", "").strip().lower() in {"1", "true", "yes"}
+    if force_host and os.environ.get("SPIDERPRO_MASTER_HOST", "").strip():
         return f"{_detect_master_advertise_host()}:{_detect_master_tls_port()}"
     clean_rh = (request_host or "").strip()
     rh_host = clean_rh.split(":", 1)[0].strip("[]").lower()
@@ -448,7 +449,7 @@ def _build_worker_agent_config(
             "base_url": f"https://{master_endpoint}",
             "server_name": worker_sni,
             "staging_root": _jp("data", "staging"),
-            "poll_seconds": 15,
+            "poll_seconds": 5,
             "timeout_seconds": 120,
             "max_versions": 100,
         },
@@ -508,6 +509,26 @@ def _read_master_public_ca_pem() -> bytes | None:
                     return data
             except Exception:
                 pass
+    return None
+
+
+def _safe_is_file(p: str | Path) -> bool:
+    try:
+        return bool(p) and Path(p).is_file()
+    except OSError:
+        return False
+
+
+def _read_bundled_telemetry_sdk_bytes() -> bytes | None:
+    """Read zero-dependency sdk/spiderpro_telemetry.py so Worker bundles & venvs expose it out of the box."""
+    for root in _master_root_candidates():
+        for rel in ("sdk/spiderpro_telemetry.py", "app/sdk/spiderpro_telemetry.py"):
+            cand = root / rel
+            if _safe_is_file(cand):
+                try:
+                    return cand.read_bytes()
+                except Exception:
+                    pass
     return None
 
 
@@ -1344,6 +1365,22 @@ def create_managed_venv(payload):
                     subprocess.run([base_cands[0], "-m", "venv", "--without-pip", venv_dir], capture_output=True, text=True, timeout=60, creationflags=no_win)
         if not os.path.isfile(venv_py):
             return {"created": False, "reason": "VENV_CREATION_FAILED", "venv_dir": venv_dir}
+        try:
+            parent_root = os.path.dirname(norm_envs)
+            for sdk_cand in (os.path.join(parent_root, "sdk"), "/app/sdk", "/data/sdk"):
+                if os.path.isfile(os.path.join(sdk_cand, "spiderpro_telemetry.py")):
+                    sp_dirs = [os.path.join(venv_dir, "Lib", "site-packages")] if is_win else [
+                        os.path.join(venv_dir, "lib", d, "site-packages")
+                        for d in (os.listdir(os.path.join(venv_dir, "lib")) if os.path.isdir(os.path.join(venv_dir, "lib")) else [])
+                        if d.startswith("python")
+                    ]
+                    for sp_d in sp_dirs:
+                        if os.path.isdir(sp_d):
+                            with open(os.path.join(sp_d, "spiderpro_sdk.pth"), "w", encoding="utf-8") as pth_f:
+                                pth_f.write(os.path.abspath(sdk_cand) + "\\n")
+                    break
+        except Exception:
+            pass
         if packages:
             pypi_index = str((payload or {}).get("pypi_index_url") or "").strip()
             pip_cmd = [venv_py, "-m", "pip", "install", "--no-cache-dir"]
@@ -2125,8 +2162,42 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_PROJECT_VERSION_NOT_FOUND", 409)
         if uploaded:
             with self.transaction() as cur:
-                if not self.deployments.has_receipt(cur, worker_id, t.project_version_id):
-                    raise ManagementError("MANAGEMENT_PROJECT_NOT_DEPLOYED", 409)
+                has_dep = bool(self.deployments.has_receipt(cur, worker_id, t.project_version_id))
+                had_prior_grant = False
+                if not has_dep and "@" in t.project_version_id:
+                    p_id_chk, p_sha_chk = t.project_version_id.split("@", 1)
+                    cur.execute(
+                        "SELECT 1 FROM crawler.project_deployment_grants WHERE worker_id=%s AND project_id=%s AND archive_sha256=%s LIMIT 1",
+                        (worker_id, p_id_chk, p_sha_chk),
+                    )
+                    had_prior_grant = cur.fetchone() is not None
+            if not has_dep and "@" in t.project_version_id and self.deployments is not None:
+                is_sp_tpl = False
+                try:
+                    for tm_ent in self._latest_entity_map("task").values():
+                        if (tm_ent or {}).get("action") == "DELETE":
+                            continue
+                        pl_t = (tm_ent or {}).get("payload") or {}
+                        if t.template_id in (pl_t.get("template_id"), pl_t.get("backfill_template_id")):
+                            is_sp_tpl = True
+                            break
+                except Exception:
+                    is_sp_tpl = False
+                if is_sp_tpl or had_prior_grant:
+                    p_id_sh, p_sha_sh = t.project_version_id.split("@", 1)
+                    try:
+                        self.deployments.issue(
+                            actor, worker_id, p_id_sh, p_sha_sh,
+                            f"run-selfheal:{key[:34]}:{worker_id[:16]}:{p_sha_sh[:10]}"[:128],
+                            86400,
+                        )
+                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, timeout_sec=10.0)
+                    except Exception:
+                        pass
+                    with self.transaction() as cur:
+                        has_dep = bool(self.deployments.has_receipt(cur, worker_id, t.project_version_id))
+            if not has_dep:
+                raise ManagementError("MANAGEMENT_PROJECT_NOT_DEPLOYED", 409)
             if self.projects is None:
                 raise ManagementError("MANAGEMENT_PROJECT_STORAGE_UNAVAILABLE", 503)
             self.projects.verify(uploaded["archive_sha256"])
@@ -2682,8 +2753,42 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_PROJECT_VERSION_NOT_FOUND", 409)
         if uploaded:
             with self.transaction() as cur:
-                if not self.deployments.has_receipt(cur, worker_id, t.project_version_id):
-                    raise ManagementError("MANAGEMENT_PROJECT_NOT_DEPLOYED", 409)
+                has_dep = bool(self.deployments.has_receipt(cur, worker_id, t.project_version_id))
+                had_prior_grant = False
+                if not has_dep and "@" in t.project_version_id:
+                    p_id_chk, p_sha_chk = t.project_version_id.split("@", 1)
+                    cur.execute(
+                        "SELECT 1 FROM crawler.project_deployment_grants WHERE worker_id=%s AND project_id=%s AND archive_sha256=%s LIMIT 1",
+                        (worker_id, p_id_chk, p_sha_chk),
+                    )
+                    had_prior_grant = cur.fetchone() is not None
+            if not has_dep and "@" in t.project_version_id and self.deployments is not None:
+                is_sp_tpl = False
+                try:
+                    for tm_ent in self._latest_entity_map("task").values():
+                        if (tm_ent or {}).get("action") == "DELETE":
+                            continue
+                        pl_t = (tm_ent or {}).get("payload") or {}
+                        if t.template_id in (pl_t.get("template_id"), pl_t.get("backfill_template_id")):
+                            is_sp_tpl = True
+                            break
+                except Exception:
+                    is_sp_tpl = False
+                if is_sp_tpl or had_prior_grant:
+                    p_id_sh, p_sha_sh = t.project_version_id.split("@", 1)
+                    try:
+                        self.deployments.issue(
+                            actor, worker_id, p_id_sh, p_sha_sh,
+                            f"run-selfheal:{key[:34]}:{worker_id[:16]}:{p_sha_sh[:10]}"[:128],
+                            86400,
+                        )
+                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, timeout_sec=10.0)
+                    except Exception:
+                        pass
+                    with self.transaction() as cur:
+                        has_dep = bool(self.deployments.has_receipt(cur, worker_id, t.project_version_id))
+            if not has_dep:
+                raise ManagementError("MANAGEMENT_PROJECT_NOT_DEPLOYED", 409)
             if self.projects is None:
                 raise ManagementError("MANAGEMENT_PROJECT_STORAGE_UNAVAILABLE", 503)
             self.projects.verify(uploaded["archive_sha256"])
@@ -3679,8 +3784,42 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_PROJECT_VERSION_NOT_FOUND", 409)
         if uploaded:
             with self.transaction() as cur:
-                if not self.deployments.has_receipt(cur, worker_id, t.project_version_id):
-                    raise ManagementError("MANAGEMENT_PROJECT_NOT_DEPLOYED", 409)
+                has_dep = bool(self.deployments.has_receipt(cur, worker_id, t.project_version_id))
+                had_prior_grant = False
+                if not has_dep and "@" in t.project_version_id:
+                    p_id_chk, p_sha_chk = t.project_version_id.split("@", 1)
+                    cur.execute(
+                        "SELECT 1 FROM crawler.project_deployment_grants WHERE worker_id=%s AND project_id=%s AND archive_sha256=%s LIMIT 1",
+                        (worker_id, p_id_chk, p_sha_chk),
+                    )
+                    had_prior_grant = cur.fetchone() is not None
+            if not has_dep and "@" in t.project_version_id and self.deployments is not None:
+                is_sp_tpl = False
+                try:
+                    for tm_ent in self._latest_entity_map("task").values():
+                        if (tm_ent or {}).get("action") == "DELETE":
+                            continue
+                        pl_t = (tm_ent or {}).get("payload") or {}
+                        if t.template_id in (pl_t.get("template_id"), pl_t.get("backfill_template_id")):
+                            is_sp_tpl = True
+                            break
+                except Exception:
+                    is_sp_tpl = False
+                if is_sp_tpl or had_prior_grant:
+                    p_id_sh, p_sha_sh = t.project_version_id.split("@", 1)
+                    try:
+                        self.deployments.issue(
+                            actor, worker_id, p_id_sh, p_sha_sh,
+                            f"run-selfheal:{key[:34]}:{worker_id[:16]}:{p_sha_sh[:10]}"[:128],
+                            86400,
+                        )
+                        self._wait_for_deployment_receipts({worker_id}, t.project_version_id, timeout_sec=10.0)
+                    except Exception:
+                        pass
+                    with self.transaction() as cur:
+                        has_dep = bool(self.deployments.has_receipt(cur, worker_id, t.project_version_id))
+            if not has_dep:
+                raise ManagementError("MANAGEMENT_PROJECT_NOT_DEPLOYED", 409)
             if self.projects is None:
                 raise ManagementError("MANAGEMENT_PROJECT_STORAGE_UNAVAILABLE", 503)
             self.projects.verify(uploaded["archive_sha256"])
@@ -8363,7 +8502,7 @@ class ManagementService:
             path = item.get("path")
             text = item.get("content_text")
             validate_file_path(path)
-            if (not isinstance(text, str) or not 1 <= len(text.encode("utf-8")) <= 524288
+            if (not isinstance(text, str) or not 0 <= len(text.encode("utf-8")) <= 524288
                     or any(ord(ch) < 32 and ch not in "\r\n\t" or ord(ch) == 127 for ch in text)):
                 raise ManagementError("MANAGEMENT_PROJECT_FILE_NOT_TEXT", 400)
             clean_edits[path] = text.encode("utf-8")
@@ -11717,7 +11856,7 @@ if __name__ == "__main__":
                                         "/opt/miniconda3/bin/python",
                                         shutil.which("python3"),
                                     ):
-                                        if ep and Path(ep).is_file() and ep not in local_cands:
+                                        if ep and _safe_is_file(ep) and ep not in local_cands:
                                             local_cands.append(ep)
                                     for cand in local_cands:
                                         if venv_dir.exists() and not Path(resolved_py_path).is_file():
@@ -11943,13 +12082,16 @@ if __name__ == "__main__":
         clean_os = (os_family or ("windows" if clean_mode == "windows_exe" else "linux")).strip().lower()
         clean_host = (host_hint or clean_wid).strip()[:128]
         clean_desc = (description or "").strip()[:256]
-        if not WORKER.fullmatch(clean_wid) or clean_mode not in {"docker", "windows_exe"} or clean_os not in {"linux", "windows"}:
+        if not WORKER.fullmatch(clean_wid) or clean_mode not in {"docker", "windows_exe", "linux_bin"} or clean_os not in {"linux", "windows"}:
             raise ManagementError("MANAGEMENT_WORKER_ONBOARDING_INVALID")
+        if clean_mode == "linux_bin":
+            clean_os = "linux"
+        db_deploy_mode = "windows_exe" if clean_mode == "windows_exe" else "docker"
         raw_token = "tpjoin_" + secrets.token_urlsafe(28)
         tok_sha = digest(raw_token.encode("ascii"))
-        is_win_target = clean_mode == "windows_exe" or _infer_os_from_hints(clean_wid, clean_os, clean_host) == "windows"
+        is_win_target = clean_mode == "windows_exe" or (clean_mode != "linux_bin" and _infer_os_from_hints(clean_wid, clean_os, clean_host) == "windows")
         resolved_os_fam = "windows" if is_win_target else "linux"
-        install_dir = "C:/CrawlerWorker" if is_win_target else "/data"
+        install_dir = "C:/CrawlerWorker" if is_win_target else ("/opt/spiderpro-worker" if clean_mode == "linux_bin" else "/data")
         mtls_primary = _maybe_provision_worker_mtls_bundle(clean_wid, resolved_os_fam, "amd64", 365, sign_cert=True)
         mtls_linux = mtls_primary if resolved_os_fam == "linux" else _maybe_provision_worker_mtls_bundle(clean_wid, "linux", "amd64", 365, sign_cert=False)
         mtls_win = mtls_primary if resolved_os_fam == "windows" else _maybe_provision_worker_mtls_bundle(clean_wid, "windows", "amd64", 365, sign_cert=False)
@@ -11996,7 +12138,7 @@ if __name__ == "__main__":
                     token_id, worker_id, deploy_mode, os_family, token_sha256,
                     host_hint, description, expires_at, actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s,%s,%s,clock_timestamp() + make_interval(hours => %s),%s,%s,%s)""",
-                (uuid4(), clean_wid, clean_mode, resolved_os_fam, tok_sha, clean_host, clean_desc,
+                (uuid4(), clean_wid, db_deploy_mode, resolved_os_fam, tok_sha, clean_host, clean_desc,
                  max(1, min(87600, int(ttl_hours))), actor, key_hash, req_hash))
 
         mirrors = self.list_package_mirrors()
@@ -12053,19 +12195,22 @@ if __name__ == "__main__":
         )
 
         # 1. Build Docker Cross-Platform Bundle (works on Linux Docker & Windows Docker Desktop!)
+        sdk_bytes = _read_bundled_telemetry_sdk_bytes()
         docker_buf = io.BytesIO()
         safe_compose_id = re.sub(r"[^A-Za-z0-9_-]", "-", clean_wid).strip("-_") or "node"
         dockerfile_txt = (
             "FROM python:3.11-slim\n"
-            "ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 TZ=Asia/Shanghai\n"
+            "ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 TZ=Asia/Shanghai PYTHONPATH=/app/sdk\n"
             "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg git procps \\\n"
-            "    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \\\n"
-            "    && apt-get install -y --no-install-recommends nodejs \\\n"
+            "    && ((curl -fsSL --connect-timeout 8 --max-time 25 https://deb.nodesource.com/setup_20.x | bash - \\\n"
+            "         && apt-get install -y --no-install-recommends nodejs) \\\n"
+            "        || apt-get install -y --no-install-recommends nodejs npm) \\\n"
             "    && rm -rf /var/lib/apt/lists/* \\\n"
-            "    && mkdir -p /app/bin /app/etc /app/tls /data/envs /data/projects /data/runs /data/state /data/tls /data/etc /data/data/staging\n"
+            "    && mkdir -p /app/bin /app/etc /app/sdk /app/tls /data/envs /data/projects /data/runs /data/state /data/tls /data/etc /data/data/staging\n"
             "WORKDIR /app\n"
             "COPY . /app/\n"
-            "RUN chmod +x /app/start_worker.sh && ([ -f /app/bin/worker-agent ] && chmod +x /app/bin/worker-agent || true) && ([ -f /app/bin/worker-agent-arm64 ] && chmod +x /app/bin/worker-agent-arm64 || true)\n"
+            "RUN python3 -c \"import pathlib,site; sp=[p for p in site.getsitepackages() if pathlib.Path(p).is_dir()]; sp and pathlib.Path(sp[0], 'spiderpro_sdk.pth').write_text('/app/sdk\\n', encoding='utf-8')\" \\\n"
+            "    && chmod +x /app/start_worker.sh && ([ -f /app/bin/worker-agent ] && chmod +x /app/bin/worker-agent || true) && ([ -f /app/bin/worker-agent-arm64 ] && chmod +x /app/bin/worker-agent-arm64 || true)\n"
             "VOLUME [\"/data\"]\n"
             "CMD [\"/app/start_worker.sh\"]\n"
         )
@@ -12100,6 +12245,8 @@ if __name__ == "__main__":
             dzf.writestr(".env", docker_env_txt)
             dzf.writestr("worker_daemon.py", daemon_py)
             dzf.writestr("sp_discover.py", _NODE_ENV_DISCOVERY_SCRIPT)
+            if sdk_bytes:
+                dzf.writestr("sdk/spiderpro_telemetry.py", sdk_bytes)
             dzf.writestr("etc/worker.json", json.dumps(docker_agent_cfg, indent=2, ensure_ascii=False) + "\n")
             zi_sh = zipfile.ZipInfo("start_worker.sh", date_time=(2026, 12, 2, 10, 0, 0))
             zi_sh.compress_type = zipfile.ZIP_DEFLATED
@@ -12351,6 +12498,8 @@ if __name__ == "__main__":
             wzf.writestr("停止节点.bat", win_stop_bat.encode("utf-8"))
             wzf.writestr("worker_daemon.py", daemon_py)
             wzf.writestr("sp_discover.py", _NODE_ENV_DISCOVERY_SCRIPT)
+            if sdk_bytes:
+                wzf.writestr("sdk/spiderpro_telemetry.py", sdk_bytes)
             if public_ui_ca:
                 wzf.writestr("master_ui_ca.pem", public_ui_ca)
             if mtls_primary["ca_pem"]:
@@ -12363,11 +12512,172 @@ if __name__ == "__main__":
             if mtls_win["runner_bin_bytes"]:
                 wzf.writestr("bin/interactive-runner.exe", mtls_win["runner_bin_bytes"])
 
+        # 3. Build Linux Native Green Bundle (no Docker / no root required!)
+        linux_buf = io.BytesIO()
+        linux_green_cfg = _build_worker_agent_config(
+            worker_id=clean_wid,
+            os_name="linux",
+            install_dir="/opt/spiderpro-worker",
+            master_endpoint=master_tls_ep,
+            runtime_executables=["/usr/bin/python3"],
+            max_concurrent_tasks=4,
+        )
+        linux_env_txt = (
+            f"WORKER_ID={clean_wid}\n"
+            f"ONBOARDING_ID={onboard_id}\n"
+            f"MASTER_URL={master_http}\n"
+            f"MASTER_TLS_ENDPOINT={master_tls_ep}\n"
+            f"JOIN_TOKEN={raw_token}\n"
+            f"PIP_INDEX_URL={pypi_url}\n"
+            f"NPM_CONFIG_REGISTRY={npm_url}\n"
+            + ("MASTER_CA_CERT=master_ui_ca.pem\n" if public_ui_ca else "")
+        )
+        linux_start_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+            "cd \"$DIR\"\n"
+            "mkdir -p \"$DIR/bin\" \"$DIR/etc\" \"$DIR/tls\" \"$DIR/state\" \"$DIR/projects\" \"$DIR/runs\" \"$DIR/envs\" \"$DIR/data/staging\" \"$DIR/logs\" \"$DIR/sdk\"\n"
+            "chmod 0700 \"$DIR\" \"$DIR/etc\" \"$DIR/tls\" \"$DIR/state\" \"$DIR/projects\" \"$DIR/runs\" \"$DIR/data\" \"$DIR/data/staging\"\n"
+            "chmod 0600 \"$DIR/tls/worker-key.pem\" 2>/dev/null || true\n"
+            "PY_BIN=\"$(command -v python3 || command -v python || true)\"\n"
+            "if [ -z \"$PY_BIN\" ]; then echo '[ERROR] 未检测到 python3，请先安装 Python 3.9+' >&2; exit 1; fi\n"
+            "\"$PY_BIN\" - \"$DIR\" <<'PY'\n"
+            "import json, os, shutil, sys\n"
+            "base = os.path.abspath(sys.argv[1])\n"
+            "cfg_p = os.path.join(base, 'etc', 'worker.json')\n"
+            "if os.path.isfile(cfg_p):\n"
+            "    c = json.load(open(cfg_p, 'r', encoding='utf-8'))\n"
+            "    c['journal_file'] = os.path.join(base, 'state', 'journal.json')\n"
+            "    c['control_file'] = os.path.join(base, 'state', 'controls.json')\n"
+            "    c['ca_cert_file'] = os.path.join(base, 'tls', 'ca.pem')\n"
+            "    c['client_cert_file'] = os.path.join(base, 'tls', 'worker.pem')\n"
+            "    c['client_key_file'] = os.path.join(base, 'tls', 'worker-key.pem')\n"
+            "    c['project_root'] = os.path.join(base, 'projects')\n"
+            "    c['project_versions_file'] = os.path.join(base, 'etc', 'versions.json')\n"
+            "    c['run_root'] = os.path.join(base, 'runs')\n"
+            "    c['managed_runtime_dir'] = os.path.join(base, 'envs')\n"
+            "    c['project_sync']['staging_root'] = os.path.join(base, 'data', 'staging')\n"
+            "    exes = []\n"
+            "    for cand in (sys.executable, shutil.which('python3'), '/usr/local/bin/python3', '/usr/bin/python3', shutil.which('node'), '/usr/local/bin/node', '/usr/bin/node'):\n"
+            "        if cand and os.path.isfile(cand):\n"
+            "            rp = os.path.abspath(cand)\n"
+            "            if rp not in exes:\n"
+            "                exes.append(rp)\n"
+            "    if exes:\n"
+            "        c['runtime_executables'] = exes\n"
+            "    with open(cfg_p, 'w', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps(c, indent=2) + '\\n')\n"
+            "    os.chmod(cfg_p, 0o600)\n"
+            "try:\n"
+            "    import site\n"
+            "    sdk_d = os.path.join(base, 'sdk')\n"
+            "    if os.path.isfile(os.path.join(sdk_d, 'spiderpro_telemetry.py')):\n"
+            "        for sp in list(getattr(site, 'getsitepackages', lambda: [])()) + [site.getusersitepackages()]:\n"
+            "            try:\n"
+            "                os.makedirs(sp, exist_ok=True)\n"
+            "                with open(os.path.join(sp, 'spiderpro_sdk.pth'), 'w', encoding='utf-8') as pf:\n"
+            "                    pf.write(sdk_d + '\\n')\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "except Exception:\n"
+            "    pass\n"
+            "PY\n"
+            "bash \"$DIR/stop_worker.sh\" >/dev/null 2>&1 || true\n"
+            "AGENT_BIN=\"$DIR/bin/worker-agent\"\n"
+            "case \"$(uname -m)\" in aarch64|arm64) if [ -f \"$DIR/bin/worker-agent-arm64\" ]; then AGENT_BIN=\"$DIR/bin/worker-agent-arm64\"; fi ;; esac\n"
+            "[ -f \"$AGENT_BIN\" ] && chmod 0755 \"$AGENT_BIN\" || true\n"
+            "if [ -x \"$AGENT_BIN\" ] && [ -f \"$DIR/tls/worker.pem\" ] && [ -f \"$DIR/tls/worker-key.pem\" ] && [ -f \"$DIR/tls/ca.pem\" ]; then\n"
+            "  \"$AGENT_BIN\" --config \"$DIR/etc/worker.json\" --check-config\n"
+            "  nohup \"$AGENT_BIN\" --config \"$DIR/etc/worker.json\" >>\"$DIR/logs/worker-agent.out.log\" 2>>\"$DIR/logs/worker-agent.err.log\" </dev/null &\n"
+            "  echo $! > \"$DIR/state/worker-agent.pid\"\n"
+            "  sleep 1\n"
+            "  if ! kill -0 \"$(cat \"$DIR/state/worker-agent.pid\")\" 2>/dev/null; then\n"
+            "    echo '[ERROR] worker-agent 启动后异常退出:' >&2\n"
+            "    tail -n 20 \"$DIR/logs/worker-agent.err.log\" >&2 || true\n"
+            "    exit 1\n"
+            "  fi\n"
+            "  echo \"[OK] 已启动 Go worker-agent (mTLS, PID=$(cat \"$DIR/state/worker-agent.pid\"))\"\n"
+            "else\n"
+            "  echo '[WARN] 未检测到 worker-agent 或 mTLS 证书，仅启动探针模式' >&2\n"
+            "fi\n"
+            ": > \"$DIR/worker_daemon.out.log\"\n"
+            ": > \"$DIR/worker_daemon.err.log\"\n"
+            "INSTALL_DIR=\"$DIR\" MANAGED_ENVS_DIR=\"$DIR/envs\" PYTHONPATH=\"$DIR/sdk${PYTHONPATH:+:$PYTHONPATH}\" \\\n"
+            "  nohup \"$PY_BIN\" -u \"$DIR/worker_daemon.py\" >>\"$DIR/worker_daemon.out.log\" 2>>\"$DIR/worker_daemon.err.log\" </dev/null &\n"
+            "echo $! > \"$DIR/state/worker-daemon.pid\"\n"
+            "JOINED=0\n"
+            "for _ in $(seq 1 16); do\n"
+            "  sleep 0.5\n"
+            "  if ! kill -0 \"$(cat \"$DIR/state/worker-daemon.pid\")\" 2>/dev/null; then\n"
+            "    echo '[ERROR] worker_daemon.py 启动后异常退出:' >&2\n"
+            "    tail -n 20 \"$DIR/worker_daemon.err.log\" >&2 || true\n"
+            "    exit 1\n"
+            "  fi\n"
+            "  if grep -q 'Joined Master:' \"$DIR/worker_daemon.out.log\" 2>/dev/null; then JOINED=1; break; fi\n"
+            "done\n"
+            "if [ \"$JOINED\" -ne 1 ]; then\n"
+            "  echo '[ERROR] 探针尚未成功连接 Master，请检查网络或证书:' >&2\n"
+            "  tail -n 10 \"$DIR/worker_daemon.out.log\" \"$DIR/worker_daemon.err.log\" >&2 || true\n"
+            "  exit 1\n"
+            "fi\n"
+            "echo \"[OK] Linux 节点已成功连接 Master 并在后台常驻运行 (PID=$(cat \"$DIR/state/worker-daemon.pid\"))\"\n"
+        )
+        linux_stop_sh = (
+            "#!/usr/bin/env bash\n"
+            "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+            "for pf in \"$DIR/state/worker-agent.pid\" \"$DIR/state/worker-daemon.pid\"; do\n"
+            "  if [ -f \"$pf\" ]; then\n"
+            "    pid=\"$(cat \"$pf\" 2>/dev/null || true)\"\n"
+            "    if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then kill \"$pid\" 2>/dev/null || true; fi\n"
+            "    rm -f \"$pf\"\n"
+            "  fi\n"
+            "done\n"
+            "echo '[OK] Stopped SpiderPro Linux worker processes'\n"
+        )
+        with zipfile.ZipFile(linux_buf, "w", compression=zipfile.ZIP_DEFLATED) as lzf:
+            lzf.writestr(".env", linux_env_txt)
+            lzf.writestr("etc/worker.json", json.dumps(linux_green_cfg, indent=2, ensure_ascii=False) + "\n")
+            lzf.writestr("worker_daemon.py", daemon_py)
+            lzf.writestr("sp_discover.py", _NODE_ENV_DISCOVERY_SCRIPT)
+            if sdk_bytes:
+                lzf.writestr("sdk/spiderpro_telemetry.py", sdk_bytes)
+            for sh_name, sh_body in (("start_worker.sh", linux_start_sh), ("stop_worker.sh", linux_stop_sh)):
+                zi_lsh = zipfile.ZipInfo(sh_name, date_time=(2026, 12, 2, 10, 0, 0))
+                zi_lsh.compress_type = zipfile.ZIP_DEFLATED
+                zi_lsh.external_attr = 0o755 << 16
+                lzf.writestr(zi_lsh, sh_body.encode("utf-8"))
+            if public_ui_ca:
+                lzf.writestr("master_ui_ca.pem", public_ui_ca)
+            if mtls_primary["ca_pem"]:
+                lzf.writestr("tls/ca.pem", mtls_primary["ca_pem"])
+            if mtls_primary["cert_pem"] and mtls_primary["key_pem"]:
+                lzf.writestr("tls/worker.pem", mtls_primary["cert_pem"])
+                zi_lk = zipfile.ZipInfo("tls/worker-key.pem", date_time=(2026, 12, 2, 10, 0, 0))
+                zi_lk.compress_type = zipfile.ZIP_DEFLATED
+                zi_lk.external_attr = 0o600 << 16
+                lzf.writestr(zi_lk, mtls_primary["key_pem"])
+            if mtls_linux["agent_bin_bytes"]:
+                zi_lb = zipfile.ZipInfo("bin/worker-agent", date_time=(2026, 12, 2, 10, 0, 0))
+                zi_lb.compress_type = zipfile.ZIP_DEFLATED
+                zi_lb.external_attr = 0o755 << 16
+                lzf.writestr(zi_lb, mtls_linux["agent_bin_bytes"])
+            if mtls_linux.get("agent_arm64_bytes"):
+                zi_la = zipfile.ZipInfo("bin/worker-agent-arm64", date_time=(2026, 12, 2, 10, 0, 0))
+                zi_la.compress_type = zipfile.ZIP_DEFLATED
+                zi_la.external_attr = 0o755 << 16
+                lzf.writestr(zi_la, mtls_linux["agent_arm64_bytes"])
+
         docker_linux_cmd = (
             f"mkdir -p /opt/spiderpro-worker-{clean_wid} && cd /opt/spiderpro-worker-{clean_wid} && "
-            "# 解压 Docker 部署包后一键启动（内置 Python 3.11 + Node.js 20"
+            "# 解压 Docker 部署包后一键启动（内置 Python 3.11 + Node.js"
             + (" + mTLS worker-agent）\n" if mtls_linux["agent_bin_bytes"] and mtls_primary["cert_pem"] else "，生产跑任务需补全 mTLS 证书与 worker-agent）\n")
             + "docker compose up -d --build"
+        )
+        linux_green_cmd = (
+            f"# Linux 免 Docker 绿色包（无需安装 Docker，任意目录解压即可后台常驻运行）：\n"
+            f"mkdir -p ~/spiderpro-worker-{clean_wid} && unzip -o worker-linux-green-{clean_wid}.zip -d ~/spiderpro-worker-{clean_wid} && "
+            f"bash ~/spiderpro-worker-{clean_wid}/start_worker.sh"
         )
         docker_win_ps_cmd = (
             f"# Windows Docker Desktop (PowerShell) 一键启动容器节点：\n"
@@ -12389,13 +12699,17 @@ if __name__ == "__main__":
             "master_tls_endpoint": master_tls_ep,
             "mtls_ready": bool(mtls_primary["cert_pem"] and mtls_primary["key_pem"] and mtls_primary["ca_pem"]),
             "docker_agent_bundled": bool(mtls_linux["agent_bin_bytes"]),
+            "linux_agent_bundled": bool(mtls_linux["agent_bin_bytes"]),
             "windows_agent_bundled": bool(mtls_win["agent_bin_bytes"]),
             "docker_compose_preview": compose_txt,
             "docker_linux_command": docker_linux_cmd,
+            "linux_green_command": linux_green_cmd,
             "docker_windows_command": docker_win_ps_cmd,
             "windows_green_command": win_green_cmd,
             "docker_bundle_filename": f"worker-docker-{clean_wid}.zip",
             "docker_bundle_base64": base64.b64encode(docker_buf.getvalue()).decode("ascii"),
+            "linux_bundle_filename": f"worker-linux-green-{clean_wid}.zip",
+            "linux_bundle_base64": base64.b64encode(linux_buf.getvalue()).decode("ascii"),
             "windows_bundle_filename": f"worker-windows-green-{clean_wid}.zip",
             "windows_bundle_base64": base64.b64encode(win_buf.getvalue()).decode("ascii"),
         }

@@ -50,7 +50,7 @@ What happens automatically:
 1. Generates a private `chmod 600` `.env` with cryptographically random PostgreSQL 17 and Redis 7 passwords.
 2. Starts **PostgreSQL 17** and **Redis 7** on an isolated `internal: true` Docker network (**zero host ports exposed**).
 3. Applies forward-only migrations `0001`–`0047` and creates least-privilege non-superuser login roles (`crawler_management_login`, `crawler_gateway_login`, `crawler_relay_login`).
-4. Issues a self-signed root CA + service TLS/mTLS certificates, runs four-binary `--check-config` preflights, and launches all 5 Master services under a non-root `spiderpro (uid=10001)` container.
+4. Issues a self-signed root CA + service TLS/mTLS certificates, runs `--check-config` preflights, launches all Master services plus a built-in `master-local` mTLS worker (Python 3.11 + Node.js 20 + zero-copy `spiderpro_telemetry` SDK) under a non-root `spiderpro (uid=10001)` container so single-server deployments can run tasks immediately.
 5. Opens SpiderPro at `https://<your-host>:18446/spiderpro` with initial administrator **`admin`** / **`admin123`** (please update in **Profile → Change Password** after first login — custom passwords are preserved across all restarts and upgrades).
 
 See [deploy/quickstart/README.md](deploy/quickstart/README.md) for `.env` options, intranet/offline image mirrors, and lifecycle commands.
@@ -105,9 +105,11 @@ Never commit `.env`, tokens, private keys, production certificates, internal hos
 
 ## Connecting Workers
 
-1. Sign in at `https://<master-host>:18446/spiderpro` → **分布式节点** → **+ 添加节点**.
-2. Choose **Docker 跨平台容器** (or native Linux/Windows worker), enter a `worker_id` (e.g. `worker-01`), and download the bootstrap package.
-3. Extract and start on the target host (`docker compose up -d --build`). For intranet hosts, pre-pull `python:3.11-slim` from your reachable mirror and tag it as `python:3.11-slim`.
+1. Sign in at `https://<master-host>:18446/spiderpro` → **节点** → **+ 添加节点**.
+2. Choose one of the three zero-config mTLS bundles, enter a `worker_id` (e.g. `worker-01`), and download:
+   - **🐳 Docker 容器包**: `docker compose up -d --build` (Linux & Windows Docker Desktop; pre-pull `python:3.11-slim` on intranet hosts).
+   - **🐧 Linux 免 Docker 绿色包**: `bash start_worker.sh` (native static Go agent + probe daemon, no Docker or root required).
+   - **🪟 Windows 免安装绿色包**: `start-worker.bat` (native Go agent + interactive desktop headful browser runner).
 
 ## License
 

@@ -690,7 +690,7 @@ class NodeScheduleCheckRequest(BaseModel):
 class WorkerJoinTokenIssueRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     worker_id: str
-    deploy_mode: Literal["docker", "windows_exe"] = "docker"
+    deploy_mode: Literal["docker", "windows_exe", "linux_bin"] = "docker"
     os_family: Literal["linux", "windows"] = "linux"
     host_hint: str = ""
     description: str = ""
