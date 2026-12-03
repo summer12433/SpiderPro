@@ -31,7 +31,11 @@ def docker(*args, data=None, limit=90):
     p = subprocess.run(['docker', *args], input=data, capture_output=True, timeout=limit)
     if p.returncode != 0:
         # Never echo generated credentials, bundle contents or arbitrary process logs to the workflow.
-        raise RuntimeError('docker operation failed: ' + args[0] + ', rc=' + str(p.returncode))
+        # Only symbolic allowlisted diagnostics, never raw worker-daemon lines or config values.
+        text=(p.stdout+b'\n'+p.stderr).decode(errors='replace')
+        codes=sorted(set(re.findall(r'\b(?:WORKER|RUNNER|PROJECT|TLS|CONFIG|STORAGE)_[A-Z_]{3,75}\b',text)))[:6]
+        kind=next((k for k in ('syntax error','Permission denied','not found','cannot execute','ModuleNotFoundError','CERTIFICATE_VERIFY_FAILED') if k.lower() in text.lower()),None)
+        raise RuntimeError('docker operation failed: '+args[0]+', rc='+str(p.returncode)+', codes='+str(codes)+', category='+str(kind))
     return p.stdout
 
 
