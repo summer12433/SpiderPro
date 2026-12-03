@@ -28,7 +28,20 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Run Go Gateway & Worker tests
-        run: go test ./gateway/... ./worker/...
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/spiderpro-go-tests.log"
+          if go test ./gateway/... ./worker/... >"$log" 2>&1; then
+            cat "$log"
+          else
+            cat "$log"
+            # Surface a bounded failure summary in Checks, not just an exit code
+            # visible only after signing in to the GitHub Actions log viewer.
+            summary=$(grep -E -- '(^--- FAIL:|[^ ]+\.go:[0-9]+:|^FAIL([[:space:]]|$)|^panic:)' "$log" | head -c 3000 || :)
+            summary=${summary//%/%25}; summary=${summary//$'\r'/%0D}; summary=${summary//$'\n'/%0A}
+            echo "::error title=Go Gateway and Worker regression::${summary:-Go test failed; see job log.}"
+            exit 1
+          fi
 
   ui-behavior-tests:
     runs-on: ubuntu-latest
