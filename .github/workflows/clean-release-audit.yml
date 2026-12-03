@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 22
     env:
-      SOURCE_MODE: public-tag
+      SOURCE_MODE: candidate
     steps:
       - uses: actions/checkout@v4
         with:

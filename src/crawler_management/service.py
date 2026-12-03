@@ -6618,30 +6618,35 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ManagementError("MANAGEMENT_SCHEDULE_QUERY_INVALID")
-        now = datetime.now(timezone.utc)
-        with self.transaction() as cur:
-            cur.execute(
-                self._SCHEDULE_SELECT
-                + " WHERE coalesce(st_ev.enabled, s.initial_enabled) = true"
-                + " ORDER BY s.created_at ASC, s.schedule_id LIMIT 500"
-            )
-            rows = [self._format_schedule(r) for r in cur.fetchall()]
-        due_schedules = [
-            s for s in rows
-            if s["enabled"] and s["next_run_at"] is not None and s["next_run_at"] <= now
-        ][:limit]
         due_backoff = getattr(self, "_due_error_backoff", None)
         if not isinstance(due_backoff, dict):
             due_backoff = {}
             self._due_error_backoff = due_backoff
         now_mono = time.monotonic()
+        cooling = [sid for sid, until in due_backoff.copy().items() if until > now_mono]
+        # Filter on the effective schedule revision *before* limiting. Old
+        # not-yet-due/finished schedules and cooling workers must not starve
+        # later schedules. trigger_schedule rechecks due time under a PG lock.
+        with self.transaction() as cur:
+            cur.execute(self._SCHEDULE_SELECT + """
+                CROSS JOIN LATERAL (SELECT CASE
+                    WHEN tr.triggered_at IS NOT NULL AND (st_ev.occurred_at IS NULL OR tr.triggered_at >= st_ev.occurred_at)
+                      THEN tr.next_run_at WHEN st_ev.occurred_at IS NOT NULL THEN st_ev.next_run_at
+                    ELSE s.initial_next_run_at END AS at) due
+                WHERE coalesce(st_ev.enabled, s.initial_enabled) AND due.at <= statement_timestamp()
+                  AND NOT (s.trigger_kind='ONCE' AND coalesce(cnt.triggered_count,0)>0)
+                  AND NOT (s.schedule_id=ANY(%s::text[]))
+                ORDER BY due.at, s.schedule_id LIMIT %s""", (cooling, limit))
+            due_schedules = [self._format_schedule(r) for r in cur.fetchall()]
         results = []
         for s in due_schedules:
             sid = s["schedule_id"]
             if due_backoff.get(sid, 0.0) > now_mono:
                 results.append({"schedule_id": sid, "outcome": "SKIPPED_BACKOFF", "code": "TRANSIENT_BACKOFF"})
                 continue
-            sub_key = f"due:{key[:40]}:{sid}"[:128]
+            # A durable key for the actual due slot, not the patrol's polling
+            # bucket or a truncated schedule ID shared by different schedules.
+            sub_key = "due:" + digest((sid + ":" + s["next_run_at"].isoformat()).encode())
             try:
                 trig = self.trigger_schedule(actor, sid, sub_key, source="DUE")
                 due_backoff.pop(sid, None)
@@ -10677,7 +10682,7 @@ if __name__ == "__main__":
         secret = bool(row["is_secret"])
         return {
             "name": row["var_name"],
-            "value": "••••••••" if secret else row["var_value"],
+            "value": "••••••••" if secret and row["var_value"] else row["var_value"],
             "is_secret": secret,
             "description": row["description"],
             "updated_by": row["actor_id"],
@@ -12168,7 +12173,6 @@ if __name__ == "__main__":
         npm_url = next((m["url"] for m in mirrors["npm"] if m["is_default"]), "https://registry.npmmirror.com")
         master_http = _detect_master_http_url(request_host, request_proto)
         master_tls_ep = _detect_master_tls_endpoint(request_host)
-        master_adv_host = _detect_master_advertise_host()
         public_ui_ca = _read_master_public_ca_pem()
         daemon_py = self._render_portable_worker_daemon(clean_wid, onboard_id, cert_sha, raw_token, master_http, pypi_url, npm_url)
 
@@ -12246,6 +12250,8 @@ if __name__ == "__main__":
             "      - .env\n"
             "    volumes:\n"
             "      - worker_data:/data\n"
+            + ("      - ./tls:/app/tls:ro\n" if mtls_primary["cert_pem"] and mtls_primary["key_pem"] else "")
+            + ("      - ./master_ui_ca.pem:/app/master_ui_ca.pem:ro\n" if public_ui_ca else "") +
             "\n"
             "volumes:\n"
             "  worker_data:\n"
@@ -12262,6 +12268,8 @@ if __name__ == "__main__":
             + ("MASTER_CA_CERT=/app/master_ui_ca.pem\n" if public_ui_ca else "")
         )
         with zipfile.ZipFile(docker_buf, "w", compression=zipfile.ZIP_DEFLATED) as dzf:
+            # BuildKit/remote builders must never receive the join token or private TLS files.
+            dzf.writestr(".dockerignore", "*\n!Dockerfile\n!start_worker.sh\n!worker_daemon.py\n!sp_discover.py\n!etc/\n!etc/worker.json\n!bin/\n!bin/worker-agent*\n!sdk/\n!sdk/spiderpro_telemetry.py\n")
             dzf.writestr("Dockerfile", dockerfile_txt)
             dzf.writestr("docker-compose.yml", compose_txt)
             dzf.writestr(".env", docker_env_txt)
@@ -12348,11 +12356,12 @@ if __name__ == "__main__":
             "$runnerExe = Join-Path $dir 'bin\\interactive-runner.exe'\n"
             "$cfgPath = Join-Path $dir 'etc\\worker.json'\n"
             "$runnerCfgPath = Join-Path $dir 'etc\\runner.json'\n"
+            f"$workerPipe = '\\\\.\\pipe\\crawler-node-{hashlib.sha256(clean_wid.encode('utf-8')).hexdigest()[:24]}'\n"
             "$enableInteractive = $false\n"
             "# 3. 仅在交互桌面会话 (Session > 0) 且存在 interactive-runner.exe 时生成合法 etc\\runner.json 并做 --check-config\n"
             "if ((Test-Path $runnerExe) -and ($sessionId -gt 0)) {\n"
             "  $runnerObj = [ordered]@{\n"
-            "    pipe_name = '\\\\.\\pipe\\crawler-platform-runner'\n"
+            "    pipe_name = $workerPipe\n"
             "    runner_id = 'runner-' + $env:COMPUTERNAME.ToLower()\n"
             "    allowed_session_ids = [uint32[]]@([uint32]$sessionId)\n"
             "    allowed_user_sids = [string[]]@($curSid)\n"
@@ -12388,7 +12397,7 @@ if __name__ == "__main__":
             "  if ($node) { [void]$exes.Add($node.Replace('/', '\\')) }\n"
             "  $cfg.runtime_executables = [string[]]$exes.ToArray([string])\n"
             "  if ($enableInteractive) {\n"
-            "    $cfg | Add-Member -NotePropertyName interactive_pipe -NotePropertyValue '\\\\.\\pipe\\crawler-platform-runner' -Force\n"
+            "    $cfg | Add-Member -NotePropertyName interactive_pipe -NotePropertyValue $workerPipe -Force\n"
             "    $cfg | Add-Member -NotePropertyName interactive_runner_sid -NotePropertyValue $curSid -Force\n"
             "  } else {\n"
             "    if ($cfg.PSObject.Properties['interactive_pipe']) { $cfg.PSObject.Properties.Remove('interactive_pipe') }\n"
@@ -12559,6 +12568,13 @@ if __name__ == "__main__":
             "set -euo pipefail\n"
             "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
             "cd \"$DIR\"\n"
+            "# An extracted/bind-mounted bundle belongs to the effective runner, not the account which downloaded it.\n"
+            "for item in . etc etc/worker.json tls tls/worker-key.pem state projects runs envs data data/staging; do\n"
+            "  target=\"$DIR/$item\"\n"
+            "  if [[ -L \"$target\" || ( -e \"$target\" && ! -O \"$target\" ) ]]; then\n"
+            "    echo \"WORKER_BUNDLE_OWNERSHIP_INVALID: $item; extract into a private directory as this Worker user before starting\" >&2; exit 2\n"
+            "  fi\n"
+            "done\n"
             "mkdir -p \"$DIR/bin\" \"$DIR/etc\" \"$DIR/tls\" \"$DIR/state\" \"$DIR/projects\" \"$DIR/runs\" \"$DIR/envs\" \"$DIR/data/staging\" \"$DIR/logs\" \"$DIR/sdk\"\n"
             "chmod 0700 \"$DIR\" \"$DIR/etc\" \"$DIR/tls\" \"$DIR/state\" \"$DIR/projects\" \"$DIR/runs\" \"$DIR/data\" \"$DIR/data/staging\"\n"
             "chmod 0600 \"$DIR/tls/worker-key.pem\" 2>/dev/null || true\n"
@@ -12605,7 +12621,7 @@ if __name__ == "__main__":
             "except Exception:\n"
             "    pass\n"
             "PY\n"
-            "bash \"$DIR/stop_worker.sh\" >/dev/null 2>&1 || true\n"
+            "bash \"$DIR/stop_worker.sh\" >/dev/null\n"
             "AGENT_BIN=\"$DIR/bin/worker-agent\"\n"
             "case \"$(uname -m)\" in aarch64|arm64) if [ -f \"$DIR/bin/worker-agent-arm64\" ]; then AGENT_BIN=\"$DIR/bin/worker-agent-arm64\"; fi ;; esac\n"
             "[ -f \"$AGENT_BIN\" ] && chmod 0755 \"$AGENT_BIN\" || true\n"
@@ -12647,22 +12663,32 @@ if __name__ == "__main__":
         )
         linux_stop_sh = (
             "#!/usr/bin/env bash\n"
+            "set -eu\n"
             "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
-            "for pf in \"$DIR/state/worker-agent.pid\" \"$DIR/state/worker-daemon.pid\"; do\n"
-            "  if [ -f \"$pf\" ]; then\n"
-            "    pid=\"$(cat \"$pf\" 2>/dev/null || true)\"\n"
-            "    if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then\n"
-            "      kill \"$pid\" 2>/dev/null || true\n"
-            "      for _ in $(seq 1 30); do\n"
-            "        kill -0 \"$pid\" 2>/dev/null || break\n"
-            "        sleep 0.5\n"
-            "      done\n"
-            "      kill -9 \"$pid\" 2>/dev/null || true\n"
-            "    fi\n"
-            "    rm -f \"$pf\"\n"
+            "# A pidfile may outlive its process. Signal only this installation's exact argv.\n"
+            "owns_pid() {\n"
+            "  local pid=\"$1\" kind=\"$2\"\n"
+            "  [[ \"$pid\" =~ ^[1-9][0-9]*$ ]] && [[ \"$pid\" != 1 ]] || return 1\n"
+            "  local -a argv=()\n"
+            "  { mapfile -d '' -t argv < \"/proc/$pid/cmdline\"; } 2>/dev/null || return 1\n"
+            "  if [[ \"$kind\" = agent ]]; then\n"
+            "    [[ \"${#argv[@]}\" = 3 && ( \"${argv[0]}\" = \"$DIR/bin/worker-agent\" || \"${argv[0]}\" = \"$DIR/bin/worker-agent-arm64\" ) && \"${argv[1]}\" = --config && \"${argv[2]}\" = \"$DIR/etc/worker.json\" ]]\n"
+            "  else\n"
+            "    [[ \"${#argv[@]}\" = 3 && \"${argv[1]}\" = -u && \"${argv[2]}\" = \"$DIR/worker_daemon.py\" ]]\n"
             "  fi\n"
+            "}\n"
+            "for kind in agent daemon; do\n"
+            "  pf=\"$DIR/state/worker-$kind.pid\"\n"
+            "  [[ -f \"$pf\" ]] || continue\n"
+            "  pid=\"$(cat \"$pf\")\"\n"
+            "  if owns_pid \"$pid\" \"$kind\"; then\n"
+            "    kill -TERM \"$pid\" 2>/dev/null || true\n"
+            "    for _ in $(seq 1 30); do owns_pid \"$pid\" \"$kind\" || break; sleep 0.5; done\n"
+            "    if owns_pid \"$pid\" \"$kind\"; then kill -KILL \"$pid\" 2>/dev/null || true; fi\n"
+            "  fi\n"
+            "  rm -f -- \"$pf\"\n"
             "done\n"
-            "echo '[OK] Stopped SpiderPro Linux worker processes'\n"
+            "printf '%s\\n' '[OK] Stopped SpiderPro Linux worker processes'\n"
         )
         with zipfile.ZipFile(linux_buf, "w", compression=zipfile.ZIP_DEFLATED) as lzf:
             lzf.writestr(".env", linux_env_txt)
@@ -12771,7 +12797,8 @@ if __name__ == "__main__":
             f"WORKER_ID = os.environ.get('WORKER_ID', {worker_id!r})\n"
             f"ONBOARDING_ID = os.environ.get('ONBOARDING_ID', {onboarding_id!r})\n"
             f"CERT_SHA256 = {cert_sha!r}\n"
-            f"JOIN_TOKEN = os.environ.get('JOIN_TOKEN', {join_token!r})\n"
+            "JOIN_TOKEN = os.environ.get('JOIN_TOKEN', '')\n"
+            "if not JOIN_TOKEN: raise RuntimeError('Worker bootstrap .env / JOIN_TOKEN missing')\n"
             f"MASTER_URL = os.environ.get('MASTER_URL', {master_http!r}).rstrip('/')\n"
             f"PIP_INDEX_URL = os.environ.get('PIP_INDEX_URL', {pypi_url!r})\n"
             f"NPM_CONFIG_REGISTRY = os.environ.get('NPM_CONFIG_REGISTRY', {npm_url!r})\n\n"
@@ -12920,7 +12947,7 @@ if __name__ == "__main__":
             "        'disk_total_gb': round(du.total / (1024**3), 2),\n"
             "    }\n"
             "    res = _post_json(f'/api/v1/workers/{WORKER_ID}/join', payload, timeout=15)\n"
-            "    print('[SpiderPro Worker] Joined Master:', json.dumps(res, ensure_ascii=False), flush=True)\n\n"
+            "    print('[SpiderPro Worker] Joined Master:', WORKER_ID, flush=True)\n\n"
             "def _execute_probe_task(task):\n"
             "    import sp_discover\n"
             "    resolve_worker_dirs()\n"
@@ -13636,7 +13663,7 @@ if __name__ == "__main__":
                 "repo_url": gc.get("repo_url") or "",
                 "branch": gc.get("branch") or "main",
                 "workdir": pl_data.get("workdir") or gc.get("workdir") or "/",
-                "description": pl_data.get("description") or gc.get("description") or f"分布式采集项目 {pid}",
+                "description": str(pl_data.get("description") or "") if "description" in pl_data else str(gc.get("description") or ""),
                 "tags": list(pl_data.get("tags") if pl_data.get("tags") is not None else (gc.get("tags_json") or ["crawler"])),
                 "worker_id": pl_data.get("worker_id") or (w_list[0] if w_list else ""),
                 "worker_ids": w_list,
@@ -14283,6 +14310,18 @@ if __name__ == "__main__":
             pass
         return {"providers": list(providers.values()), "bots": list(bots.values())}
 
+    @staticmethod
+    def _resolve_saved_ai_key(previous: dict | None, base_url: str, supplied: str) -> str:
+        candidate = (supplied or "").strip()
+        if candidate and candidate != "••••••••":
+            return candidate[:512]
+        if not previous or previous.get("action") != "UPSERT" or not previous.get("api_key_secret"):
+            return ""
+        # Treat the entire base path as the trust boundary (one host can serve multiple tenants).
+        if str(previous.get("base_url") or "").strip().rstrip("/") != base_url.strip().rstrip("/"):
+            raise ManagementError("MANAGEMENT_AI_KEY_REQUIRED", 400, "模型服务地址已变更，请重新输入 API Key。")
+        return str(previous["api_key_secret"])[:512]
+
     def save_ai_provider_config(
         self, actor: str, provider: str, model_name: str, base_url: str,
         api_key_secret: str, thinking_mode: bool = False, action: str = "UPSERT", *, key: str,
@@ -14294,15 +14333,8 @@ if __name__ == "__main__":
             clean_model = (model_name or "").strip()[:128]
             if action == "UPSERT" and (not clean_url.startswith(("http://", "https://")) or not clean_model):
                 raise ManagementError("MANAGEMENT_AI_CONFIG_INVALID")
-            prev_cust_key = ""
-            try:
-                prev_cust = self._latest_entity_map("notification_config").get("ai_custom_provider:custom")
-                if prev_cust and prev_cust.get("action") == "UPSERT":
-                    prev_cust_key = str((prev_cust.get("payload") or {}).get("api_key_secret") or "")
-            except Exception:
-                prev_cust_key = ""
-            in_ck = (api_key_secret or "").strip()
-            eff_ck = "" if action == "DELETE" else (prev_cust_key if (not in_ck or in_ck == "••••••••") else in_ck[:512])
+            eff_ck = "" if action == "DELETE" else self._resolve_saved_ai_key(
+                self._get_ai_provider_secret_cfg(provider), clean_url, api_key_secret)
             self.record_entity_lifecycle(
                 actor, "notification_config", "ai_custom_provider:custom", action,
                 {} if action == "DELETE" else {
@@ -14317,20 +14349,17 @@ if __name__ == "__main__":
         key_hash = digest(key.encode())
         req_hash = digest(f"ai-cfg:{provider}:{model_name}:{action}".encode("utf-8"))
         with self.transaction() as cur:
-            prev_ai_key = ""
+            clean_url = (base_url or "https://api.deepseek.com").strip()[:512]
+            eff_ak = ""
             if action == "UPSERT":
-                cur.execute("""SELECT api_key_secret FROM crawler.platform_ai_configs
-                    WHERE provider=%s AND action='UPSERT' ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (provider,))
-                prev_ai_row = cur.fetchone()
-                if prev_ai_row:
-                    prev_ai_key = str(prev_ai_row["api_key_secret"] or "")
-            in_ak = (api_key_secret or "").strip()
-            eff_ak = "" if action == "DELETE" else (prev_ai_key if (not in_ak or in_ak == "••••••••") else in_ak[:512])
+                cur.execute("""SELECT api_key_secret, base_url, action FROM crawler.platform_ai_configs
+                    WHERE provider=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (provider,))
+                eff_ak = self._resolve_saved_ai_key(cur.fetchone(), clean_url, api_key_secret)
             cur.execute("""INSERT INTO crawler.platform_ai_configs(
                     revision_id, provider, model_name, base_url, api_key_secret, thinking_mode, is_active,
                     action, actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)""",
-                (uuid4(), provider, (model_name or "deepseek-chat")[:128], (base_url or "https://api.deepseek.com")[:512],
+                (uuid4(), provider, (model_name or "deepseek-chat")[:128], clean_url,
                  eff_ak, bool(thinking_mode), action, actor, key_hash, req_hash))
         return self.get_ai_and_bot_settings()
 
@@ -14395,12 +14424,11 @@ if __name__ == "__main__":
     def fetch_ai_models(self, provider: str = "custom", base_url: str = "", api_key: str = "") -> dict:
         import urllib.request
         clean_url = (base_url or "").strip().rstrip("/")
-        eff_key = (api_key or "").strip()
-        if not eff_key or not clean_url:
-            saved = self._get_ai_provider_secret_cfg(provider)
-            if saved and saved.get("action") == "UPSERT":
-                eff_key = eff_key or str(saved.get("api_key_secret") or "")
-                clean_url = clean_url or str(saved.get("base_url") or "").rstrip("/")
+        supplied = (api_key or "").strip()
+        saved = self._get_ai_provider_secret_cfg(provider) if not clean_url or supplied in ("", "••••••••") else None
+        if not clean_url and saved and saved.get("action") == "UPSERT":
+            clean_url = str(saved.get("base_url") or "").strip().rstrip("/")
+        eff_key = self._resolve_saved_ai_key(saved, clean_url, supplied)
         if not clean_url.startswith(("http://", "https://")) or not eff_key:
             raise ManagementError("MANAGEMENT_AI_MODEL_NOT_CONFIGURED", 400)
         candidates = [clean_url + "/models"]
@@ -14559,7 +14587,7 @@ if __name__ == "__main__":
 
     def save_smtp_email_config(
         self, actor: str, enabled: bool, smtp_host: str, smtp_port: int,
-        smtp_user: str, smtp_password: str, from_email: str, to_emails: str, use_tls: bool = True, *, key: str,
+        smtp_user: str, smtp_password: str, from_email: str, to_emails: str, use_tls: bool = True, *, key: str, clear_password: bool = False,
     ) -> dict:
         key_hash = digest(key.encode())
         req_hash = digest(f"smtp:{enabled}:{smtp_host}:{smtp_port}:{from_email}".encode("utf-8"))
@@ -14569,7 +14597,7 @@ if __name__ == "__main__":
             prev = cur.fetchone()
             destination = {"smtp_host": (smtp_host or "").strip()[:256], "smtp_port": max(1, min(65535, int(smtp_port))),
                            "smtp_user": (smtp_user or "").strip()[:256], "use_tls": bool(use_tls)}
-            eff_pwd = self.resolve_smtp_password(prev, destination, smtp_password)
+            eff_pwd = "" if clear_password else self.resolve_smtp_password(prev, destination, smtp_password)
             cur.execute("""INSERT INTO crawler.platform_smtp_configs(
                     revision_id, enabled, smtp_host, smtp_port, smtp_user, smtp_password,
                     from_email, to_emails, use_tls, actor_id, idempotency_key_sha256, request_sha256

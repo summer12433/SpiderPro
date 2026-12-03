@@ -847,6 +847,7 @@ class SmtpEmailConfigRequest(BaseModel):
     smtp_port: int = 465
     smtp_user: str = ""
     smtp_password: str = ""
+    clear_password: bool = False
     from_email: str = ""
     to_emails: str = ""
     use_tls: bool = True
@@ -858,6 +859,7 @@ class SmtpEmailTestRequest(BaseModel):
     smtp_port: int = Field(default=0, ge=0, le=65535)
     smtp_user: str = ""
     smtp_password: str = ""
+    clear_password: bool = False
     from_email: str = ""
     to_emails: str = ""
     use_tls: bool | None = None
@@ -1005,6 +1007,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             def _patrol_worker():
                 if delay > 0 and stop_ev.wait(delay):
                     return
+                last_patrol = None
                 while not stop_ev.is_set():
                     interval = 30
                     enabled = True
@@ -1016,8 +1019,10 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                     except Exception:
                         logger.warning("PATROL_CONFIG_READ_FAILED", exc_info=True)
                     if not stop_ev.is_set():
-                        bucket = int(time.time() // max(10, interval))
-                        if enabled:
+                        now_mono = time.monotonic()
+                        if enabled and (last_patrol is None or now_mono - last_patrol >= interval):
+                            bucket = int(time.time() // interval)
+                            last_patrol = now_mono
                             try:
                                 service.execute_unattended_patrol(
                                     "patrol-daemon",
@@ -1027,8 +1032,9 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                             except Exception:
                                 logger.warning("PATROL_DAEMON_TICK_FAILED", exc_info=True)
                         else:
-                            # Keep core cron scheduling, expired-run reconciliation, and 24h
-                            # deployment grant renewal running even when alert notifications are paused.
+                            # Alert/patrol policy may be paused or hourly. Neither
+                            # should delay cron dispatch for the intervening hour.
+                            bucket = int(time.time() // 10)
                             try:
                                 service.run_automation_tick(
                                     "patrol-daemon",
@@ -1037,7 +1043,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                                 )
                             except Exception:
                                 logger.warning("CORE_AUTOMATION_TICK_FAILED", exc_info=True)
-                    if stop_ev.wait(interval):
+                    if stop_ev.wait(10):
                         break
 
             th = threading.Thread(
@@ -1810,7 +1816,8 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         return service.save_smtp_email_config(
             p.actor_id, body.enabled, body.smtp_host, body.smtp_port,
-            body.smtp_user, body.smtp_password, body.from_email, body.to_emails, body.use_tls, key=idempotency_key,
+            body.smtp_user, body.smtp_password, body.from_email, body.to_emails, body.use_tls,
+            clear_password=body.clear_password, key=idempotency_key,
         )
 
     @app.post("/api/v1/settings/email/test")
@@ -1819,23 +1826,20 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         saved = service.get_smtp_email_config()
         raw_saved = service._get_raw_smtp_config() if hasattr(service, "_get_raw_smtp_config") else None
         merged = dict(raw_saved or saved or {})
-        if body.smtp_host.strip():
-            merged["smtp_host"] = body.smtp_host.strip()
+        # Omitted fields request a test of the saved configuration. An explicitly blank
+        # recipient, sender, account or host is a draft edit, not a request to restore it.
+        for field in ("smtp_host", "smtp_user", "from_email", "to_emails"):
+            if field in body.model_fields_set:
+                merged[field] = getattr(body, field).strip()
         if body.smtp_port > 0:
             merged["smtp_port"] = int(body.smtp_port)
-        if body.smtp_user.strip():
-            merged["smtp_user"] = body.smtp_user.strip()
-        if body.from_email.strip():
-            merged["from_email"] = body.from_email.strip()
-        if body.to_emails.strip():
-            merged["to_emails"] = body.to_emails.strip()
         if body.use_tls is not None:
             merged["use_tls"] = bool(body.use_tls)
         host = str(merged.get("smtp_host") or "").strip()
         port = int(merged.get("smtp_port") or 465)
         if not host:
             raise ManagementError("MANAGEMENT_SMTP_HOST_REQUIRED")
-        merged["smtp_password"] = ManagementService.resolve_smtp_password(raw_saved, merged, body.smtp_password)
+        merged["smtp_password"] = "" if body.clear_password else ManagementService.resolve_smtp_password(raw_saved, merged, body.smtp_password)
         if merged.get("from_email") and merged.get("to_emails") and hasattr(service, "_deliver_smtp_email"):
             res = service._deliver_smtp_email(
                 merged,

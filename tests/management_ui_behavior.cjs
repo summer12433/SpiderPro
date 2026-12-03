@@ -2210,6 +2210,37 @@ test("distribution node cards distinguish portable_probe from mTLS online and ed
   assert.match(toastDump, /已暂停/);
 });
 
+test("drawer resumes after an empty live tail and a dropped page; split UTF-8, CRLF and terminal backlog stay byte-faithful", async () => {
+  const run = "00000000-0000-4000-8000-000000000a71", att = "00000000-0000-4000-8000-000000000a72";
+  let state = "RUNNING", available = 0, dropAfter = null;
+  const data = Buffer.from(Array.from({length: 33}, (_, i) => `${i}:牛😀\r\n`).join("") + "partial", "utf8");
+  const s = setup((url) => {
+    if (url.endsWith("/runs/" + run)) return {run_id: run, attempt_id: att, state};
+    if (!url.includes("/logs?")) return {};
+    const params = new URL(url, "http://fixture.invalid").searchParams;
+    if (params.get("stream") === "STDERR") return {records: [], has_more: false};
+    const n = Number(params.get("limit")), prev = Number(params.get("after"));
+    const start = params.get("tail") ? Math.max(0, available-n) : prev+1;
+    if (dropAfter !== null && prev === dropAfter) { dropAfter = null; return {errorStatus:503,code:"RETRY"}; }
+    const end = Math.min(available, start+n);
+    const records = Array.from({length:Math.max(0,end-start)}, (_, j) => ({seq:start+j, data_base64:data.subarray(start+j,start+j+1).toString("base64")}));
+    return {records, first_seq:records.at(0)?.seq ?? null, next_after:records.at(-1)?.seq ?? prev,
+      has_earlier:start>0, has_more:end<available};
+  });
+  await s.run(`openTpLogDrawer("${run}","timer")`);
+  available = 3; // "0:" and only one byte of the first ideograph.
+  await s.run("refreshTpLogDrawer({incremental:true})");
+  assert.equal(s.run("tpDrawerState.after"), 2);
+  assert.equal(s.run("tpDrawerState.logLines.join('\\n')"), "0:");
+  available = data.length; state = "SUCCEEDED"; dropAfter = 18;
+  await s.run("refreshTpLogDrawer({incremental:true})");
+  assert.equal(s.run("tpDrawerState.after"), 2, "failed multi-page fetch must not advance the committed cursor");
+  for (let i=0; i<6 && s.nodes.get("tp-log-auto-poll").checked; i++) await s.run("refreshTpLogDrawer({incremental:true})");
+  assert.equal(s.run("tpDrawerState.after"), data.length-1);
+  assert.equal(s.run("tpDrawerState.logLines.join('\\n')"), data.toString().replace(/\r\n/g,"\n"));
+  assert.equal(s.nodes.get("tp-log-auto-poll").checked, false);
+});
+
 test("long-running live log drawer drains final chunks after completion, survives transient errors, and detail page opens running tail", async () => {
   const runId = "00000000-0000-4000-8000-000000000909";
   const attId = "00000000-0000-4000-8000-000000000910";
@@ -2713,4 +2744,58 @@ test("Pro IDE rejects create and rename collisions with loaded, lazy and read-on
   await s.run('selectTpProIdeFile("taken.py")');
   assert.equal(s.run('tpProIdeState.files.get("unused.py")'), "edited draft");
   assert.equal(s.run('tpProIdeState.deletedPaths.has("source.py")'), true);
+});
+
+
+test("settings clear intent persists for AI, SMTP and bot secrets, preserving other panes and same-destination edits", async () => {
+  const model = { provider: "custom", configured: true, model_name: "saved-model", base_url: "https://model.invalid/v1" };
+  const email = { smtp_host: "mail.invalid", smtp_port: 465, smtp_user: "owner", to_emails: "ops@example.invalid", smtp_password_masked: "••••••••", enabled: false };
+  const bots = [{ platform:"wecom", app_secret_masked:"••••••••", enabled:false }, {platform:"feishu", app_secret_masked:"••••••••", enabled:false}];
+  const sent = [];
+  const s = setup((url, opts) => {
+    const body = opts?.method === "POST" ? JSON.parse(opts.body) : null;
+    if (body) sent.push(body);
+    if (url.endsWith("/ai/settings")) {
+      if (body?.action === "DELETE") Object.assign(model, {configured:false, model_name:"", base_url:""});
+      else if (body) Object.assign(model, {model_name:body.model_name, base_url:body.base_url});
+      return {providers:[{...model}], bots: bots.map((b) => ({...b}))};
+    }
+    if (url.endsWith("/ai/bots") && body) {
+      if (body.app_secret === "__CLEAR__") bots.find((b) => b.platform === body.platform).app_secret_masked = "";
+      return {providers:[{...model}], bots:bots.map((b) => ({...b}))};
+    }
+    if (url.endsWith("/settings/email/test")) return {delivered:false, reachable:true};
+    if (url.endsWith("/settings/email")) {
+      if (body?.clear_password) email.smtp_password_masked = "";
+      return {...email};
+    }
+    return {};
+  });
+  const n = (id) => s.nodes.get(id);
+  n("tp-alt-health-thresh").value = ""; await n("tp-alt-save-policy-btn").click();
+  assert.equal(sent.find(b => b.action === "SAVE_POLICY").failure_health_threshold_pct, 95);
+  n("tp-alt-health-thresh").value = "0"; await n("tp-alt-save-policy-btn").click();
+  assert.equal(sent.filter(b => b.action === "SAVE_POLICY").at(-1).failure_health_threshold_pct, 0);
+  await s.run('(async () => { tpAiSettingsCache = await request("/api/v1/ai/settings"); tpAiSettingsCache.smtp = await request("/api/v1/settings/email"); })()');
+  n("tp-aicfg-provider").value = "custom"; n("tp-aicfg-key").value = "unsaved-fixture";
+  for (const fn of n("tp-aicfg-provider").events.change || []) fn({});
+  assert.equal(n("tp-aicfg-key").value, ""); assert.equal(n("tp-aicfg-model").value, "saved-model");
+  n("tp-aicfg-model").value = "new-name"; await n("tp-aicfg-save-btn").click();
+  assert.equal(sent.at(-1).api_key, ""); assert.equal(sent.at(-1).model_name, "new-name");
+  await n("tp-aicfg-del-btn").click(); assert.equal(sent.at(-1).action, "DELETE");
+  assert.equal(n("tp-aicfg-baseurl").value, ""); assert.equal(n("tp-aicfg-model").value, "");
+  const count = sent.length; await n("tp-aicfg-save-btn").click(); assert.equal(sent.length, count);
+  await n("tp-bot-tab-smtp").click(); assert.equal(n("tp-smtp-host").value, email.smtp_host);
+  const toggle = (id) => { n(id).checked = true; for (const fn of n(id).events.change || []) fn({}); };
+  await n("tp-smtp-save-btn").click(); assert.equal(sent.at(-1).clear_password,false);
+  toggle("tp-smtp-pass-clear"); assert.equal(n("tp-smtp-pass").disabled, true);
+  n("tp-smtp-to").value = ""; await n("tp-smtp-test-btn").click();
+  assert.equal(sent.at(-1).clear_password, true); assert.equal(sent.at(-1).to_emails, "");
+  await n("tp-smtp-save-btn").click(); assert.equal(sent.at(-1).clear_password,true);
+  assert.equal(n("tp-smtp-pass-clear").disabled, true); assert.equal(n("tp-smtp-pass-clear").checked, false);
+  await n("tp-bot-tab-wecom").click(); toggle("tp-bot-secret-clear");
+  await n("tp-bot-tab-feishu").click(); await n("tp-bot-save-btn").click(); assert.equal(sent.at(-1).app_secret, "");
+  await n("tp-bot-tab-wecom").click(); toggle("tp-bot-secret-clear"); await n("tp-bot-save-btn").click();
+  assert.equal(sent.at(-1).app_secret, "__CLEAR__"); assert.equal(n("tp-bot-secret-clear").disabled, true);
+  await n("tp-bot-tab-feishu").click(); assert.equal(n("tp-bot-secret-clear").disabled, false);
 });

@@ -56,18 +56,14 @@ sequenceDiagram
 
 在 Web UI 进入 **节点 (`workers`)** 点击 **➕ 添加分布式工作节点**：
 
-### 第一步：Master 测试连通性并生成专属接入包
-1. 填写节点唯一标识 **`worker_id`**（如 `worker-linux-01`，仅允许字母、数字、点、下划线、连字符）。
-2. 选择节点类型：**Docker 跨平台容器** / **Linux 原生节点** / **Windows 原生节点**。
-3. （可选）点击 **测试连通性**（调用 `POST /api/v1/workers/probe-connectivity`）验证目标主机网络可达性。
-4. 点击 **生成接入代码包**（调用 `POST /api/v1/workers/bootstrap-package`）：
-   - 后端签发一次性绑定 `worker_id` 的 **Join Token**（`POST /api/v1/workers/join-tokens`）；
-   - 自动打包包含 `bootstrap_worker.py`（或 Docker Compose 全套文件）、Master 地址、镜像源配置与安全参数的专属 ZIP 压缩包供下载。
+### 第一步：管理端生成专属接入包
+1. 以管理员登录，填写独立的 `worker_id` 和目标类型。Quickstart 从源码构建 Linux amd64/arm64 Agent 与 Windows amd64 Agent/交互 Runner；GitHub 纯源码 Release 没有可直接拿来入网的预签发 ZIP。
+2. 在「添加节点」下载当前 Master 现场签发的 ZIP。实际调用 `POST /api/v1/workers/join-tokens`（管理员、`Idempotency-Key`）；`deploy_mode` 为 `docker`、`linux_bin` 或 `windows_exe`。收到的 `.env`、证书和 Worker 私钥不得公开、写日志或将同一包复制给不同节点。
 
-### 第二步：在目标主机启动 Worker 完成注册上线
-- 将下载的接入包上传至目标 Worker 主机解压并启动：
-  - 节点自动向 Master 上报握手信息（`POST /api/v1/workers/{worker_id}/join`）、探测本机盘位与 Python 环境，并进入心跳保活轮询（`POST /api/v1/workers/{worker_id}/poll`）；
-  - 上线后在 Master Web UI「节点能力与运行全景」卡片自动亮起 **ONLINE** 绿灯，并开始上报 4D 硬件遥测。
+### 第二步：在目标主机启动并核对真正可执行状态
+- Linux 绿色包须由最终运行 Agent 的同一 UID 在私有目录解压；在容器内用该用户解压，或确保宿主绑定挂载目录同 UID。仅 `chmod 0700` 不会修复归属。然后运行 `bash start_worker.sh`；Windows x64 绿色包在独立 NTFS 目录运行 `start-worker.bat`；Docker 压缩包在解压目录 `docker compose up -d --build`（Windows Docker Desktop 选 Linux 容器）。
+- 节点主动拨管理端：探针使用 UI HTTPS（默认 `18446`），Go Agent/项目分发走 mTLS Edge（默认 `18443`，可映射到 `443`）。NAT 后不要给外部 Worker 填它自己的 localhost；UI 域名须由 Worker 可访问并与证书 SAN 相符。
+- 在节点页或 `GET /api/v1/workers/overview` 查看同一 ID 的 `online`、`mtls_online` 和 `task_capable` 均为 true。仅探针在线不等于可运行任务。Windows 有头执行还需已有登录桌面会话。
 
 ---
 

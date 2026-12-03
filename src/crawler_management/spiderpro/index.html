@@ -2101,7 +2101,7 @@ axios@1.7.7</textarea></label>
                 <label class="tp-chk-row sp-switch-item"><span>任务执行失败 / 异常退出码自动告警</span><input id="tp-alt-on-fail" type="checkbox" class="sp-ios-switch" checked></label>
                 <div class="tp-hour-task-meta sp-switch-item">
                   <label class="tp-chk-row sp-switch-row"><input id="tp-alt-suppress-high-health" type="checkbox" class="sp-ios-switch" checked><span>高健康率局部异常降噪（防偶发超时误报）</span></label>
-                  <label class="sp-inline-num-field"><span>健康率阈值(%)</span><input id="tp-alt-health-thresh" type="number" min="0" max="100" step="0.5" value="95"></label>
+                  <label class="sp-inline-num-field"><span>健康率阈值(%)</span><input id="tp-alt-health-thresh" type="number" min="0" max="100" step="0.5" value="95" placeholder="默认 95"></label>
                 </div>
                 <div class="tp-hour-task-meta sp-switch-item">
                   <label class="tp-chk-row sp-switch-row"><input id="tp-alt-on-rule" type="checkbox" class="sp-ios-switch" checked><span>规则告警（技术异常 / 零数据 / 积压）联动与恢复推送</span></label>
@@ -2906,7 +2906,7 @@ axios@1.7.7</textarea></label>
                   <option value="custom">自定义模型 (OpenAI 兼容)</option>
                 </select></label>
                 <label>API Base URL<input id="tp-aicfg-baseurl" type="url" value="https://api.deepseek.com" placeholder="https://api.example.com/v1"></label>
-                <label>API Key 密钥<input id="tp-aicfg-key" type="password" placeholder="sk-... (保存后自动以 •••••••• 脱敏)"></label>
+                <label>API Key 密钥<input id="tp-aicfg-key" type="password" placeholder="原地址留空保留密钥；更换地址请重输，要删除请点「清除密钥」"></label>
                 <label>模型名称<input id="tp-aicfg-model" type="text" value="deepseek-chat" placeholder="如 deepseek-chat / qwen-plus"></label>
               </div>
               <div class="row-actions tp-row-wrap tp-aicfg-actions-row">
@@ -2959,6 +2959,7 @@ axios@1.7.7</textarea></label>
                   <label>App ID / AgentId<input id="tp-bot-appid" type="text" placeholder="例如 cli_a6xxxxxxxx"></label>
                   <label>App Secret (脱敏保存)<input id="tp-bot-secret" type="password" placeholder="留空保持已保存密钥"></label>
                   <label class="span-2">群回调 / Webhook 地址<input id="tp-bot-webhook" type="url" autocomplete="off" aria-describedby="tp-bot-webhook-help" placeholder="https://…"><small id="tp-bot-webhook-help">清空已配置的地址并保存，即停止向该地址推送；不修改则保留。</small></label>
+                  <label class="tp-chk-row"><input id="tp-bot-secret-clear" type="checkbox">保存时移除已保存的 App Secret</label>
                   <label>绑定对话模型<select id="tp-bot-model">
                     <option value="deepseek">深度求索 DeepSeek</option>
                     <option value="custom">自定义模型 (OpenAI 兼容)</option>
@@ -2982,6 +2983,7 @@ axios@1.7.7</textarea></label>
                   <label>SMTP 端口<input id="tp-smtp-port" type="number" min="1" max="65535" value="465"></label>
                   <label>认证账号 (Username)<input id="tp-smtp-user" type="text" placeholder="例如 alert@company.com"></label>
                   <label>认证密码 / 授权码 (脱敏保存)<input id="tp-smtp-pass" type="password" placeholder="同一服务器、端口、账号及 TLS 设置留空保留密码；变更请重新输入"></label>
+                  <label class="tp-chk-row"><input id="tp-smtp-pass-clear" type="checkbox">保存时移除已保存的 SMTP 密码</label>
                   <label>发件人邮箱 (From)<input id="tp-smtp-from" type="email" placeholder="例如 alert@company.com"></label>
                   <label>收件人邮箱 (多个逗号分隔)<input id="tp-smtp-to" type="text" placeholder="ops@company.com, dev@company.com"></label>
                   <label class="tp-chk-row sp-switch-row"><input id="tp-smtp-tls" type="checkbox" class="sp-ios-switch" checked><span>启用 SSL / STARTTLS</span></label>
