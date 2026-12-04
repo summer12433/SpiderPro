@@ -30,7 +30,7 @@
 
 系统设置页内建四大生产运维视图，无需登录服务器终端即可掌握灾备与升级状态：
 
-1. **平台健康与账本容量水位**：实时查看 PG17 核心账本大小、各核心表行数与 Schema 迁移版本（当前 `v45`）。
+1. **平台健康与账本容量水位**：实时查看 PG17 核心账本大小、各核心表行数与 Schema 迁移版本（当前 `v48`）。
 2. **Worker mTLS 证书生命周期清单**：列出所有节点证书有效期与临期倒计时，配合证书轮换工具防过期断联。
 3. **备份恢复与容量核验检查点台账**（`POST /api/v1/settings/checkpoints`）：完整记录每日 `BACKUP_MANIFEST` 与每周 `RECOVERY_DRILL` 核验结果、摘要与耗时。
 4. **Agent 与平台组件版本 / 回滚台账**（`POST /api/v1/settings/releases`、`POST /api/v1/settings/releases/{release_id}/stage`）：跟踪各阶段发布记录与分批灰度状态。
@@ -68,7 +68,7 @@ python deploy/scripts/pg_backup_daily.py \
 ```bash
 python deploy/scripts/pg_restore_drill.py \
   --backup-dir /var/backups/spiderpro/pg \
-  --min-schema-version 45 \
+  --min-schema-version 48 \
   --api-base https://127.0.0.1:18445 \
   --token-file /home/crawler-platform-master/secrets/management/operator.token
 ```
@@ -137,8 +137,8 @@ docker compose up -d --build
 全新空库首次启动自动创建超级管理员 **`admin`** / **`admin123`**（可在首次启动前通过 `SPIDERPRO_DEFAULT_ADMIN_PASSWORD` 覆盖）。一旦您在「个人资料 → 修改登录密码」修改过密码，后续任何重启、容器重建或版本升级都**绝不会**重置您的密码。
 
 ### Q4. 为什么我的 Docker 部署在内网构建失败，提示拉取镜像超时？
-内网宿主机无法直连 Docker Hub。请编辑 `deploy/quickstart/.env`，取消注释并指向企业内网镜像仓：
-`GO_IMAGE`、`PYTHON_IMAGE`、`POSTGRES_IMAGE`、`REDIS_IMAGE`，然后重新运行 `docker compose up -d --build`。
+内网宿主机无法直连 Docker Hub 或上游包源。请编辑 `deploy/quickstart/.env`，取消注释并指向企业内网镜像仓与构建代理：
+`GO_IMAGE`、`PYTHON_IMAGE`、`POSTGRES_IMAGE`、`REDIS_IMAGE`、`GOPROXY`、`PIP_INDEX_URL`，然后重新运行 `docker compose up -d --build`。
 
 ### Q5. 爬虫执行超过 1 小时会被误杀吗？
 不会。SpiderPro 支持单任务最长 **`86400` 秒（24 小时）** 超时，且 `gateway-daemon` 每 30 秒通过最小权限函数 `crawler.find_leases_needing_renewal()` 自动为运行中的健康任务续租。只需在创建/编辑任务时把 `timeout_sec` 设得大于实际预计耗时即可。
@@ -156,7 +156,7 @@ docker compose up -d --build
 - **不会打满磁盘**：Worker 内置 `project_pruner` 自动收敛历史 `attempt-*` 目录并硬保护 `checkpoints/`；主控端支持日志自动清理与过期文件清理。
 
 ### Q9. Git 检出或从 Windows 复制 SQL 迁移文件后报 `MIGRATION_CHECKSUM_MISMATCH`？
-PostgreSQL 前向迁移 `migrations/0001`–`0047` 按冻结原始字节计算 SHA-256 校验和。项目根目录已配置 `.gitattributes`（`migrations/*.sql -text`）禁止 Git 修改迁移文件的换行符；如手工编辑工具意外改写了换行符，请使用 `git checkout -- migrations/` 恢复原始冻结字节。
+PostgreSQL 前向迁移 `migrations/0001`–`0048`（Schema v48）按冻结原始字节计算 SHA-256 校验和。项目根目录已配置 `.gitattributes`（`migrations/*.sql -text`）禁止 Git 修改迁移文件的换行符；如手工编辑工具意外改写了换行符，请使用 `git checkout -- migrations/` 恢复原始冻结字节。
 
 ### Q10. 为什么 Worker 节点连不上 Master，或者提示证书过期？
 1. 检查 Worker 到 Master 的出站端口（`:443` 或 `:18443`）网络与防火墙是否放通；

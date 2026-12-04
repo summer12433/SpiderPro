@@ -1,6 +1,6 @@
 """SpiderPro quickstart Master entrypoint and supervisor.
 
-Idempotently initializes PostgreSQL 17 migrations (0001..0047), least-privilege
+Idempotently initializes PostgreSQL 17 migrations (0001..0048), least-privilege
 non-superuser database login roles, self-signed TLS/mTLS PKI, strict private
 configurations, and supervises all five Master processes:
   1. management_api.py --management-https (127.0.0.1:18445)
@@ -825,6 +825,43 @@ def _provision_builtin_local_worker(
     return agent_bin, cfg_path, daemon_path
 
 
+_LOCAL_WORKER_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
+    "PIP_INDEX_URL",
+    "NPM_CONFIG_REGISTRY",
+)
+
+
+def _build_local_worker_env(
+    source_env: dict[str, str],
+    install_dir: Path,
+    app_root: Path | None = None,
+) -> dict[str, str]:
+    """Build a strict non-secret environment for the built-in local worker processes.
+
+    Never inherits Master secrets such as POSTGRES_PASSWORD, REDIS_PASSWORD,
+    SPIDERPRO_DEFAULT_ADMIN_PASSWORD, SPIDERPRO_GITHUB_TOKEN, or SPIDERPRO_WORKER_CA_KEY.
+    """
+    root = app_root or APP_ROOT
+    lw_env: dict[str, str] = {}
+    for key in _LOCAL_WORKER_ENV_ALLOWLIST:
+        val = source_env.get(key)
+        if val is not None and val != "":
+            lw_env[key] = val
+    lw_env.setdefault("PYTHONUNBUFFERED", "1")
+    lw_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    lw_env["INSTALL_DIR"] = str(install_dir)
+    lw_env["MANAGED_ENVS_DIR"] = str(install_dir / "envs")
+    lw_env["PYTHONPATH"] = str(root / "sdk")
+    return lw_env
+
+
 def main() -> int:
     data_dir = Path(os.environ.get("SPIDERPRO_DATA_DIR", "/data")).resolve()
     trust_domain = os.environ.get("SPIDERPRO_TRUST_DOMAIN", "crawler.internal").strip() or "crawler.internal"
@@ -896,6 +933,7 @@ def main() -> int:
     child_env["SPIDERPRO_TRUST_DOMAIN"] = trust_domain
     if enable_local_worker:
         child_env.setdefault("SPIDERPRO_LOCAL_WORKER_ID", local_worker_id)
+        child_env.setdefault("SPIDERPRO_ENVS_DIR", str(data_dir / "local-worker" / "envs"))
     child_env.setdefault("SPIDERPRO_WORKER_CA_CERT", str(pki["ca_crt"].resolve()))
     child_env.setdefault("SPIDERPRO_WORKER_CA_KEY", str(pki["ca_key"].resolve()))
     child_env.setdefault("SPIDERPRO_PUBLIC_UI_CA_CERT", str(pki["ca_crt"].resolve()))
@@ -998,9 +1036,7 @@ def main() -> int:
                     )
                     if lw_spec is not None:
                         lw_agent_bin, lw_cfg_path, lw_daemon_path = lw_spec
-                        lw_env = dict(child_env)
-                        lw_env["INSTALL_DIR"] = str(lw_daemon_path.parent)
-                        lw_env["MANAGED_ENVS_DIR"] = str(lw_daemon_path.parent / "envs")
+                        lw_env = _build_local_worker_env(child_env, lw_daemon_path.parent, APP_ROOT)
                         _log(f"Starting built-in local worker-agent ({local_worker_id})...")
                         procs.append(("local-worker-agent", subprocess.Popen([str(lw_agent_bin), "--config", str(lw_cfg_path)], env=lw_env, stdin=subprocess.DEVNULL)))
                         procs.append(("local-worker-daemon", subprocess.Popen([sys.executable, "-u", str(lw_daemon_path)], cwd=str(lw_daemon_path.parent), env=lw_env, stdin=subprocess.DEVNULL)))

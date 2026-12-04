@@ -49,6 +49,8 @@ services:
       args:
         GO_IMAGE: ${GO_IMAGE:-golang:1.26-bookworm}
         PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.11-slim}
+        GOPROXY: ${GOPROXY:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
     restart: unless-stopped
     depends_on:
       postgres:

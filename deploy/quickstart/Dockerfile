@@ -2,9 +2,10 @@ ARG GO_IMAGE=golang:1.26-bookworm
 ARG PYTHON_IMAGE=python:3.11-slim
 
 FROM ${GO_IMAGE} AS go-builder
+ARG GOPROXY=""
 WORKDIR /build
 COPY go.mod go.sum ./
-RUN go mod download
+RUN if [ -n "$GOPROXY" ]; then export GOPROXY="$GOPROXY"; fi && go mod download
 COPY gateway ./gateway
 COPY worker ./worker
 COPY gen ./gen
@@ -19,6 +20,7 @@ RUN mkdir -p /out /worker-bins && \
     CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /worker-bins/interactive-runner-windows-amd64.exe ./worker/cmd/interactive-runner
 
 FROM ${PYTHON_IMAGE} AS runtime
+ARG PIP_INDEX_URL=""
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/src
@@ -33,7 +35,7 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 COPY schemas /app/schemas
 RUN python3 -c "from pathlib import Path; req=Path('/app/requirements.txt'); txt=req.read_text('utf-8'); req.write_text(txt.replace('../schemas/requirements.txt', 'schemas/requirements.txt') if Path('/app/schemas/requirements.txt').exists() else '\n'.join(['jsonschema[format]==4.25.1'] + [l for l in txt.splitlines() if not l.strip().startswith('-r ')]), encoding='utf-8')" && \
-    pip install --no-cache-dir -r /app/requirements.txt
+    if [ -n "$PIP_INDEX_URL" ]; then pip install --no-cache-dir -i "$PIP_INDEX_URL" -r /app/requirements.txt; else pip install --no-cache-dir -r /app/requirements.txt; fi
 
 COPY --from=go-builder /out/ /app/bin/
 COPY --from=go-builder /worker-bins/ /app/worker-bins/

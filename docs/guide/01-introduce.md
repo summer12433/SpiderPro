@@ -38,7 +38,7 @@ flowchart TB
     Edge -->|"ALPN: h2 -> 127.0.0.1:18441"| Gateway["Go gateway-daemon<br/>mTLS 握手认证 / 30s 自动续约 / Outbox 中继"]
     Edge -->|"ALPN: http/1.1 -> 127.0.0.1:18444"| Artifacts["management_api.py --worker-artifacts<br/>mTLS 制品包分发与部署回执"]
 
-    Mgmt -->|"SET ROLE crawler_management<br/>最小权限非超级用户"| PG[("PostgreSQL 17<br/>内部隔离网络 :5432<br/>只追加状态账本 0001-0047")]
+    Mgmt -->|"SET ROLE crawler_management<br/>最小权限非超级用户"| PG[("PostgreSQL 17<br/>内部隔离网络 :5432<br/>只追加状态账本 0001-0048")]
     Artifacts -->|"SET ROLE crawler_management"| PG
     Gateway -->|"crawler_gateway / crawler_relay"| PG
     Gateway <-->|"XADD / XREADGROUP / XACK"| Redis[("独立 Redis 7 Streams<br/>内部隔离网络 :6379<br/>纯传输层 PEL")]
@@ -56,7 +56,7 @@ flowchart TB
 | **边缘路由器** (`edge-router`) | Go 1.26 静态二进制 | `<master-ip>:443` 或 `:18443` | 单入口按 TLS ClientHello 的 SNI 与 ALPN 将 `h2` 透传至 Gateway、`http/1.1` 透传至 Artifacts，不接触明文密钥 |
 | **网关守护进程** (`gateway-daemon`) | Go 1.26 静态二进制 | `127.0.0.1:18441` | Worker gRPC mTLS 双向认证、Outbox→Redis Streams 中继、单槽位 `pacedOfferLoop` 派发、30 秒自动租约续期、终端状态落库后再 `XACK` |
 | **工作节点代理** (`worker-agent`) | Go 1.26 原生二进制 | 无入站监听端口 | 主动连接 Master、本地 SHA-256 解包校验、子进程隔离执行、流式日志上报、自动清理过期 `attempt-*` 与旧项目缓存 |
-| **权威账本** (`PostgreSQL 17`) | PG 17 (`0001`–`0047`) | 仅内部网络 `:5432` | 唯一真相源：Worker 身份/证书、项目版本、部署回执、任务运行与租约围栏、调度/工作流、告警/用户/审计事件 |
+| **权威账本** (`PostgreSQL 17`) | PG 17 (`0001`–`0048`) | 仅内部网络 `:5432` | 唯一真相源：Worker 身份/证书、项目版本、部署回执、任务运行与租约围栏、调度/工作流、告警/用户/审计事件 |
 | **派发传输层** (`Redis 7`) | 独立 Redis 7 + AOF | 仅内部网络 `:6379` | 仅承担 `crawler:dispatch:v1` Streams 传输队列，绝不作为业务状态真相，不与业务 Redis 混用 |
 
 ---

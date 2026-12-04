@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	v2 "crawler-platform/contracts/gen/agent/v2"
@@ -260,6 +261,76 @@ func TestRunBackoffOnlyRetriesIdleConnectionFailures(t *testing.T) {
 	if err := a.Run(context.Background()); err == nil || calls != 2 {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
+}
+
+func TestRunResetsReconnectBackoffAfterHealthyHandshake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := sessionConfig()
+		cfg.ReconnectBackoffInitial = time.Second
+		cfg.ReconnectBackoffMax = 16 * time.Second
+		cfg.MaxReconnects = 7
+		cfg.DialTimeout = 5 * time.Second
+		cfg.RecvTimeout = 5 * time.Second
+		cfg.HeartbeatInterval = time.Second
+
+		var dialTimes []time.Time
+		calls := 0
+		a := &Agent{
+			cfg: cfg,
+			transport: TransportFunc(func(context.Context) (Session, error) {
+				calls++
+				dialTimes = append(dialTimes, time.Now())
+				if calls == 5 {
+					s := newFakeSession()
+					go func() {
+						// Complete valid Hello handshake, then disconnect cleanly.
+						select {
+						case f := <-s.output:
+							if f.GetHello() == nil {
+								_ = s.Close()
+								return
+							}
+						case <-s.closed:
+							return
+						}
+						s.input <- &gw.MasterFrame{Body: &gw.MasterFrame_Hello{Hello: &gw.MasterHello{
+							ProtocolVersion: gatewayProtocolVersion,
+							WorkerId:        "worker-01",
+							ConnectionId:    "55555555-5555-4555-8555-555555555555",
+						}}}
+						// Give session a moment to process MasterHello before simulating transient drop.
+						time.Sleep(10 * time.Millisecond)
+						_ = s.Close()
+					}()
+					return s, nil
+				}
+				return nil, errors.New("transient dial failure")
+			}),
+		}
+		err := a.Run(context.Background())
+		if err == nil || err.Error() != "WORKER_AGENT_RECONNECT_EXHAUSTED" {
+			t.Fatalf("Run err=%v want WORKER_AGENT_RECONNECT_EXHAUSTED", err)
+		}
+		if len(dialTimes) != 7 {
+			t.Fatalf("dial count=%d want 7", len(dialTimes))
+		}
+		// Gaps before healthy handshake: 1s, 2s, 4s, 8s.
+		wantBefore := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+		for i, want := range wantBefore {
+			if got := dialTimes[i+1].Sub(dialTimes[i]); got != want {
+				t.Fatalf("gap[%d]=%v want %v", i, got, want)
+			}
+		}
+		// Attempt 5 completed Hello handshake (+10ms before close) -> backoff reset to 1s (NOT 16s!).
+		gapAfterHandshake := dialTimes[5].Sub(dialTimes[4])
+		if gapAfterHandshake != time.Second+10*time.Millisecond {
+			t.Fatalf("gap after healthy handshake=%v want %v (backoff did not reset!)", gapAfterHandshake, time.Second+10*time.Millisecond)
+		}
+		// Attempt 6 failed -> next backoff should be 2s.
+		if got := dialTimes[6].Sub(dialTimes[5]); got != 2*time.Second {
+			t.Fatalf("gap after reset failure=%v want 2s", got)
+		}
+	})
 }
 
 func TestMain(m *testing.M) {

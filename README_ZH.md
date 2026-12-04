@@ -42,17 +42,18 @@ flowchart LR
 在任意安装 Docker Engine 24+ 与 Docker Compose v2 的 Linux 主机上执行：
 
 ```bash
-cd deploy/quickstart
+git clone https://github.com/summer12433/SpiderPro.git
+cd SpiderPro/deploy/quickstart
 bash install-master.sh
 ```
 
 脚本将自动完成：
 1. 生成 `chmod 600` 私密 `.env`（高强度随机 PG17 / Redis7 密码）。
 2. 在 `internal: true` 隔离网络启动 **PostgreSQL 17** 与 **Redis 7**（**不暴露任何宿主机数据库端口**）。
-3. 幂等执行前向迁移 `0001`–`0047`，自动创建最小权限非超级用户登录角色。
-4. 自动签发自签名根 CA 与服务 TLS/mTLS 证书，通过 `--check-config` 预检，以非 root `spiderpro (uid=10001)` 启动全部 Master 服务，并默认自动接入内置 `master-local` 本机 mTLS 工作节点（预置 Python 3.11 + Node.js 20 + 免拷贝 `spiderpro_telemetry` SDK），单机安装完成即可直接上传项目运行任务。
+3. 幂等执行前向迁移 `0001`–`0048`（Schema v48），自动创建最小权限非超级用户登录角色。
+4. 自动签发自签名根 CA 与服务 TLS/mTLS 证书，通过 `--check-config` 预检，以非 root `spiderpro (uid=10001)` 启动全部 Master 服务，并默认自动接入内置 `master-local` 本机 mTLS 工作节点（预置 Python 3.11 + Debian Bookworm 发行版 Node.js + 免拷贝 `spiderpro_telemetry` SDK；可通过 `SPIDERPRO_ENABLE_LOCAL_WORKER` / `SPIDERPRO_LOCAL_WORKER_ID` 调整），单机安装完成即可直接上传项目运行任务。
 5. 就绪后访问 `https://<你的主机IP>:18446/spiderpro`，初始超级管理员账号为 **`admin`** / **`admin123`**（登录后请在 **个人资料 → 修改登录密码** 及时修改，改密后重启或升级永不重置）。
-6. 接入更多远程节点：进入 **节点 → + 添加节点**，按需下载 **🐳 Docker 容器包**（`docker compose up -d --build`）、**🐧 Linux 免 Docker 绿色包**（`bash start_worker.sh`，免 Docker / 免 root）或 **🪟 Windows 免安装绿色包**（双击 `start-worker.bat`，支持交互桌面有头浏览器）一键连入。
+6. 接入更多远程节点：进入 **节点 → + 添加节点**，按需下载 **🐳 Docker 容器包**（`unzip -o worker-docker-<id>.zip -d /opt/spiderpro-worker-<id> && cd /opt/spiderpro-worker-<id> && docker compose up -d --build`）、**🐧 Linux 免 Docker 绿色包**（`bash start_worker.sh`，免 Docker / 免 root / 内网无 apt 离线主机首选）或 **🪟 Windows 免安装绿色包**（PowerShell 运行 `start_worker.ps1` 或双击 `start-worker.bat`，支持交互桌面有头浏览器）一键连入。
 
 详细环境变量与内网镜像源配置请见 [deploy/quickstart/README.md](deploy/quickstart/README.md)。
 

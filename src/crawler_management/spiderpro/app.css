@@ -176,8 +176,8 @@ button { cursor: pointer; }
   box-shadow: 0 5px 14px rgba(37, 99, 235, .28), inset 0 1px 0 rgba(255, 255, 255, .2);
 }
 .primary-button:hover { background: linear-gradient(135deg, #1d4ed8 0%, #4338ca 100%); transform: translateY(-1px); box-shadow: 0 8px 18px rgba(37, 99, 235, .36); }
-.danger-button { background: #fff1f2; color: var(--red); border: 1px solid #f5cdd2; padding: 9px 14px; font-weight: 600; }
-.danger-button:hover { background: #ffe5e8; }
+.danger-button { background: #fff1f2; color: #b91c1c; border: 1px solid #f5cdd2; padding: 9px 14px; font-weight: 600; }
+.danger-button:hover { background: #ffe5e8; color: #991b1b; }
 .text-button { background: transparent; color: var(--blue); padding: 4px 4px; font-size: 13px; font-weight: 600; }
 .text-button:hover { color: #174bb4; }
 button:disabled { opacity: .48; cursor: not-allowed; box-shadow: none; }
@@ -397,9 +397,9 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
 .op-status { display: inline-block; min-width: 90px; max-width: 250px; color: #657b97; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
 .worker-select, .template-select { padding: 5px 7px; min-height: 30px; font-size: 11px; max-width: 160px; }
 
-.state-SUCCEEDED { color: var(--green); font-weight: 600; }
-.state-RUNNING, .state-LEASED, .state-QUEUED, .state-PENDING { color: var(--amber); font-weight: 600; }
-.state-FAILED, .state-CANCELLED, .state-TIMED_OUT, .state-LOST { color: var(--red); font-weight: 600; }
+.state-SUCCEEDED { color: #047857; font-weight: 600; }
+.state-RUNNING, .state-LEASED, .state-QUEUED, .state-PENDING { color: #92400e; font-weight: 600; }
+.state-FAILED, .state-CANCELLED, .state-TIMED_OUT, .state-LOST { color: #b91c1c; font-weight: 600; }
 .online-true {
   color: #047857; background: #dcfce7; border: 1px solid #6ee7b7;
   padding: 4px 10px; border-radius: 999px; font-size: 10px; font-weight: 800;
@@ -1442,13 +1442,19 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
 
 .tp-ai-status-pill {
   font-size: 12px;
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-weight: 600;
 }
 
 .tp-ai-ttl-pill {
   font-size: 12px;
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-weight: 600;
   background: #f1f5f9;
   color: #475569;
-  border-color: #cbd5e1;
+  border: 1px solid #cbd5e1;
 }
 
 .tp-ai-clear-btn {

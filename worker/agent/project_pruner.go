@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"log"
 	"os"
 	"path/filepath"
@@ -20,10 +21,62 @@ var (
 	projectPruneLast = map[string]time.Time{}
 )
 
+func pruneDigestDir(dir string, referenced map[string]bool, keep int, minAge time.Duration, now time.Time) int {
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return 0
+	}
+	verEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	type verCand struct {
+		name    string
+		path    string
+		modTime time.Time
+	}
+	var cands []verCand
+	for _, ve := range verEntries {
+		name := ve.Name()
+		if !projectDigestPattern.MatchString(name) {
+			continue
+		}
+		vPath := filepath.Join(dir, name)
+		vInfo, err := os.Lstat(vPath)
+		if err != nil || vInfo.Mode()&os.ModeSymlink != 0 || !vInfo.IsDir() {
+			continue
+		}
+		cands = append(cands, verCand{name: name, path: vPath, modTime: vInfo.ModTime()})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].modTime.Equal(cands[j].modTime) {
+			return cands[i].modTime.After(cands[j].modTime)
+		}
+		return cands[i].name > cands[j].name
+	})
+	removed := 0
+	for idx, c := range cands {
+		if idx < keep {
+			continue
+		}
+		if referenced[c.name] {
+			continue
+		}
+		if minAge > 0 && now.Sub(c.modTime) < minAge {
+			continue
+		}
+		if rmErr := os.RemoveAll(c.path); rmErr == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
 // PruneUnusedProjectVersions removes old unreferenced SHA-256 project version
-// directories under projectRoot while strictly preserving every version
-// referenced in versionsFile, any version newer than minAge, and at least the
-// newest keepPerProject versions per project.
+// directories under projectRoot/versions/<sha256> (matching worker/project/publish.go)
+// as well as any legacy <projectRoot>/<projectId>/<sha256> subdirectories, while
+// strictly preserving every version referenced in versionsFile, any version
+// newer than minAge, and at least the newest keepPerProject versions.
 func PruneUnusedProjectVersions(projectRoot, versionsFile string, keepPerProject int, minAge time.Duration, now time.Time) (int, error) {
 	if err := privateRunRoot(projectRoot); err != nil {
 		return 0, err
@@ -50,59 +103,16 @@ func PruneUnusedProjectVersions(projectRoot, versionsFile string, keepPerProject
 			}
 		}
 	}
+	removed := pruneDigestDir(filepath.Join(projectRoot, "versions"), referenced, keepPerProject, minAge, now)
 	projDirs, err := os.ReadDir(projectRoot)
 	if err != nil {
-		return 0, err
+		return removed, err
 	}
-	removed := 0
 	for _, pe := range projDirs {
-		if !projectIDPattern.MatchString(pe.Name()) {
+		if pe.Name() == "versions" || !projectIDPattern.MatchString(pe.Name()) {
 			continue
 		}
-		pPath := filepath.Join(projectRoot, pe.Name())
-		pInfo, err := os.Lstat(pPath)
-		if err != nil || pInfo.Mode()&os.ModeSymlink != 0 || !pInfo.IsDir() {
-			continue
-		}
-		verEntries, err := os.ReadDir(pPath)
-		if err != nil {
-			continue
-		}
-		type verCand struct {
-			name    string
-			path    string
-			modTime time.Time
-		}
-		var cands []verCand
-		for _, ve := range verEntries {
-			name := ve.Name()
-			if !projectDigestPattern.MatchString(name) {
-				continue
-			}
-			vPath := filepath.Join(pPath, name)
-			vInfo, err := os.Lstat(vPath)
-			if err != nil || vInfo.Mode()&os.ModeSymlink != 0 || !vInfo.IsDir() {
-				continue
-			}
-			cands = append(cands, verCand{name: name, path: vPath, modTime: vInfo.ModTime()})
-		}
-		sort.Slice(cands, func(i, j int) bool {
-			return cands[i].modTime.After(cands[j].modTime)
-		})
-		for idx, c := range cands {
-			if idx < keepPerProject {
-				continue
-			}
-			if referenced[c.name] {
-				continue
-			}
-			if minAge > 0 && now.Sub(c.modTime) < minAge {
-				continue
-			}
-			if rmErr := os.RemoveAll(c.path); rmErr == nil {
-				removed++
-			}
-		}
+		removed += pruneDigestDir(filepath.Join(projectRoot, pe.Name()), referenced, keepPerProject, minAge, now)
 	}
 	return removed, nil
 }
@@ -120,6 +130,9 @@ func maybePruneUnusedProjectVersions(projectRoot, versionsFile string) {
 	}
 	projectPruneLast[projectRoot] = now
 	projectPruneMu.Unlock()
+	if versionsFile != "" {
+		_, _ = compactProjectVersionsFile(context.Background(), versionsFile, projectRoot, defaultProjectKeepPerProject)
+	}
 	if removed, err := PruneUnusedProjectVersions(projectRoot, versionsFile, defaultProjectKeepPerProject, defaultProjectMinAge, now); err == nil && removed > 0 {
 		log.Printf("WORKER_PROJECT_CACHE_PRUNED removed=%d keep=%d", removed, defaultProjectKeepPerProject)
 	}

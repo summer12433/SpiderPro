@@ -89,6 +89,10 @@ type liveCoalescer struct {
 	steadyThreshold uint64
 	maxBytes        int64
 	maxChunks       uint64
+	err             error
+	stopCh          chan struct{}
+	doneCh          chan struct{}
+	stopOnce        sync.Once
 }
 
 var liveQuotaNotice = []byte("\n[SpiderPro] 实时日志输出达到单次流式上限，后续输出自动省略并继续执行直至任务正常结束\n")
@@ -103,28 +107,61 @@ func newLiveCoalescer(emit func(context.Context, v2.StreamKind, []byte) error) *
 		emittedChunks:   map[v2.StreamKind]uint64{},
 		muted:           map[v2.StreamKind]bool{},
 		flushBytes:      32 << 10,
-		flushWindow:     2000 * time.Millisecond,
-		steadyWindow:    5000 * time.Millisecond,
+		flushWindow:     400 * time.Millisecond,
+		steadyWindow:    1 * time.Second,
 		steadyThreshold: 32,
 		maxBytes:        maxLiveStreamBytes - (128 << 10),
 		maxChunks:       maxLiveStreamRecords - 4,
 	}
 }
 
-func utf8SafeSplitLen(buf []byte, limit int) int {
-	if limit >= len(buf) || limit <= 4 {
-		if limit > len(buf) {
-			return len(buf)
+// utf8IncompleteTailLen returns the number of trailing bytes (0..3) at the end
+// of p that form an incomplete multi-byte UTF-8 rune prefix. Complete runes,
+// ASCII bytes, and invalid non-UTF-8 byte sequences return 0 so binary output
+// never stalls indefinitely.
+func utf8IncompleteTailLen(p []byte) int {
+	n := len(p)
+	if n == 0 || p[n-1] < 0x80 {
+		return 0
+	}
+	maxBack := 3
+	if n < maxBack {
+		maxBack = n
+	}
+	for back := 1; back <= maxBack; back++ {
+		b := p[n-back]
+		if (b & 0xc0) == 0x80 {
+			continue
 		}
-		return limit
+		var need int
+		switch {
+		case b >= 0xc2 && b <= 0xdf:
+			need = 2
+		case b >= 0xe0 && b <= 0xef:
+			need = 3
+		case b >= 0xf0 && b <= 0xf4:
+			need = 4
+		default:
+			return 0
+		}
+		if back < need {
+			return back
+		}
+		return 0
 	}
-	// Avoid splitting a multi-byte UTF-8 sequence across adjacent chunks.
-	cut := limit
-	for back := 0; back < 4 && cut > 0 && (buf[cut]&0xc0) == 0x80; back++ {
-		cut--
+	return 0
+}
+
+func utf8SafeSplitLen(buf []byte, limit int) int {
+	if limit > len(buf) {
+		limit = len(buf)
 	}
-	if cut == 0 || (buf[cut]&0xc0) == 0x80 {
-		return limit
+	if limit <= 0 {
+		return 0
+	}
+	cut := limit - utf8IncompleteTailLen(buf[:limit])
+	if cut < 0 {
+		return 0
 	}
 	return cut
 }
@@ -136,7 +173,97 @@ func (c *liveCoalescer) currentWindowLocked(kind v2.StreamKind) time.Duration {
 	return c.flushWindow
 }
 
-func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKind) error {
+func (c *liveCoalescer) tickInterval() time.Duration {
+	d := c.flushWindow / 2
+	if d <= 0 {
+		d = 200 * time.Millisecond
+	}
+	if d < 10*time.Millisecond {
+		d = 10 * time.Millisecond
+	}
+	if d > 200*time.Millisecond {
+		d = 200 * time.Millisecond
+	}
+	return d
+}
+
+func (c *liveCoalescer) startTicker(ctx context.Context, onError func(error)) {
+	c.mu.Lock()
+	if c.stopCh != nil {
+		c.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	c.stopCh = stopCh
+	c.doneCh = doneCh
+	interval := c.tickInterval()
+	c.mu.Unlock()
+
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := c.flushDue(ctx); err != nil {
+					if onError != nil {
+						onError(err)
+					}
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (c *liveCoalescer) stop() {
+	c.mu.Lock()
+	stopCh := c.stopCh
+	doneCh := c.doneCh
+	c.mu.Unlock()
+	if stopCh == nil {
+		return
+	}
+	c.stopOnce.Do(func() { close(stopCh) })
+	<-doneCh
+}
+
+func (c *liveCoalescer) stickyErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *liveCoalescer) flushDue(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	now := time.Now()
+	for _, kind := range []v2.StreamKind{v2.StreamKind_STDOUT, v2.StreamKind_STDERR} {
+		if c.muted[kind] || len(c.bufs[kind]) == 0 {
+			continue
+		}
+		if !c.seenFirst[kind] || now.Sub(c.lastFlush[kind]) >= c.currentWindowLocked(kind) {
+			if err := c.emitChunkedLocked(ctx, kind, false); err != nil {
+				if ctx.Err() == nil && c.err == nil {
+					c.err = err
+				}
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKind, final bool) error {
 	if c.muted[kind] {
 		c.bufs[kind] = nil
 		return nil
@@ -146,6 +273,7 @@ func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKin
 		return nil
 	}
 	c.bufs[kind] = nil
+	emittedAny := false
 	for len(buf) > 0 {
 		if c.emittedChunks[kind] >= c.maxChunks || c.emittedBytes[kind] >= c.maxBytes {
 			c.muted[kind] = true
@@ -155,7 +283,9 @@ func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKin
 				}
 				c.emittedChunks[kind]++
 				c.emittedBytes[kind] += int64(len(liveQuotaNotice))
+				emittedAny = true
 			}
+			buf = nil
 			break
 		}
 		n := len(buf)
@@ -163,23 +293,49 @@ func (c *liveCoalescer) emitChunkedLocked(ctx context.Context, kind v2.StreamKin
 			n = maxSpoolChunkBytes
 		}
 		remain := c.maxBytes - c.emittedBytes[kind]
+		quotaCut := false
 		if int64(n) > remain {
 			n = int(remain)
+			quotaCut = true
 		}
-		if n < len(buf) {
+		if !final || n < len(buf) {
 			n = utf8SafeSplitLen(buf, n)
+		}
+		if n == 0 {
+			if quotaCut {
+				c.muted[kind] = true
+				if c.emittedChunks[kind] < maxLiveStreamRecords-1 && c.emittedBytes[kind]+int64(len(liveQuotaNotice)) <= maxLiveStreamBytes {
+					if err := c.emit(ctx, kind, liveQuotaNotice); err != nil {
+						return err
+					}
+					c.emittedChunks[kind]++
+					c.emittedBytes[kind] += int64(len(liveQuotaNotice))
+					emittedAny = true
+				}
+				buf = nil
+				break
+			}
+			// Hold back 1-3 trailing incomplete UTF-8 bytes until more data arrives or final flushAll.
+			c.bufs[kind] = append([]byte(nil), buf...)
+			break
 		}
 		chunk := make([]byte, n)
 		copy(chunk, buf[:n])
-		buf = buf[n:]
 		if err := c.emit(ctx, kind, chunk); err != nil {
+			if ctx.Err() != nil {
+				c.bufs[kind] = append([]byte(nil), buf...)
+			}
 			return err
 		}
+		buf = buf[n:]
 		c.emittedChunks[kind]++
 		c.emittedBytes[kind] += int64(n)
+		emittedAny = true
 	}
-	c.lastFlush[kind] = time.Now()
-	c.seenFirst[kind] = true
+	if emittedAny {
+		c.lastFlush[kind] = time.Now()
+		c.seenFirst[kind] = true
+	}
 	return nil
 }
 
@@ -189,12 +345,19 @@ func (c *liveCoalescer) write(ctx context.Context, kind v2.StreamKind, data []by
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
 	if c.muted[kind] {
 		return nil
 	}
 	c.bufs[kind] = append(c.bufs[kind], data...)
 	if !c.seenFirst[kind] || len(c.bufs[kind]) >= c.flushBytes || time.Since(c.lastFlush[kind]) >= c.currentWindowLocked(kind) {
-		return c.emitChunkedLocked(ctx, kind)
+		err := c.emitChunkedLocked(ctx, kind, false)
+		if err != nil && ctx.Err() == nil && c.err == nil {
+			c.err = err
+		}
+		return err
 	}
 	return nil
 }
@@ -203,7 +366,7 @@ func (c *liveCoalescer) flushAll(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, kind := range []v2.StreamKind{v2.StreamKind_STDOUT, v2.StreamKind_STDERR} {
-		if err := c.emitChunkedLocked(ctx, kind); err != nil {
+		if err := c.emitChunkedLocked(ctx, kind, true); err != nil {
 			return err
 		}
 	}
@@ -279,7 +442,22 @@ func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskM
 	}
 	// Preserve the worker's configured timezone just like its locale. Containers
 	// may set TZ while /etc/localtime remains UTC. An explicit task.Env TZ wins below.
-	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "LC_ALL", "TZ"} {
+	allowedEnv := []string{"PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "LC_ALL", "TZ"}
+	if runtime.GOOS == "windows" {
+		allowedEnv = append(allowedEnv,
+			"LOCALAPPDATA",
+			"APPDATA",
+			"SYSTEMDRIVE",
+			"PROGRAMDATA",
+			"PROGRAMFILES",
+			"PROGRAMFILES(X86)",
+			"HOMEDRIVE",
+			"HOMEPATH",
+			"PROCESSOR_ARCHITECTURE",
+			"NUMBER_OF_PROCESSORS",
+		)
+	}
+	for _, key := range allowedEnv {
 		if value, ok := os.LookupEnv(key); ok {
 			env[canonical(key)] = value
 		}
@@ -310,6 +488,8 @@ func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskM
 		OnStarted:        func(int) error { return started() },
 	}
 	var coalescer *liveCoalescer
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
 	if emit != nil {
 		coalescer = newLiveCoalescer(emit)
 		req.OnOutput = func(outputCtx context.Context, stream workerexec.OutputStream, data []byte) error {
@@ -321,13 +501,25 @@ func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskM
 			}
 			return coalescer.write(outputCtx, kind, data)
 		}
+		coalescer.startTicker(execCtx, func(error) {
+			cancelExec()
+		})
+		defer coalescer.stop()
 	}
 	var r workerexec.Result
 	var runErr error
 	if task.headed {
-		r, runErr = h.Interactive.Run(ctx, req)
+		r, runErr = h.Interactive.Run(execCtx, req)
 	} else {
-		r, runErr = workerexec.Run(ctx, req)
+		r, runErr = workerexec.Run(execCtx, req)
+	}
+	if coalescer != nil {
+		// Stop and wait for the background flush ticker before final flushAll
+		// so there are no concurrent emit calls or goroutine leaks.
+		coalescer.stop()
+		if coalescer.stickyErr() != nil && ctx.Err() == nil {
+			runErr = workerexec.ErrOutputCallback
+		}
 	}
 	// A task's own deadline kills/reaps its process, not the live session.
 	// Flush bytes already accepted by the coalescer before allowing its

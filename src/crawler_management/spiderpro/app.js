@@ -379,10 +379,10 @@ function syncServerClock(payload) {
   }
 }
 function statusKind(state) {
-  if (state === "SUCCEEDED" || state === "ACTIVE" || state === "TRIGGERED" || state === "COMPLETED" || state === "OK" || state === "ALLOW" || state === "DELIVERED_LOCAL_SINK" || state === "DELIVERED_EXTERNAL_GATEWAY" || state === "VALID" || state === "PRODUCTION" || state === "CREATE_VERIFY" || state === "DAEMON_AUTO") return "success";
+  if (state === "SUCCEEDED" || state === "ACTIVE" || state === "TRIGGERED" || state === "COMPLETED" || state === "OK" || state === "ALLOW" || state === "DELIVERED_LOCAL_SINK" || state === "DELIVERED_EXTERNAL_GATEWAY" || state === "VALID" || state === "PRODUCTION" || state === "CREATE_VERIFY" || state === "DAEMON_AUTO" || state === "就绪") return "success";
   if (state === "FAILED" || state === "CANCELLED" || state === "TIMED_OUT" || state === "LOST" || state === "DISABLED" || state === "FIRING" || state === "CRITICAL" || state === "DENY" || state === "ARCHIVED" || state === "REVOKED" || state === "EXPIRED" || state === "ROLLED_BACK" || state === "EXHAUSTED") return "failed";
   if (ACTIVE_STATES.has(state) || state === "QUEUED" || state === "PENDING" || state === "SKIPPED_OVERLAP" || state === "WARNING" || state === "STAGED" || state === "STAGING" || state === "CANARY" || state === "CLEANUP_REMOVE" || state === "STAGED_PLAN_ONLY") return "active";
-  if (state === "MASTER_STAGE" || state === "MANUAL_SOURCE" || state === "DEFAULT" || state === "OPERATOR" || state === "SKIPPED_MANUAL" || state === "MANUAL_PATROL" || state === "TRUSTED_CATALOG") return "info";
+  if (state === "MASTER_STAGE" || state === "MANUAL_SOURCE" || state === "DEFAULT" || state === "OPERATOR" || state === "SKIPPED_MANUAL" || state === "MANUAL_PATROL" || state === "TRUSTED_CATALOG" || state === "默认") return "info";
   return "neutral";
 }
 function stateNode(state) {
@@ -3336,11 +3336,11 @@ if ($("theme-toggle") && $("app-shell")) {
     if (classes.includes("light-theme")) {
       shell.classList.remove("light-theme");
       $("theme-toggle").textContent = "🌙";
-      showToast("已切换为 Raycast 深空黑曜石灵动岛");
+      showToast("已切换为深色外观 (Dark)");
     } else {
       shell.classList.add("light-theme");
       $("theme-toggle").textContent = "☀";
-      showToast("已切换为 Apple Liquid Glass 浅色浮岛");
+      showToast("已切换为浅色外观 (Light)");
     }
   });
 }
@@ -6543,8 +6543,8 @@ function runGlobalCommandSearch(rawQuery) {
     }
   }
   for (const [themeName, themeKey, btnIcon] of [
-    ["☀ Apple Liquid Glass 浅色浮岛 (Light)", "light-theme", "☀"],
-    ["🌙 Raycast 深空黑曜石灵动岛 (Dark)", "obsidian", "🌙"],
+    ["☀ 浅色外观 (Light)", "light-theme", "☀"],
+    ["🌙 深色外观 (Dark)", "obsidian", "🌙"],
   ]) {
     if ("主题 theme".includes(q) || themeName.toLowerCase().includes(q)) {
       matches.push({
@@ -9138,6 +9138,9 @@ function openTpCreateTaskModal(editTask = null) {
       o.textContent = p.project_id;
       pSel.appendChild(o);
     }
+    if (!isEdit && (cache.projects || []).length) {
+      pSel.value = cache.projects[0].project_id;
+    }
   }
   if (wSel) {
     wSel.textContent = "";
@@ -9166,7 +9169,10 @@ function openTpCreateTaskModal(editTask = null) {
   if (isEdit) {
     if ($("tp-ct-name")) { $("tp-ct-name").value = editTask.id; $("tp-ct-name").readOnly = true; }
     if ($("tp-ct-desc")) $("tp-ct-desc").value = editTask.description || "";
-    if ($("tp-ct-command")) $("tp-ct-command").value = editTask.command || "python main.py";
+    if ($("tp-ct-command")) {
+      $("tp-ct-command").value = editTask.command || "python main.py";
+      delete $("tp-ct-command").dataset.autoCommand;
+    }
     if ($("tp-ct-backfill-command")) {
       $("tp-ct-backfill-command").value = editTask.backfillCommand || "";
       $("tp-ct-backfill-command").dataset.prevBackfill = editTask.backfillCommand || "";
@@ -9196,7 +9202,10 @@ function openTpCreateTaskModal(editTask = null) {
   } else {
     if ($("tp-ct-name")) { $("tp-ct-name").value = ""; $("tp-ct-name").readOnly = false; }
     if ($("tp-ct-desc")) $("tp-ct-desc").value = "";
-    if ($("tp-ct-command")) $("tp-ct-command").value = "python main.py";
+    if ($("tp-ct-command")) {
+      $("tp-ct-command").value = "python main.py";
+      $("tp-ct-command").dataset.autoCommand = "python main.py";
+    }
     if ($("tp-ct-backfill-command")) {
       $("tp-ct-backfill-command").value = "";
       $("tp-ct-backfill-command").dataset.prevBackfill = "";
@@ -9220,6 +9229,7 @@ function openTpCreateTaskModal(editTask = null) {
 async function syncTpCreateTaskScripts() {
   const pSel = $("tp-ct-project");
   const sInp = $("tp-ct-script");
+  const cmdInp = $("tp-ct-command");
   if (!pSel || !sInp || !pSel.value) return;
   const pid = pSel.value;
   const verRes = await request("/api/v1/projects/" + segment(pid) + "/versions");
@@ -9231,17 +9241,55 @@ async function syncTpCreateTaskScripts() {
   const best = runnable.find((f) => f.path === "main.py")
     || runnable.find((f) => /(^|\/)(main|run|spider|app|index)\.(py|js|mjs|cjs)$/.test(f.path))
     || runnable[0];
-  if (best && pSel.value === pid) sInp.value = best.path;
+  if (best && pSel.value === pid) {
+    sInp.value = best.path;
+    if (cmdInp && !tpEditingTaskId) {
+      const curCmd = String(cmdInp.value || "").trim();
+      const prevAuto = String((cmdInp.dataset && cmdInp.dataset.autoCommand) || "").trim();
+      const isDefaultOrAuto = !curCmd || curCmd === "python main.py" || curCmd === "node index.js" || (prevAuto && curCmd === prevAuto);
+      if (isDefaultOrAuto) {
+        const isJs = /\.(js|mjs|cjs)$/i.test(best.path);
+        const nextCmd = (isJs ? "node " : "python ") + best.path;
+        cmdInp.value = nextCmd;
+        if (cmdInp.dataset) cmdInp.dataset.autoCommand = nextCmd;
+        syncTpCreateTaskRuntimes();
+      }
+    }
+  }
 }
 function syncTpCreateTaskRuntimes() {
   const rSel = $("tp-ct-runtime");
   const wid = $("tp-ct-worker") ? $("tp-ct-worker").value : "";
   if (!rSel) return;
+  const prevVal = rSel.value;
   rSel.textContent = "";
   const isPoolStrategy = ["AUTO", "LINUX_POOL", "WINDOWS_POOL"].includes(wid);
   const matchWid = wid === "MASTER" ? getDefaultWorkerId() : wid;
-  let rts = (cache.runtimes || []).filter((r) => (isPoolStrategy || !matchWid || r.worker_id === matchWid) && r.enabled);
-  if (!rts.length) rts = (cache.runtimes || []).filter((r) => r.enabled);
+  const workerById = new Map();
+  for (const w of (cache.workersOverview || [])) {
+    if (w && w.worker_id) workerById.set(w.worker_id, w);
+  }
+  for (const w of (cache.workers || [])) {
+    if (w && w.worker_id && !workerById.has(w.worker_id)) workerById.set(w.worker_id, w);
+  }
+  const resolveRuntimeOs = (r) => {
+    const p = String((r && (r.python_path || r.node_path)) || "");
+    if (/^[A-Za-z]:[\\/]/.test(p)) return "windows";
+    const wObj = workerById.get(r && r.worker_id) || { worker_id: r && r.worker_id };
+    return resolveTpNodeOs(wObj);
+  };
+  const enabledAll = (cache.runtimes || []).filter((r) => r && r.enabled);
+  let rts;
+  if (wid === "LINUX_POOL") {
+    rts = enabledAll.filter((r) => resolveRuntimeOs(r) === "linux");
+  } else if (wid === "WINDOWS_POOL") {
+    rts = enabledAll.filter((r) => resolveRuntimeOs(r) === "windows");
+  } else if (isPoolStrategy || !matchWid) {
+    rts = enabledAll;
+  } else {
+    rts = enabledAll.filter((r) => r.worker_id === matchWid);
+  }
+  if (!rts.length) rts = enabledAll;
   const cmdHead = String($("tp-ct-command") ? $("tp-ct-command").value : "").trim().split(/\s+/)[0].toLowerCase();
   const wantsNode = cmdHead === "node" || cmdHead === "npm";
   rts = [...rts].sort((a, b) => {
@@ -9251,8 +9299,11 @@ function syncTpCreateTaskRuntimes() {
   for (const r of rts) {
     const o = document.createElement("option");
     o.value = r.profile_id;
-    o.textContent = r.profile_id + " (" + r.worker_id + " · " + (r.python_version || "python") + ")";
+    o.textContent = r.profile_id + " (" + r.worker_id + " · " + (r.python_version || r.node_version || "python") + ")";
     rSel.appendChild(o);
+  }
+  if (prevVal && rts.some((r) => r.profile_id === prevVal)) {
+    rSel.value = prevVal;
   }
 }
 if ($("tp-ct-worker")) $("tp-ct-worker").addEventListener("change", syncTpCreateTaskRuntimes);
@@ -9451,7 +9502,10 @@ function renderTpPythonVersions() {
   for (const pv of pagedRows) {
     const tr = document.createElement("tr");
     const pathCode = document.createElement("code");
-    pathCode.textContent = pv.executable_path || "/usr/bin/python3";
+    const execPathStr = pv.executable_path || "/usr/bin/python3";
+    pathCode.className = "tp-pyver-path-code";
+    pathCode.textContent = execPathStr;
+    pathCode.title = execPathStr;
 
     const actWrap = document.createElement("div");
     actWrap.className = "row-actions";
@@ -9482,6 +9536,7 @@ function renderTpPythonVersions() {
       dotsBtn.type = "button";
       dotsBtn.className = "tp-dots-btn";
       dotsBtn.title = "打开操作菜单";
+      dotsBtn.setAttribute("aria-label", "打开操作菜单");
       dotsBtn.textContent = "⋯";
       dotsBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -9507,8 +9562,8 @@ function renderTpPythonVersions() {
       "Python " + cleanVer,
       formatWorkerDisplayLabel(pv.worker_id),
       pathCode,
-      pill(pv.status === "READY" || pv.enabled ? "✓ 就绪" : "已停用"),
-      pv.is_default ? pill("✓ 默认") : "-",
+      pill(pv.status === "READY" || pv.enabled ? "就绪" : "已停用"),
+      pv.is_default ? pill("默认") : "-",
       actWrap,
     ];
     for (const c of cells) {
@@ -10327,7 +10382,10 @@ const TP_LOG_DRAWER_MAX_MEMORY_LINES = 20000;
 let tpDrawerOpenSeq = 0;
 let tpDrawerState = {
   runId: "", attemptId: "", stream: "STDOUT", title: "", plainText: "",
-  metaLines: [], logLines: [], after: -1, firstSeq: null, hasEarlier: false,
+  metaLines: [], logLines: [], rawRecords: [], rawByteSize: 0,
+  decoder: null, pendingCr: false, trailingIncomplete: false, flushedTerminal: false,
+  domRendered: false, domMetaCount: 0,
+  after: -1, firstSeq: null, hasEarlier: false,
   hasMore: false, chunks: 0, state: "", hasStderr: false, autoSwitchedStderr: false,
   openSeq: 0, inFlight: false, domLineCap: TP_LOG_DRAWER_MAX_DOM_LINES, preferHeadWindow: false,
 };
@@ -10344,6 +10402,45 @@ function _syncTpDrawerPlainText() {
   tpDrawerState.plainText = combined.join("\n");
 }
 
+function _isTpLogErrorLine(ln) {
+  const s = String(ln || "");
+  if (/^\s*\[META\]/i.test(s)) return false;
+  const scrubbed = s.replace(/\b[A-Za-z0-9_.-]*(?:error|errors|fail|failed|failures)\s*=\s*\S+/gi, "");
+  if (/\[(?:ERROR|CRITICAL|FATAL|ERR)\]/i.test(scrubbed)) return true;
+  if (/\|\s*(?:ERROR|CRITICAL|FATAL)\s*\|/i.test(scrubbed)) return true;
+  if (/\b(?:TRACEBACK|CRITICAL|FATAL|EXCEPTION)\b/i.test(scrubbed)) return true;
+  if (/\bERROR\b/i.test(scrubbed) && !/\[INFO\]|\|\s*INFO\s*\|/i.test(scrubbed)) return true;
+  if (/^\s*(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)):/.test(scrubbed)) return true;
+  return false;
+}
+
+function _isTpLogWarnLine(ln) {
+  const s = String(ln || "");
+  return /\[(?:WARN|WARNING)\]|\|\s*(?:WARN|WARNING)\s*\||\bWARNING\b/i.test(s);
+}
+
+function _classifyTpLogLine(ln) {
+  const s = String(ln || "");
+  let cls = "tp-log-line";
+  if (s.startsWith("[META]")) return cls + " tp-log-line-meta";
+  if (_isTpLogErrorLine(s)) return cls + " tp-log-line-err";
+  if (_isTpLogWarnLine(s)) return cls + " tp-log-line-warn";
+  if (s.startsWith("[INFO]")) return cls + " tp-log-line-meta";
+  if (/\[INFO\]|\|\s*INFO\s*\|/i.test(s)) return cls;
+  if (/\b(?:SUCCEEDED|COMPLETED)\b/i.test(s)) return cls + " tp-log-line-ok";
+  return cls;
+}
+
+function _syncTpLogScrollBottomBtn() {
+  const btn = $("tp-log-scroll-bottom-btn");
+  const out = $("tp-log-drawer-output");
+  if (!btn || !out) return;
+  const hasOverflow = typeof out.scrollHeight === "number" && typeof out.clientHeight === "number"
+    && out.scrollHeight > out.clientHeight + 80;
+  const nearBottom = !hasOverflow || (out.scrollHeight - (out.scrollTop || 0) - out.clientHeight) < 80;
+  btn.hidden = nearBottom;
+}
+
 const TP_LOG_DRAWER_MAX_RAW_BYTES = 8 * 1024 * 1024;
 function _applyTpDrawerRecords(records, direction, terminal) {
   // Keep complete raw records for the visible window: a UTF-8 character,
@@ -10353,7 +10450,100 @@ function _applyTpDrawerRecords(records, direction, terminal) {
     const data = Uint8Array.from(atob(r.data_base64), (c) => c.charCodeAt(0));
     return { seq: r.seq, data };
   });
-  let buf = direction === "reset" ? [] : (tpDrawerState.rawRecords || []);
+  let batchBytes = 0;
+  for (const r of batch) batchBytes += r.data.length;
+
+  const prevBuf = Array.isArray(tpDrawerState.rawRecords) ? tpDrawerState.rawRecords : [];
+  const prevBytes = typeof tpDrawerState.rawByteSize === "number"
+    ? tpDrawerState.rawByteSize
+    : prevBuf.reduce((n, r) => n + r.data.length, 0);
+
+  const canIncremental = direction === "newer"
+    && prevBuf.length > 0
+    && tpDrawerState.decoder
+    && (!tpDrawerState.flushedTerminal || batch.length === 0)
+    && (prevBytes + batchBytes <= TP_LOG_DRAWER_MAX_RAW_BYTES);
+
+  if (canIncremental) {
+    if (batch.length === 0 && (!terminal || tpDrawerState.flushedTerminal)) {
+      return { mode: "noop", changed: false, patchedLast: false, patchedText: "", addedLines: [] };
+    }
+    for (const r of batch) prevBuf.push(r);
+    tpDrawerState.rawRecords = prevBuf;
+    tpDrawerState.rawByteSize = prevBytes + batchBytes;
+    if (prevBuf.length) {
+      tpDrawerState.firstSeq = prevBuf[0].seq;
+      tpDrawerState.after = prevBuf[prevBuf.length - 1].seq;
+    }
+    let piece = "";
+    for (const r of batch) piece += tpDrawerState.decoder.decode(r.data, { stream: true });
+    if (terminal && !tpDrawerState.flushedTerminal) {
+      piece += tpDrawerState.decoder.decode();
+      tpDrawerState.flushedTerminal = true;
+    }
+    if (tpDrawerState.pendingCr) {
+      if (piece.startsWith("\n")) {
+        tpDrawerState.pendingCr = false;
+        if (!tpDrawerState.trailingIncomplete) {
+          if (!Array.isArray(tpDrawerState.logLines)) tpDrawerState.logLines = [];
+          tpDrawerState.logLines.push("");
+        } else {
+          tpDrawerState.trailingIncomplete = false;
+        }
+        piece = piece.slice(1);
+      } else if (piece.length > 0 || terminal) {
+        piece = "\r" + piece;
+        tpDrawerState.pendingCr = false;
+      }
+    }
+    if (!terminal && piece.endsWith("\r")) {
+      piece = piece.slice(0, -1);
+      tpDrawerState.pendingCr = true;
+    }
+    if (!piece.length) {
+      return { mode: "noop", changed: false, patchedLast: false, patchedText: "", addedLines: [] };
+    }
+    const endedWithNewline = piece.endsWith("\n");
+    const parts = piece.split(/\r?\n/);
+    if (endedWithNewline) parts.pop();
+    const lines = Array.isArray(tpDrawerState.logLines) ? tpDrawerState.logLines : [];
+    let patchedLast = false;
+    let patchedText = "";
+    const addedLines = [];
+    if (parts.length) {
+      if (tpDrawerState.trailingIncomplete && lines.length > 0) {
+        if (parts[0].length > 0) {
+          lines[lines.length - 1] += parts[0];
+          patchedLast = true;
+          patchedText = lines[lines.length - 1];
+        }
+        for (let i = 1; i < parts.length; i += 1) {
+          lines.push(parts[i]);
+          addedLines.push(parts[i]);
+        }
+      } else {
+        for (let i = 0; i < parts.length; i += 1) {
+          lines.push(parts[i]);
+          addedLines.push(parts[i]);
+        }
+      }
+    }
+    tpDrawerState.trailingIncomplete = !endedWithNewline;
+    if (lines.length > TP_LOG_DRAWER_MAX_MEMORY_LINES) {
+      tpDrawerState.logLines = lines.slice(-TP_LOG_DRAWER_MAX_MEMORY_LINES);
+      return { mode: "rebuild", changed: true, patchedLast: false, patchedText: "", addedLines: [] };
+    }
+    tpDrawerState.logLines = lines;
+    return {
+      mode: "append",
+      changed: Boolean(patchedLast || addedLines.length),
+      patchedLast,
+      patchedText,
+      addedLines,
+    };
+  }
+
+  let buf = direction === "reset" ? [] : prevBuf.slice();
   if (direction === "earlier") buf = batch.concat(buf);
   else buf = buf.concat(batch);
   let size = buf.reduce((n, r) => n + r.data.length, 0);
@@ -10364,14 +10554,26 @@ function _applyTpDrawerRecords(records, direction, terminal) {
     removed = true;
   }
   const decoder = new TextDecoder("utf-8", { fatal: false });
-  const text = buf.map((r) => decoder.decode(r.data, { stream: true })).join("")
-    + (terminal && !(removed && direction === "earlier") ? decoder.decode() : "");
+  const willFlush = Boolean(terminal && !(removed && direction === "earlier"));
+  let text = buf.map((r) => decoder.decode(r.data, { stream: true })).join("")
+    + (willFlush ? decoder.decode() : "");
+  let pendingCr = false;
+  if (!willFlush && text.endsWith("\r")) {
+    text = text.slice(0, -1);
+    pendingCr = true;
+  }
+  const endedWithNewline = text.length === 0 || text.endsWith("\n");
   let lines = text.split(/\r?\n/);
   if (lines[lines.length - 1] === "") lines.pop();
   if (lines.length > TP_LOG_DRAWER_MAX_MEMORY_LINES) {
     lines = direction === "earlier" ? lines.slice(0, TP_LOG_DRAWER_MAX_MEMORY_LINES) : lines.slice(-TP_LOG_DRAWER_MAX_MEMORY_LINES);
   }
   tpDrawerState.rawRecords = buf;
+  tpDrawerState.rawByteSize = size;
+  tpDrawerState.decoder = decoder;
+  tpDrawerState.pendingCr = pendingCr;
+  tpDrawerState.trailingIncomplete = buf.length > 0 && !endedWithNewline;
+  tpDrawerState.flushedTerminal = willFlush;
   if (buf.length) {
     tpDrawerState.firstSeq = buf[0].seq;
     tpDrawerState.after = buf[buf.length - 1].seq;
@@ -10379,6 +10581,7 @@ function _applyTpDrawerRecords(records, direction, terminal) {
     else if (removed) tpDrawerState.hasEarlier = true;
   }
   tpDrawerState.logLines = lines;
+  return { mode: "rebuild", changed: true, patchedLast: false, patchedText: "", addedLines: [] };
 }
 
 function stopTpLogDrawerPoll() {
@@ -10450,10 +10653,14 @@ async function openTpLogDrawer(runId, taskLabel) {
   const seq = ++tpDrawerOpenSeq;
   tpDrawerState = {
     runId, attemptId: "", stream: "STDOUT", title: taskLabel || short(runId, 12), plainText: "",
-    metaLines: [], logLines: [], after: -1, firstSeq: null, hasEarlier: false,
+    metaLines: [], logLines: [], rawRecords: [], rawByteSize: 0,
+    decoder: null, pendingCr: false, trailingIncomplete: false, flushedTerminal: false,
+    domRendered: false, domMetaCount: 0,
+    after: -1, firstSeq: null, hasEarlier: false,
     hasMore: false, chunks: 0, state: "", hasStderr: false, autoSwitchedStderr: false,
     openSeq: seq, inFlight: false, domLineCap: TP_LOG_DRAWER_MAX_DOM_LINES, preferHeadWindow: false,
   };
+  if ($("tp-log-scroll-bottom-btn")) $("tp-log-scroll-bottom-btn").hidden = true;
   if ($("tp-log-drawer-title")) $("tp-log-drawer-title").textContent = "🖥 终端运行日志 · " + tpDrawerState.title;
   if ($("tp-log-drawer-meta")) $("tp-log-drawer-meta").textContent = "正在加载执行摘要…";
   if ($("tp-log-drawer-output")) $("tp-log-drawer-output").textContent = "[INFO] 正在拉取最新终端日志…";
@@ -10554,8 +10761,10 @@ async function refreshTpLogDrawer(opts = {}) {
   for (const [id, st] of [["tp-log-stream-stdout", "STDOUT"], ["tp-log-stream-stderr", "STDERR"], ["tp-log-stream-event", "EVENT"]]) {
     if ($(id)) $(id).classList.toggle("active", tpDrawerState.stream === st);
   }
-  const wasNearBottom = !out.scrollHeight || (out.scrollHeight - out.scrollTop - out.clientHeight) < 80;
+  const prevScrollTop = typeof out.scrollTop === "number" ? out.scrollTop : 0;
+  const wasNearBottom = !out.scrollHeight || (out.scrollHeight - prevScrollTop - (out.clientHeight || 0)) < 80;
   tpDrawerState.inFlight = true;
+  let applyRes = { mode: "rebuild", changed: true, patchedLast: false, patchedText: "", addedLines: [] };
   try {
     const detail = await request("/api/v1/runs/" + segment(tpDrawerState.runId));
     if (reqSeq !== tpDrawerState.openSeq) return;
@@ -10646,16 +10855,50 @@ async function refreshTpLogDrawer(opts = {}) {
       if (wasNearBottom && tpDrawerState.preferHeadWindow) {
         tpDrawerState.preferHeadWindow = false;
       }
+      applyRes = { mode: "noop", changed: false, patchedLast: false, patchedText: "", addedLines: [] };
       if (page.records.length) {
         tpDrawerState.hasMore = page.hasMore;
-        _applyTpDrawerRecords(page.records, "newer", !isActive && !page.hasMore);
+        applyRes = _applyTpDrawerRecords(page.records, "newer", !isActive && !page.hasMore);
         tpDrawerState.chunks += page.records.length;
         _syncTpDrawerPlainText();
       } else {
         tpDrawerState.hasMore = page.hasMore;
-        if (!isActive && !page.hasMore && tpDrawerState.rawRecords?.length) {
-          _applyTpDrawerRecords([], "newer", true);
-          _syncTpDrawerPlainText();
+        if (!isActive && !page.hasMore && tpDrawerState.rawRecords?.length && !tpDrawerState.flushedTerminal) {
+          applyRes = _applyTpDrawerRecords([], "newer", true);
+          if (applyRes.changed) _syncTpDrawerPlainText();
+        }
+      }
+      if (!isActive && isFailed && !page.hasMore && tpDrawerState.stream === "STDOUT" && !tpDrawerState.hasStderr) {
+        const errProbe = await request(
+          "/api/v1/runs/" + segment(detail.run_id) + "/logs?attempt_id=" + segment(attId) + "&stream=STDERR&after=-1&limit=1"
+        ).catch(() => ({ records: [] }));
+        if (reqSeq !== tpDrawerState.openSeq) return;
+        if ((errProbe.records || []).length > 0) {
+          tpDrawerState.hasStderr = true;
+          if (tpDrawerState.chunks === 0) {
+            tpDrawerState.stream = "STDERR";
+            tpDrawerState.autoSwitchedStderr = true;
+            for (const [id, st] of [["tp-log-stream-stdout", "STDOUT"], ["tp-log-stream-stderr", "STDERR"], ["tp-log-stream-event", "EVENT"]]) {
+              if ($(id)) $(id).classList.toggle("active", tpDrawerState.stream === st);
+            }
+            const errPage = await fetchTpLogTail(detail.run_id, attId, "STDERR", 16);
+            if (reqSeq !== tpDrawerState.openSeq) return;
+            tpDrawerState.metaLines = [baseMeta, "[WARN] 任务执行失败且 STDOUT 无输出，已自动切换至 STDERR 错误流："];
+            tpDrawerState.after = errPage.nextAfter;
+            tpDrawerState.firstSeq = errPage.firstSeq;
+            tpDrawerState.hasEarlier = errPage.hasEarlier;
+            tpDrawerState.hasMore = errPage.hasMore;
+            tpDrawerState.chunks = errPage.records.length;
+            applyRes = _applyTpDrawerRecords(errPage.records, "reset", true);
+            _syncTpDrawerPlainText();
+          } else {
+            const warnLine = "[WARN] 该任务存在 STDERR 错误输出，可点击上方「STDERR ●」查看完整异常堆栈。";
+            if (!tpDrawerState.metaLines.includes(warnLine)) {
+              tpDrawerState.metaLines = [...tpDrawerState.metaLines, warnLine];
+              _syncTpDrawerPlainText();
+              applyRes = { mode: "rebuild", changed: true, patchedLast: false, patchedText: "", addedLines: [] };
+            }
+          }
         }
       }
       if (!isActive && !tpDrawerState.hasMore && $("tp-log-auto-poll") && $("tp-log-auto-poll").checked) {
@@ -10698,7 +10941,17 @@ async function refreshTpLogDrawer(opts = {}) {
       $("tp-log-auto-poll").checked = false;
       stopTpLogDrawerPoll();
     }
-    renderTpFilteredLogDrawerLines({ scrollToBottom: (!incremental) || wasNearBottom });
+    if (incremental) {
+      if (applyRes && applyRes.changed) {
+        if (applyRes.mode === "append") {
+          appendTpLogDrawerLines(applyRes, { scrollToBottom: wasNearBottom, prevScrollTop });
+        } else {
+          renderTpFilteredLogDrawerLines({ scrollToBottom: wasNearBottom, prevScrollTop });
+        }
+      }
+    } else {
+      renderTpFilteredLogDrawerLines({ scrollToBottom: true });
+    }
     updateTpLogDrawerFooter();
   } catch (err) {
     if (reqSeq === tpDrawerState.openSeq) {
@@ -10754,9 +11007,54 @@ async function loadMoreTpLogDrawer() {
   }
 }
 
+function appendTpLogDrawerLines(diff, opts = {}) {
+  const out = $("tp-log-drawer-output");
+  if (!out) return;
+  const q = String($("tp-log-filter-q") ? $("tp-log-filter-q").value : "").trim().toLowerCase();
+  const lvl = $("tp-log-level-filter") ? $("tp-log-level-filter").value : "";
+  const lineCap = Math.max(TP_LOG_DRAWER_MAX_DOM_LINES, Number(tpDrawerState.domLineCap) || TP_LOG_DRAWER_MAX_DOM_LINES);
+  const nonEmptyAdded = (diff.addedLines || []).filter(Boolean);
+  const canFastAppend = !q && !lvl && tpDrawerState.domRendered && !tpDrawerState.preferHeadWindow
+    && (out.children.length + nonEmptyAdded.length <= lineCap);
+  if (!canFastAppend) {
+    renderTpFilteredLogDrawerLines(opts);
+    return;
+  }
+  if (diff.patchedLast && diff.patchedText) {
+    if (out.children.length > (tpDrawerState.domMetaCount || 0)) {
+      const lastNode = out.children[out.children.length - 1];
+      lastNode.className = _classifyTpLogLine(diff.patchedText);
+      lastNode.textContent = diff.patchedText;
+    } else {
+      const div = document.createElement("div");
+      div.className = _classifyTpLogLine(diff.patchedText);
+      div.textContent = diff.patchedText;
+      out.appendChild(div);
+    }
+  }
+  if (nonEmptyAdded.length) {
+    const frag = typeof document.createDocumentFragment === "function" ? document.createDocumentFragment() : null;
+    const host = frag || out;
+    for (const ln of nonEmptyAdded) {
+      const div = document.createElement("div");
+      div.className = _classifyTpLogLine(ln);
+      div.textContent = ln;
+      host.appendChild(div);
+    }
+    if (frag) out.appendChild(frag);
+  }
+  if (opts && opts.scrollToBottom && typeof out.scrollHeight === "number") {
+    out.scrollTop = out.scrollHeight;
+  }
+  _syncTpLogScrollBottomBtn();
+}
+
 function renderTpFilteredLogDrawerLines(opts = {}) {
   const out = $("tp-log-drawer-output");
   if (!out) return;
+  const savedScrollTop = (opts && typeof opts.prevScrollTop === "number")
+    ? opts.prevScrollTop
+    : (typeof out.scrollTop === "number" ? out.scrollTop : 0);
   out.textContent = "";
   const q = String($("tp-log-filter-q") ? $("tp-log-filter-q").value : "").trim().toLowerCase();
   const lvl = $("tp-log-level-filter") ? $("tp-log-level-filter").value : "";
@@ -10764,9 +11062,8 @@ function renderTpFilteredLogDrawerLines(opts = {}) {
   const matched = [];
   for (const ln of rawLines) {
     if (!ln) continue;
-    const up = ln.toUpperCase();
-    if (lvl === "ERROR" && !(up.includes("ERROR") || up.includes("WARN") || up.includes("FAILED") || up.includes("TRACEBACK"))) continue;
-    if (lvl === "INFO" && (up.includes("ERROR") || up.includes("TRACEBACK"))) continue;
+    if (lvl === "ERROR" && !(_isTpLogErrorLine(ln) || _isTpLogWarnLine(ln))) continue;
+    if (lvl === "INFO" && _isTpLogErrorLine(ln)) continue;
     if (q && !ln.toLowerCase().includes(q)) continue;
     matched.push(ln);
   }
@@ -10797,23 +11094,34 @@ function renderTpFilteredLogDrawerLines(opts = {}) {
     host.appendChild(note);
   }
   for (const ln of visible) {
-    const up = ln.toUpperCase();
     const div = document.createElement("div");
-    let cls = "tp-log-line";
-    if (up.includes("ERROR") || up.includes("FAILED") || up.includes("TRACEBACK")) cls += " tp-log-line-err";
-    else if (up.includes("WARN")) cls += " tp-log-line-warn";
-    else if (up.includes("SUCCEEDED") || up.includes("OK") || up.includes("COMPLETED")) cls += " tp-log-line-ok";
-    else if (ln.startsWith("[META]") || ln.startsWith("[INFO]")) cls += " tp-log-line-meta";
-    div.className = cls;
+    div.className = _classifyTpLogLine(ln);
     div.textContent = ln;
     host.appendChild(div);
   }
   if (frag) out.appendChild(frag);
+  tpDrawerState.domRendered = !q && !lvl && truncatedCount === 0 && !tpDrawerState.preferHeadWindow;
+  tpDrawerState.domMetaCount = (tpDrawerState.metaLines || []).filter(Boolean).length;
   if (opts && opts.scrollToTop && !q && typeof out.scrollTop === "number") {
     out.scrollTop = 0;
   } else if (opts && opts.scrollToBottom && !q && typeof out.scrollHeight === "number") {
     out.scrollTop = out.scrollHeight;
+  } else if (typeof out.scrollTop === "number") {
+    out.scrollTop = savedScrollTop;
   }
+  _syncTpLogScrollBottomBtn();
+}
+if ($("tp-log-drawer-output")) {
+  $("tp-log-drawer-output").addEventListener("scroll", _syncTpLogScrollBottomBtn);
+}
+if ($("tp-log-scroll-bottom-btn")) {
+  $("tp-log-scroll-bottom-btn").addEventListener("click", () => {
+    const out = $("tp-log-drawer-output");
+    if (out && typeof out.scrollHeight === "number") {
+      out.scrollTop = out.scrollHeight;
+    }
+    _syncTpLogScrollBottomBtn();
+  });
 }
 if ($("tp-log-filter-q")) $("tp-log-filter-q").addEventListener("input", renderTpFilteredLogDrawerLines);
 if ($("tp-log-level-filter")) $("tp-log-level-filter").addEventListener("change", renderTpFilteredLogDrawerLines);
@@ -10831,6 +11139,13 @@ for (const [btnId, st] of [["tp-log-stream-stdout", "STDOUT"], ["tp-log-stream-s
       tpDrawerState.openSeq = ++tpDrawerOpenSeq;
       tpDrawerState.inFlight = false;
       tpDrawerState.rawRecords = [];
+      tpDrawerState.rawByteSize = 0;
+      tpDrawerState.decoder = null;
+      tpDrawerState.pendingCr = false;
+      tpDrawerState.trailingIncomplete = false;
+      tpDrawerState.flushedTerminal = false;
+      tpDrawerState.domRendered = false;
+      tpDrawerState.domMetaCount = 0;
       tpDrawerState.stream = st;
       tpDrawerState.after = -1;
       tpDrawerState.firstSeq = null;
@@ -10842,15 +11157,17 @@ for (const [btnId, st] of [["tp-log-stream-stdout", "STDOUT"], ["tp-log-stream-s
       tpDrawerState.domLineCap = TP_LOG_DRAWER_MAX_DOM_LINES;
       tpDrawerState.preferHeadWindow = false;
       if ($("tp-log-drawer-output")) $("tp-log-drawer-output").textContent = "[INFO] 正在切换至 " + st + " 流…";
-      refreshTpLogDrawer();
+      refreshTpLogDrawer({ openSeq: tpDrawerState.openSeq });
     });
   }
 }
 if ($("tp-log-drawer-refresh")) {
   $("tp-log-drawer-refresh").addEventListener("click", () => {
+    tpDrawerState.openSeq = ++tpDrawerOpenSeq;
+    tpDrawerState.inFlight = false;
     tpDrawerState.domLineCap = TP_LOG_DRAWER_MAX_DOM_LINES;
     tpDrawerState.preferHeadWindow = false;
-    refreshTpLogDrawer();
+    refreshTpLogDrawer({ openSeq: tpDrawerState.openSeq });
   });
 }
 if ($("tp-log-drawer-copy")) {
@@ -10909,6 +11226,7 @@ function downloadBase64Zip(b64Data, filename) {
 
 /* --- 1. /distribution Node Cards + 5 Status KPIs + Dual-Mode Add Node + Schedule Check --- */
 let tpAddNodeMode = "docker";
+let tpAddNodeDockerOs = "linux";
 let tpLastIssuedNodeBundle = null;
 const tpDistGridState = { cols: 3, page: 1 };
 
@@ -11177,6 +11495,7 @@ function renderTpDistributionNodes() {
       b.className = "tp-std-pager-btn";
       b.textContent = txt;
       b.title = title;
+      b.setAttribute("aria-label", title);
       b.disabled = dis;
       b.addEventListener("click", () => {
         tpDistGridState.page = targetP;
@@ -11213,11 +11532,40 @@ if ($("tp-dist-cols-select")) {
   });
 }
 
+function getTpAddNodeCopyCommand(mode, bundle, dockerOs = tpAddNodeDockerOs) {
+  if (!bundle) return "";
+  if (mode === "linux_bin") return String(bundle.linux_green_command || "").trim();
+  if (mode === "windows_exe") return String(bundle.windows_green_command || "").trim();
+  if (dockerOs === "windows") {
+    return String(bundle.docker_windows_command || bundle.docker_linux_command || "").trim();
+  }
+  return String(bundle.docker_linux_command || bundle.docker_windows_command || "").trim();
+}
+
+function setTpAddNodeDockerOs(osKey) {
+  tpAddNodeDockerOs = osKey === "windows" ? "windows" : "linux";
+  if ($("tp-an-docker-os-linux")) $("tp-an-docker-os-linux").classList.toggle("active", tpAddNodeDockerOs === "linux");
+  if ($("tp-an-docker-os-win")) $("tp-an-docker-os-win").classList.toggle("active", tpAddNodeDockerOs === "windows");
+  setTpAddNodeMode(tpAddNodeMode);
+}
+
+function _syncTpAddNodeGenerateBtnStyle() {
+  const genBtn = $("tp-an-generate-btn");
+  if (!genBtn) return;
+  const hasResult = Boolean(tpLastIssuedNodeBundle && $("tp-an-result-box") && !$("tp-an-result-box").hidden);
+  genBtn.classList.toggle("primary-button", !hasResult);
+  genBtn.classList.toggle("tp-dark-btn", !hasResult);
+  genBtn.classList.toggle("secondary-button", hasResult);
+}
+
 function setTpAddNodeMode(mode) {
   tpAddNodeMode = (mode === "windows_exe" || mode === "linux_bin") ? mode : "docker";
   if ($("tp-an-mode-docker")) $("tp-an-mode-docker").classList.toggle("active", tpAddNodeMode === "docker");
   if ($("tp-an-mode-linuxbin")) $("tp-an-mode-linuxbin").classList.toggle("active", tpAddNodeMode === "linux_bin");
   if ($("tp-an-mode-winexe")) $("tp-an-mode-winexe").classList.toggle("active", tpAddNodeMode === "windows_exe");
+  if ($("tp-an-docker-os-row")) $("tp-an-docker-os-row").hidden = tpAddNodeMode !== "docker";
+  if ($("tp-an-docker-os-linux")) $("tp-an-docker-os-linux").classList.toggle("active", tpAddNodeDockerOs === "linux");
+  if ($("tp-an-docker-os-win")) $("tp-an-docker-os-win").classList.toggle("active", tpAddNodeDockerOs === "windows");
   if ($("tp-an-dl-docker-btn")) {
     $("tp-an-dl-docker-btn").classList.toggle("primary-button", tpAddNodeMode === "docker");
     $("tp-an-dl-docker-btn").classList.toggle("secondary-button", tpAddNodeMode !== "docker");
@@ -11230,16 +11578,20 @@ function setTpAddNodeMode(mode) {
     $("tp-an-dl-win-btn").classList.toggle("primary-button", tpAddNodeMode === "windows_exe");
     $("tp-an-dl-win-btn").classList.toggle("secondary-button", tpAddNodeMode !== "windows_exe");
   }
+  _syncTpAddNodeGenerateBtnStyle();
   if (tpLastIssuedNodeBundle && $("tp-an-cmd-preview")) {
     const gwEp = tpLastIssuedNodeBundle.master_tls_endpoint || ":443";
     const mtlsNote = tpLastIssuedNodeBundle.mtls_ready
       ? "# [mTLS 就绪] 已内置 CA 签发 mTLS 证书与 worker-agent 配置，启动后即可接入 Gateway (" + gwEp + ") 执行爬虫任务。"
       : "# [注意] Master 未开启在线自动签发 mTLS 私钥，当前包仅含环境探针与标准 worker.json 模板；\n"
         + "# 生产执行爬虫任务请在 Master 宿主机执行 deploy/scripts/onboard_worker_node.py 签发 mTLS 证书并生成完整安装包。";
+    const activeDockerCmd = getTpAddNodeCopyCommand("docker", tpLastIssuedNodeBundle, tpAddNodeDockerOs);
+    const activeDockerHeading = tpAddNodeDockerOs === "windows"
+      ? "# 【Windows 已装 Docker Desktop 一键部署】（点击「复制启动命令」将仅复制下方可执行命令）"
+      : "# 【Linux 服务器 Docker 一键部署】（点击「复制启动命令」将仅复制下方可执行命令）";
     $("tp-an-cmd-preview").textContent = tpAddNodeMode === "docker"
-      ? (mtlsNote + "\n\n# 【Linux 服务器 Docker 一键部署】\n" + tpLastIssuedNodeBundle.docker_linux_command + "\n\n"
-         + "# 【Windows 已装 Docker Desktop 一键部署】\n" + tpLastIssuedNodeBundle.docker_windows_command + "\n\n"
-         + "# --- docker-compose.yml 预览 ---\n" + tpLastIssuedNodeBundle.docker_compose_preview)
+      ? (mtlsNote + "\n\n" + activeDockerHeading + "\n" + activeDockerCmd
+         + (tpLastIssuedNodeBundle.docker_compose_preview ? ("\n\n# --- docker-compose.yml 预览（仅供查看，不包含在复制命令中）---\n" + tpLastIssuedNodeBundle.docker_compose_preview) : ""))
       : (tpAddNodeMode === "linux_bin"
         ? (mtlsNote + "\n\n" + (tpLastIssuedNodeBundle.linux_green_command || "") + "\n\n"
            + "# 说明：无需安装 Docker 或配置 systemd，支持 Linux x86_64 与 ARM64；解压后运行 start_worker.sh 自动校验并常驻启动 Go worker-agent 与环境探针（停止可执行 bash stop_worker.sh）。")
@@ -11322,6 +11674,8 @@ if ($("tp-open-add-node-btn")) $("tp-open-add-node-btn").addEventListener("click
 if ($("tp-an-mode-docker")) $("tp-an-mode-docker").addEventListener("click", () => setTpAddNodeMode("docker"));
 if ($("tp-an-mode-linuxbin")) $("tp-an-mode-linuxbin").addEventListener("click", () => setTpAddNodeMode("linux_bin"));
 if ($("tp-an-mode-winexe")) $("tp-an-mode-winexe").addEventListener("click", () => setTpAddNodeMode("windows_exe"));
+if ($("tp-an-docker-os-linux")) $("tp-an-docker-os-linux").addEventListener("click", () => setTpAddNodeDockerOs("linux"));
+if ($("tp-an-docker-os-win")) $("tp-an-docker-os-win").addEventListener("click", () => setTpAddNodeDockerOs("windows"));
 if ($("tp-an-close")) $("tp-an-close").addEventListener("click", () => { if ($("tp-add-node-modal")) $("tp-add-node-modal").hidden = true; });
 if ($("tp-an-generate-btn")) {
   $("tp-an-generate-btn").addEventListener("click", async () => {
@@ -11392,11 +11746,12 @@ if ($("tp-an-dl-win-btn")) {
 }
 if ($("tp-an-copy-cmd-btn")) {
   $("tp-an-copy-cmd-btn").addEventListener("click", async () => {
-    const txt = $("tp-an-cmd-preview") ? $("tp-an-cmd-preview").textContent : "";
+    const pureCmd = getTpAddNodeCopyCommand(tpAddNodeMode, tpLastIssuedNodeBundle, tpAddNodeDockerOs);
+    const txt = pureCmd || ($("tp-an-cmd-preview") ? $("tp-an-cmd-preview").textContent : "");
     if (txt && typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(txt).catch(() => null);
     }
-    showToast("启动命令已复制到剪贴板");
+    showToast("可执行启动命令已复制到剪贴板");
   });
 }
 
@@ -11740,6 +12095,7 @@ function renderTpDistEnvTable() {
     dotsBtn.type = "button";
     dotsBtn.className = "tp-dots-btn";
     dotsBtn.title = "打开操作菜单";
+    dotsBtn.setAttribute("aria-label", "打开操作菜单");
     dotsBtn.textContent = "⋯";
     dotsBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -11818,6 +12174,8 @@ function renderTpMirrorsModal() {
         showToast("已将 " + m.key + " 设为默认镜像源");
       }
     }, true, "secondary-button tp-mr-check-btn" + (m.is_default ? " active" : ""));
+    chkBtn.title = "设为默认镜像源";
+    chkBtn.setAttribute("aria-label", "设为默认镜像源");
     const delBtn = button("🗑", async () => {
       if (m.builtin) {
         showToast("内置官方推荐镜像源不可删除", "warn");
@@ -11827,6 +12185,8 @@ function renderTpMirrorsModal() {
       renderTpMirrorsModal();
       await loadTpDistributedEnvs();
     }, true, "danger-button tp-icon-act-btn");
+    delBtn.title = "删除镜像源";
+    delBtn.setAttribute("aria-label", "删除镜像源");
     for (const c of [m.key, m.url, m.description || "-", chkBtn, delBtn]) {
       const td = document.createElement("td");
       if (c && typeof c === "object" && c.tagName) td.appendChild(c);
@@ -14425,6 +14785,7 @@ function renderTpStandardPager(barId, totalCount, st, onChange) {
     b.className = "tp-std-pager-btn";
     b.textContent = txt;
     b.title = title;
+    b.setAttribute("aria-label", title);
     b.disabled = disabled;
     b.addEventListener("click", () => {
       st.page = targetPage;
@@ -15255,12 +15616,17 @@ function createTpTaskCardElement(view) {
       await Promise.all([loadSchedules(), loadTpTasksList()]);
     }, true, "secondary-button tp-icon-act-btn");
     pBtn.title = it.active ? "暂停调度" : "恢复调度";
+    pBtn.setAttribute("aria-label", it.active ? "暂停调度" : "恢复调度");
     acts.appendChild(pBtn);
   }
   acts.appendChild(button("▶ 运行", async () => {
     const cur = meta.it;
     try {
-      const created = await post("/api/v1/runs", { template_id: cur.templateId, worker_id: cur.workerId });
+      const payload = { template_id: cur.templateId, worker_id: cur.workerId };
+      if (cur.nodeStrategy && cur.nodeStrategy !== "SPECIFIC" && cur.nodeStrategy !== "PINNED") {
+        payload.node_strategy = cur.nodeStrategy;
+      }
+      const created = await post("/api/v1/runs", payload);
       showToast("已派发任务 Run " + short(created.run_id, 12));
       await Promise.all([loadRuns(), loadTpTasksList()]);
     } catch (err) {
@@ -15276,7 +15642,11 @@ function createTpTaskCardElement(view) {
     const bfBtn = button("🔄 补采", async () => {
       const cur = meta.it;
       try {
-        const created = await post("/api/v1/runs", { template_id: cur.backfillTemplateId, worker_id: cur.workerId });
+        const payload = { template_id: cur.backfillTemplateId, worker_id: cur.workerId };
+        if (cur.nodeStrategy && cur.nodeStrategy !== "SPECIFIC" && cur.nodeStrategy !== "PINNED") {
+          payload.node_strategy = cur.nodeStrategy;
+        }
+        const created = await post("/api/v1/runs", payload);
         showToast("已派发断点补采 Run " + short(created.run_id, 12));
         await Promise.all([loadRuns(), loadTpTasksList()]);
       } catch (err) {
@@ -15301,6 +15671,7 @@ function createTpTaskCardElement(view) {
   }
   const hBtn = button("🕒", () => openTpTaskHistoryModal(meta.it), false, "secondary-button tp-icon-act-btn");
   hBtn.title = "执行历史";
+  hBtn.setAttribute("aria-label", "执行历史");
   acts.appendChild(hBtn);
   const lBtn = button("▤", () => {
     const cur = meta.it;
@@ -15308,13 +15679,16 @@ function createTpTaskCardElement(view) {
   }, false, "secondary-button tp-icon-act-btn");
   if (view.hasLogRun) {
     lBtn.title = "查看运行日志";
+    lBtn.setAttribute("aria-label", "查看运行日志");
   } else {
     lBtn.disabled = true;
     lBtn.title = "暂无运行日志";
+    lBtn.setAttribute("aria-label", "暂无运行日志");
   }
   acts.appendChild(lBtn);
   const eBtn = button("✎", () => openTpCreateTaskModal(meta.it), true, "secondary-button tp-icon-act-btn");
   eBtn.title = "编辑任务";
+  eBtn.setAttribute("aria-label", "编辑任务");
   acts.appendChild(eBtn);
   const dBtn = button("🗑", async () => {
     const cur = meta.it;
@@ -15325,6 +15699,7 @@ function createTpTaskCardElement(view) {
     await loadTpTasksList();
   }, true, "danger-button tp-icon-act-btn");
   dBtn.title = "删除任务";
+  dBtn.setAttribute("aria-label", "删除任务");
   acts.appendChild(dBtn);
 
   card.appendChild(chk);
@@ -15809,6 +16184,12 @@ function populateTpProIdeWorkersAndEnvs(preferredWorker, preferredEnv) {
     if (!rts.length) rts = (cache.runtimes || []).filter((r) => r && r.enabled !== false);
     // Order Python runtimes before Node.js runtimes by default
     rts = [...rts].sort((a, b) => Number(isNodeRuntimeProfile(a)) - Number(isNodeRuntimeProfile(b)));
+    if (!rts.length) {
+      const ph = document.createElement("option");
+      ph.value = "";
+      ph.textContent = "暂无可用虚拟环境";
+      eSel.appendChild(ph);
+    }
     for (const r of rts) {
       const o = document.createElement("option");
       o.value = r.profile_id;

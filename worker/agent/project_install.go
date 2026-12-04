@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"crawler-platform/contracts/worker/project"
@@ -34,6 +36,84 @@ type ProjectInstallResult struct {
 	ReceiptStatus                                           string
 	Manifest                                                project.Manifest
 	MappingUpdated, Replayed                                bool
+}
+
+const defaultProjectInstallLockStaleAge = 10 * time.Minute
+
+var (
+	projectInstallLockMu       sync.Mutex
+	projectInstallLockStaleAge = defaultProjectInstallLockStaleAge
+)
+
+type projectLockMeta struct {
+	PID       int    `json:"pid"`
+	CreatedAt string `json:"created_at,omitempty"`
+}
+
+func isStaleProjectLock(lease string, staleAge time.Duration) bool {
+	info, err := os.Lstat(lease)
+	if err != nil {
+		return false
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false
+	}
+	if raw, rErr := os.ReadFile(lease); rErr == nil && len(raw) > 0 && len(raw) <= 512 {
+		var meta projectLockMeta
+		if json.Unmarshal(raw, &meta) == nil && meta.PID > 0 {
+			if meta.PID == os.Getpid() {
+				return false
+			}
+			if !processAlive(meta.PID) {
+				return true
+			}
+			return staleAge > 0 && time.Since(info.ModTime()) > staleAge
+		}
+	}
+	return staleAge > 0 && time.Since(info.ModTime()) > staleAge
+}
+
+func acquireProjectLock(lease, busyCode, failCode string) error {
+	projectInstallLockMu.Lock()
+	defer projectInstallLockMu.Unlock()
+	create := func() error {
+		lock, err := os.OpenFile(lease, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		meta, _ := json.Marshal(projectLockMeta{
+			PID:       os.Getpid(),
+			CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		})
+		_, writeErr := lock.Write(append(meta, '\n'))
+		closeErr := lock.Close()
+		if writeErr != nil || closeErr != nil {
+			_ = os.Remove(lease)
+			return errors.New(failCode)
+		}
+		return nil
+	}
+	err := create()
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return errors.New(busyCode)
+	}
+	if !isStaleProjectLock(lease, projectInstallLockStaleAge) {
+		return errors.New(busyCode)
+	}
+	if rmErr := os.Remove(lease); rmErr != nil && !os.IsNotExist(rmErr) {
+		return errors.New(busyCode)
+	}
+	log.Printf("WORKER_PROJECT_LOCK_STALE_RECOVERED")
+	if err = create(); err != nil {
+		if err.Error() == failCode {
+			return err
+		}
+		return errors.New(busyCode)
+	}
+	return nil
 }
 
 // InstallProject publishes and commits the local map before reporting. A
@@ -74,7 +154,8 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 	}
 	// Each shared resource has an exclusive lease. This bounds staging and
 	// publication even if cooperating callers accidentally use different maps
-	// or staging directories. Crash leftovers are never automatically stolen.
+	// or staging directories. Stale crash leftovers from dead processes (or
+	// lockfiles well past max install timeout) are safely recovered.
 	leases := []string{filepath.Join(o.Root, ".project-install.lock"), filepath.Join(o.StagingRoot, ".project-install.lock"), o.VersionsFile + ".install.lock"}
 	owned := []string{}
 	defer func() {
@@ -83,14 +164,10 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 		}
 	}()
 	for _, lease := range leases {
-		lock, err := os.OpenFile(lease, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return result, errors.New("WORKER_PROJECT_INSTALL_BUSY")
+		if err := acquireProjectLock(lease, "WORKER_PROJECT_INSTALL_BUSY", "WORKER_PROJECT_INSTALL_LOCK_FAILED"); err != nil {
+			return result, err
 		}
 		owned = append(owned, lease)
-		if err = lock.Close(); err != nil {
-			return result, errors.New("WORKER_PROJECT_INSTALL_LOCK_FAILED")
-		}
 	}
 	version := o.ProjectID + "@" + o.Digest
 	bindings, err := ReadProjectVersions(o.VersionsFile)
@@ -103,8 +180,34 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 	versions := filepath.Join(o.Root, "versions")
 	if entries, err := os.ReadDir(versions); err == nil {
 		if len(entries) >= o.MaxVersions {
-			if _, err := os.Lstat(filepath.Join(versions, o.Digest)); err != nil {
-				return result, errors.New("WORKER_PROJECT_INSTALL_QUOTA")
+			if _, statErr := os.Lstat(filepath.Join(versions, o.Digest)); statErr != nil {
+				// Before rejecting on MaxVersions quota, compact superseded version-map
+				// entries and prune unreferenced cached versions so active workers roll
+				// over cleanly instead of locking out permanently.
+				if o.MaxVersions > 1 {
+					pruneKeep := defaultProjectKeepPerProject
+					if pruneKeep >= o.MaxVersions {
+						pruneKeep = o.MaxVersions - 1
+					}
+					if pruneKeep < 1 {
+						pruneKeep = 1
+					}
+					_, _ = compactProjectVersionsFile(ctx, o.VersionsFile, o.Root, pruneKeep)
+					now := time.Now().UTC()
+					_, _ = PruneUnusedProjectVersions(o.Root, o.VersionsFile, pruneKeep, defaultProjectMinAge, now)
+					if after, rErr := os.ReadDir(versions); rErr == nil && len(after) >= o.MaxVersions {
+						_, _ = PruneUnusedProjectVersions(o.Root, o.VersionsFile, pruneKeep, 0, now)
+					}
+					if refreshed, rErr := ReadProjectVersions(o.VersionsFile); rErr == nil {
+						bindings = refreshed
+					}
+					if after, rErr := os.ReadDir(versions); rErr == nil {
+						entries = after
+					}
+				}
+				if len(entries) >= o.MaxVersions {
+					return result, errors.New("WORKER_PROJECT_INSTALL_QUOTA")
+				}
 			}
 		}
 	} else if !os.IsNotExist(err) {
@@ -131,7 +234,11 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 	if o.ManifestSHA256 != "" && manifestDigest(manifest) != o.ManifestSHA256 {
 		return result, errors.New("WORKER_PROJECT_MANIFEST_MISMATCH")
 	}
-	updated, err := writeProjectVersions(ctx, o.VersionsFile, version, o.Digest)
+	retainLimit := defaultProjectKeepPerProject
+	if o.MaxVersions < retainLimit {
+		retainLimit = o.MaxVersions
+	}
+	updated, err := writeProjectVersionsWithRetain(ctx, o.VersionsFile, o.Root, version, o.Digest, retainLimit)
 	if err != nil {
 		return result, err
 	}

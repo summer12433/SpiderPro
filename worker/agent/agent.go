@@ -164,7 +164,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		s, err := a.transport.Dial(ctx)
 		if err == nil && s != nil {
-			err = a.session(ctx, s)
+			err = a.sessionWithHandshake(ctx, s, b.Reset)
 			_ = s.Close()
 		}
 		if ctx.Err() != nil {
@@ -208,6 +208,10 @@ type executionResult struct {
 }
 
 func (a *Agent) session(ctx context.Context, s Session) error {
+	return a.sessionWithHandshake(ctx, s, nil)
+}
+
+func (a *Agent) sessionWithHandshake(ctx context.Context, s Session, onHandshake func()) error {
 	if nilLike(s) {
 		return errors.New("WORKER_AGENT_SESSION_REQUIRED")
 	}
@@ -336,6 +340,9 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 	case <-writer.failed:
 		return errors.New("WORKER_AGENT_SEND_FAILED")
 	}
+	if onHandshake != nil {
+		onHandshake()
+	}
 	ticker := time.NewTicker(a.cfg.HeartbeatInterval)
 	defer ticker.Stop()
 	// Archive recovery is separate from offers: it carries no task payload or
@@ -355,25 +362,36 @@ func (a *Agent) session(ctx context.Context, s Session) error {
 			return err
 		case output := <-outputs:
 			cur := active[output.item.offer.Envelope.DispatchId]
-			if cur != output.item || cur.phase != "RUNNING" || output.ctx.Err() != nil {
+			if cur != output.item || cur.phase != "RUNNING" {
 				err := errors.New("WORKER_LIVE_STATE_INVALID")
 				output.done <- err
 				return err
 			}
+			if output.ctx.Err() != nil {
+				err := output.ctx.Err()
+				output.done <- err
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				continue
+			}
 			m, err := a.journal.appendLive(output.ctx, output.item.offer.Envelope, output.stream, output.data)
-			if err == nil {
-				err = output.ctx.Err()
-			}
-			if err == nil {
-				err = writer.task(m)
-			}
-			if err == nil {
-				err = a.journal.recordSent(output.ctx, m.Envelope.DispatchId, m.Envelope.MessageId)
-			}
-			output.done <- err
 			if err != nil {
+				output.done <- err
+				if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && output.ctx.Err() != nil && ctx.Err() == nil {
+					continue
+				}
 				return err
 			}
+			if err = writer.task(m); err != nil {
+				output.done <- err
+				return err
+			}
+			if err = a.journal.recordSent(ctx, m.Envelope.DispatchId, m.Envelope.MessageId); err != nil {
+				output.done <- err
+				return err
+			}
+			output.done <- nil
 		case recovered, ok := <-archives:
 			if !ok {
 				archives = nil

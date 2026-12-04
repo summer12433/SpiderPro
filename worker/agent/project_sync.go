@@ -192,7 +192,7 @@ func (s *ProjectSynchronizer) SyncOnce(ctx context.Context) (int, error) {
 			return installed, ctx.Err()
 		}
 	}
-	if installed > 0 {
+	if ctx.Err() == nil {
 		maybePruneUnusedProjectVersions(s.options.Root, s.options.VersionsFile)
 	}
 	return installed, firstError

@@ -147,15 +147,25 @@ def _build_ssl_context(check_hostname: bool = True) -> tuple[ssl.SSLContext, boo
         os.path.join(_BASE_DIR, "master_ui_ca.pem"),
         os.path.join(_BASE_DIR, "tls", "ca.pem"),
     ])
-    for cand in candidates:
-        if cand and os.path.isfile(cand):
-            ctx = ssl.create_default_context(cafile=cand)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    pinned_ca = next((c for c in candidates if c and os.path.isfile(c)), "")
+    if check_hostname:
+        # Retain OS system trust store (for public HTTPS reverse proxies such as Let's Encrypt/DigiCert)
+        # while also loading the bundled private Master CA if present.
+        ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if pinned_ca:
             ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
-            if not check_hostname:
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.load_verify_locations(cafile=pinned_ca)
             return ctx, True
+        return ctx, False
+    if pinned_ca:
+        # Fallback for private-CA SAN/IP mismatch only: trust ONLY the pinned private CA with CERT_REQUIRED.
+        ctx = ssl.create_default_context(cafile=pinned_ca)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx, True
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     return ctx, False

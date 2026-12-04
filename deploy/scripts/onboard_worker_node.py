@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 import uuid
 import zipfile
 
@@ -34,7 +35,9 @@ import rotate_worker_mtls_cert as cert_ops
 def detect_master_host() -> str:
     env_h = os.environ.get("SPIDERPRO_MASTER_HOST", "").strip()
     if env_h:
-        return env_h.split(":", 1)[0]
+        parsed = urlsplit(f"//{env_h}") if "://" not in env_h else urlsplit(env_h)
+        host = parsed.hostname or env_h.split(":", 1)[0]
+        return f"[{host}]" if ":" in host else host
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("10.255.255.255", 1))
@@ -168,6 +171,36 @@ def register_worker_in_pg(
     cert_ops.psql_exec(container, db_user, db_name, sql)
 
 
+def _resolve_bin_dir(explicit: Path | None) -> Path | None:
+    if explicit is not None:
+        return explicit
+    env_dir = os.environ.get("SPIDERPRO_WORKER_BIN_DIR", "").strip()
+    candidates: list[Path] = []
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        Path("/app/worker-bins"),
+        SCRIPT_DIR.parents[1] / "worker-bins",
+        SCRIPT_DIR.parents[1] / "bin",
+        SCRIPT_DIR.parent / "worker-bins",
+        Path("/home/crawler-platform-master/worker-bins"),
+        Path("/home/crawler-platform-master/bin"),
+    ])
+    for cand in candidates:
+        if cand.is_dir() and any(
+            (cand / name).is_file()
+            for name in (
+                "worker-agent-linux-amd64",
+                "worker-agent-linux-arm64",
+                "worker-agent",
+                "worker-agent-windows-amd64.exe",
+                "worker-agent.exe",
+            )
+        ):
+            return cand
+    return None
+
+
 def _render_linux_install_sh(install_dir: str, service_user: str) -> str:
     root = install_dir.rstrip("/")
     return (
@@ -176,6 +209,10 @@ def _render_linux_install_sh(install_dir: str, service_user: str) -> str:
         "SCRIPT_DIR=\"$(cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
         f"ROOT=\"{root}\"\n"
         f"SVC_USER=\"{service_user}\"\n"
+        "if [ ! -f \"$SCRIPT_DIR/bin/worker-agent\" ]; then\n"
+        "  echo \"ERROR: $SCRIPT_DIR/bin/worker-agent is missing from bundle. Re-run onboard_worker_node.py with --bin-dir <dir>.\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
         "if ! id -u \"$SVC_USER\" >/dev/null 2>&1; then\n"
         "  useradd --system --home-dir \"$ROOT\" --shell /usr/sbin/nologin \"$SVC_USER\"\n"
         "fi\n"
@@ -185,7 +222,30 @@ def _render_linux_install_sh(install_dir: str, service_user: str) -> str:
         "install -m 0644 \"$SCRIPT_DIR/tls/ca.pem\" \"$ROOT/tls/ca.pem\"\n"
         "install -m 0644 \"$SCRIPT_DIR/tls/worker.pem\" \"$ROOT/tls/worker.pem\"\n"
         "install -m 0600 \"$SCRIPT_DIR/tls/worker-key.pem\" \"$ROOT/tls/worker-key.pem\"\n"
+        "if command -v python3 >/dev/null 2>&1; then\n"
+        "  python3 - \"$ROOT/etc/worker.json\" <<'PYEOF'\n"
+        "import json, os, shutil, sys\n"
+        "cfg_path = sys.argv[1]\n"
+        "with open(cfg_path, 'r', encoding='utf-8') as fh:\n"
+        "    cfg = json.load(fh)\n"
+        "raw = list(cfg.get('runtime_executables') or [])\n"
+        "for cand in (sys.executable, shutil.which('python3'), shutil.which('node'), '/usr/bin/python3', '/usr/local/bin/python3', '/usr/bin/node', '/usr/local/bin/node'):\n"
+        "    if cand and cand not in raw:\n"
+        "        raw.append(cand)\n"
+        "filtered = []\n"
+        "for p in raw:\n"
+        "    if isinstance(p, str) and os.path.isabs(p) and os.path.isfile(p) and p not in filtered:\n"
+        "        filtered.append(p)\n"
+        "if not filtered:\n"
+        "    raise SystemExit('ERROR: no valid Python/Node executable found on this host for runtime_executables')\n"
+        "cfg['runtime_executables'] = filtered\n"
+        "with open(cfg_path, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump(cfg, fh, indent=2, ensure_ascii=False)\n"
+        "    fh.write('\\n')\n"
+        "PYEOF\n"
+        "fi\n"
         "chown -R \"$SVC_USER:$SVC_USER\" \"$ROOT\"\n"
+        "chmod 0600 \"$ROOT/etc/worker.json\"\n"
         "chmod 0700 \"$ROOT/state\" \"$ROOT/tls\" \"$ROOT/etc\" \"$ROOT/projects\" \"$ROOT/runs\" \"$ROOT/data\" \"$ROOT/data/staging\"\n"
         "sudo -u \"$SVC_USER\" \"$ROOT/bin/worker-agent\" --config \"$ROOT/etc/worker.json\" --check-config\n"
         "cat > /etc/systemd/system/crawler-platform-worker-worker.service <<EOF\n"
@@ -343,7 +403,9 @@ def assemble_bundle(
             )
 
         out_zip.parent.mkdir(parents=True, exist_ok=True)
+        resolved_bin_dir = _resolve_bin_dir(bin_dir)
         bundled_bins: list[str] = []
+        warnings: list[str] = []
         with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             def _write(arcname: str, data: bytes, mode: int) -> None:
                 zi = zipfile.ZipInfo(arcname, date_time=(2026, 12, 2, 10, 0, 0))
@@ -360,27 +422,35 @@ def assemble_bundle(
             else:
                 # UTF-8 with BOM ensures Windows PowerShell 5.1 parses scripts cleanly on any system locale
                 _write("install_worker.ps1", b"\xef\xbb\xbf" + _render_windows_install_ps1(install_dir).encode("utf-8"), 0o644)
-            if bin_dir and bin_dir.is_dir():
+            if resolved_bin_dir and resolved_bin_dir.is_dir():
                 if os_name == "linux":
                     for cand in (f"worker-agent-linux-{arch}", "worker-agent"):
-                        p = bin_dir / cand
+                        p = resolved_bin_dir / cand
                         if p.is_file():
                             _write("bin/worker-agent", p.read_bytes(), 0o755)
                             bundled_bins.append("bin/worker-agent")
                             break
                 else:
                     for cand in (f"worker-agent-windows-{arch}.exe", "worker-agent.exe"):
-                        p = bin_dir / cand
+                        p = resolved_bin_dir / cand
                         if p.is_file():
                             _write("bin/worker-agent.exe", p.read_bytes(), 0o755)
                             bundled_bins.append("bin/worker-agent.exe")
                             break
                     for cand in (f"interactive-runner-windows-{arch}.exe", "interactive-runner.exe"):
-                        p = bin_dir / cand
+                        p = resolved_bin_dir / cand
                         if p.is_file():
                             _write("bin/interactive-runner.exe", p.read_bytes(), 0o755)
                             bundled_bins.append("bin/interactive-runner.exe")
                             break
+        if not bundled_bins:
+            warn_msg = (
+                f"WARN: worker-agent binary for {os_name}/{arch} was not bundled "
+                f"(searched --bin-dir / SPIDERPRO_WORKER_BIN_DIR / worker-bins). "
+                f"Pass --bin-dir <dir> or copy bin/worker-agent before running install_worker."
+            )
+            warnings.append(warn_msg)
+            print(warn_msg, file=sys.stderr)
 
         os.chmod(out_zip, 0o600)
         zip_sha = hashlib.sha256(out_zip.read_bytes()).hexdigest()
@@ -394,7 +464,9 @@ def assemble_bundle(
             "not_before": cert_info["not_before"],
             "not_after": cert_info["not_after"],
             "registered_in_pg": register_pg,
+            "bin_dir": str(resolved_bin_dir) if resolved_bin_dir else "",
             "bundled_binaries": bundled_bins,
+            "warnings": warnings,
             "bundle_path": str(out_zip),
             "bundle_sha256": zip_sha,
             "generated_at": datetime.now(timezone.utc).isoformat(),

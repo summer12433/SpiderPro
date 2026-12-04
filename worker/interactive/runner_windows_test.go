@@ -343,3 +343,112 @@ func TestRunnerStreamingHighCapAndDropExcessOutput(t *testing.T) {
 		t.Fatalf("runner drop-excess err=%v result=%s got=%q", err, r, got)
 	}
 }
+
+func TestRunnerClientIgnoresLateChunkAfterCancelWithoutCallbackError(t *testing.T) {
+	sid, _, err := currentIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		kind, body, err := ReadFrame(serverConn)
+		if err != nil || kind != KindHello {
+			serverErr <- fmt.Errorf("hello kind=%s err=%v", kind, err)
+			return
+		}
+		var hello HelloFrame
+		if err := DecodeBody(body, &hello); err != nil {
+			serverErr <- err
+			return
+		}
+		if err := writeFrame(serverConn, KindReady, ReadyFrame{
+			ProtocolVersion: ProtocolVersion, Nonce: hello.Nonce, SessionID: 1, RunnerPID: currentPID(),
+			SessionInteractive: true, MaxMessageBytes: MaxMessageBytes, MaxConcurrentRuns: 1, AcceptedInteractive: true,
+		}); err != nil {
+			serverErr <- err
+			return
+		}
+		kind, body, err = ReadFrame(serverConn)
+		if err != nil || kind != KindRequest {
+			serverErr <- fmt.Errorf("request kind=%s err=%v", kind, err)
+			return
+		}
+		var req RequestFrame
+		if err := DecodeBody(body, &req); err != nil {
+			serverErr <- err
+			return
+		}
+		if err := writeFrame(serverConn, KindStarted, StartedFrame{RequestID: req.RequestID, PID: 4242}); err != nil {
+			serverErr <- err
+			return
+		}
+		if kind, _, err = ReadFrame(serverConn); err != nil || kind != KindDeliveryAck {
+			serverErr <- fmt.Errorf("started ack kind=%s err=%v", kind, err)
+			return
+		}
+		if err := writeFrame(serverConn, KindChunk, ChunkFrame{RequestID: req.RequestID, Seq: 1, Stream: "STDOUT", Data: []byte("before-cancel")}); err != nil {
+			serverErr <- err
+			return
+		}
+		if kind, _, err = ReadFrame(serverConn); err != nil || kind != KindDeliveryAck {
+			serverErr <- fmt.Errorf("chunk1 ack kind=%s err=%v", kind, err)
+			return
+		}
+		if kind, _, err = ReadFrame(serverConn); err != nil || kind != KindCancel {
+			serverErr <- fmt.Errorf("cancel kind=%s err=%v", kind, err)
+			return
+		}
+		// Simulate a racing chunk emitted by the runner after client already sent KindCancel.
+		if err := writeFrame(serverConn, KindChunk, ChunkFrame{RequestID: req.RequestID, Seq: 2, Stream: "STDOUT", Data: []byte("late-after-cancel")}); err != nil {
+			serverErr <- err
+			return
+		}
+		now := time.Now().UTC()
+		resJSON := ResultToJSON(workerexec.Result{
+			Pid: 4242, Outcome: workerexec.OutcomeExited, Canceled: true,
+			StartedAt: now.Add(-100 * time.Millisecond), FinishedAt: now,
+		})
+		if err := writeFrame(serverConn, KindFinished, FinishedFrame{RequestID: req.RequestID, Error: workerexec.ErrCanceled.Error(), Result: &resJSON}); err != nil {
+			serverErr <- err
+			return
+		}
+		_, _, _ = ReadFrame(serverConn)
+		serverErr <- nil
+	}()
+
+	c, err := NewClient(ClientConfig{
+		PipeName: `\\.\pipe\crawler-cancel-chunk-test`, ExpectedRunnerSID: sid, CancelWaitTimeout: time.Second,
+		Dial: func(context.Context) (transportConn, uint32, error) { return clientConn, 0, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var callsAfterCancel atomic.Int32
+	req := runnerRequest(t, "sleep")
+	req.OnOutput = func(outCtx context.Context, _ workerexec.OutputStream, data []byte) error {
+		if outCtx.Err() != nil {
+			callsAfterCancel.Add(1)
+			return outCtx.Err()
+		}
+		if string(data) == "before-cancel" {
+			cancel()
+		}
+		return nil
+	}
+	r, err := c.Run(ctx, req)
+	if !errors.Is(err, workerexec.ErrCanceled) || !r.Canceled || r.CallbackFailed {
+		t.Fatalf("late chunk after cancel misclassified: err=%v result=%+v", err, r)
+	}
+	if callsAfterCancel.Load() != 0 {
+		t.Fatalf("OnOutput invoked %d times with canceled context", callsAfterCancel.Load())
+	}
+	if sErr := <-serverErr; sErr != nil {
+		t.Fatalf("mock runner protocol error: %v", sErr)
+	}
+}

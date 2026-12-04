@@ -510,5 +510,128 @@ class ProjectsAndTasksPerfTests(unittest.TestCase):
         self.assertEqual(by_pid, {"proj-alpha": 2, "proj-beta": 1})
 
 
+class ProxyAllowlistAndLogScopePerfTests(unittest.TestCase):
+    def test_public_ui_proxy_allowed_host_headers_supports_443_custom_ui_port_and_ipv6(self):
+        headers = public_ui_proxy._build_allowed_host_headers(
+            {"127.0.0.1", "spiderpro.example.com", "2001:db8::1", "bad host/inject"},
+            listen_port=18446,
+            external_ui_port="28446",
+        )
+        # Bare hostname (reverse proxy :443), explicit :443, internal :18446, and custom SPIDERPRO_UI_PORT :28446
+        self.assertIn("spiderpro.example.com", headers)
+        self.assertIn("spiderpro.example.com:443", headers)
+        self.assertIn("spiderpro.example.com:18446", headers)
+        self.assertIn("spiderpro.example.com:28446", headers)
+        self.assertIn("127.0.0.1:28446", headers)
+        self.assertIn("[2001:db8::1]", headers)
+        self.assertIn("[2001:db8::1]:28446", headers)
+        # Invalid host syntax and unconfigured ports/domains are excluded
+        self.assertNotIn("bad host/inject", headers)
+        self.assertNotIn("spiderpro.example.com:9999", headers)
+        self.assertNotIn("evil.example.com", headers)
+
+    def test_non_admin_logs_endpoint_uses_lightweight_get_run_project_scope(self):
+        user_tok = "tpsess_" + ("f" * 40)
+        admin_tok = "a" * 40
+        run_id = "11111111-1111-4111-8111-111111111111"
+        att_id = "22222222-2222-4222-8222-222222222222"
+
+        class LightScopeService:
+            def __init__(self, proj_id: str):
+                self.proj_id = proj_id
+                self.scope_calls = 0
+
+            def authenticate_session_token(self, tok):
+                return {
+                    "username": "op1",
+                    "name": "Ops1",
+                    "role": "user",
+                    "allowed_paths": ["/", "/tasks", "/logs"],
+                    "allowed_projects": ["proj-allowed"],
+                    "allowed_environments": ["*"],
+                }
+
+            def get_run_project_scope(self, rid):
+                self.scope_calls += 1
+                return self.proj_id
+
+            def get_run(self, rid):
+                raise AssertionError("GET /logs must NOT call heavy get_run() when get_run_project_scope exists")
+
+            def logs(self, rid, aid, stream, after, limit, **kw):
+                return {"run_id": rid, "attempt_id": aid, "stream": stream, "records": [], "next_after": after}
+
+        cred = mgmt_api.Credential("admin", "operator", hashlib.sha256(admin_tok.encode()).hexdigest())
+        # Authorized project -> 200 without touching get_run()
+        svc_ok = LightScopeService("proj-allowed")
+        client_ok = TestClient(mgmt_api.create_app(svc_ok, (cred,)))
+        r_ok = client_ok.get(
+            f"/api/v1/runs/{run_id}/logs?attempt_id={att_id}&stream=STDOUT",
+            headers={"Authorization": f"Bearer {user_tok}"},
+        )
+        self.assertEqual(r_ok.status_code, 200)
+        self.assertEqual(svc_ok.scope_calls, 1)
+
+        # Unauthorized project -> 403 without touching get_run()
+        svc_deny = LightScopeService("proj-secret")
+        client_deny = TestClient(mgmt_api.create_app(svc_deny, (cred,)))
+        r_deny = client_deny.get(
+            f"/api/v1/runs/{run_id}/logs?attempt_id={att_id}&stream=STDOUT",
+            headers={"Authorization": f"Bearer {user_tok}"},
+        )
+        self.assertEqual(r_deny.status_code, 403)
+        self.assertEqual(svc_deny.scope_calls, 1)
+
+    def test_telemetry_cache_uses_attempt_id_pk_prefix_on_delta_reads(self):
+        from collections import OrderedDict
+
+        svc = object.__new__(mgmt_service.ManagementService)
+        svc._telemetry_cache = OrderedDict()
+        svc._telemetry_cache_lock = threading.Lock()
+        svc._telemetry_cache_max = 16
+        delta_sqls: list[tuple[str, tuple]] = []
+
+        rows_v1 = [
+            {"run_id": "run-att", "attempt_id": "att-2", "stream": "STDOUT", "seq": 0,
+             "data": b"progress=1/4\n"},
+        ]
+        rows_v2 = rows_v1 + [
+            {"run_id": "run-att", "attempt_id": "att-2", "stream": "STDOUT", "seq": 1,
+             "data": b"progress=2/4\n"},
+        ]
+
+        class _AttCur:
+            def __init__(self, rows):
+                self.rows = rows
+                self._res = []
+
+            def execute(self, sql, params=None):
+                if "COUNT(*) AS rec_cnt" in sql:
+                    self._res = [{
+                        "run_id": "run-att",
+                        "attempt_id": "att-2",
+                        "stream": "STDOUT",
+                        "rec_cnt": len(self.rows),
+                        "min_seq": 0,
+                        "max_seq": len(self.rows) - 1,
+                    }]
+                elif "AND attempt_id = %s AND stream = %s AND seq > %s" in sql:
+                    delta_sqls.append((sql, params))
+                    rid, att_id, st, old_max = params
+                    self._res = [r for r in self.rows if r["attempt_id"] == att_id and r["stream"] == st and r["seq"] > old_max]
+                else:
+                    self._res = list(self.rows)
+
+            def fetchall(self):
+                return list(self._res)
+
+        t1 = svc._get_runs_telemetry_cached(_AttCur(rows_v1), ["run-att"])["run-att"]
+        self.assertEqual(t1["progress_current"], 1)
+        t2 = svc._get_runs_telemetry_cached(_AttCur(rows_v2), ["run-att"])["run-att"]
+        self.assertEqual(t2["progress_current"], 2)
+        self.assertEqual(len(delta_sqls), 1)
+        self.assertEqual(delta_sqls[0][1], ("run-att", "att-2", "STDOUT", 0))
+
+
 if __name__ == "__main__":
     unittest.main()

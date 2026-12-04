@@ -121,7 +121,7 @@ def scan_host():
         try:
             if os.path.normcase(os.path.normpath(c)) in local_excluded:
                 continue
-            proc = subprocess.run([c, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, timeout=5, creationflags=no_win)
+            proc = subprocess.run([c, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, creationflags=no_win)
             if proc.returncode != 0 or not (proc.stdout or "").strip():
                 continue
             info = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -209,7 +209,7 @@ def scan_host():
         try:
             proc = subprocess.run(
                 [np_clean, "-e", "console.log(JSON.stringify({version:process.version.replace(/^v/,''),execPath:process.execPath}))"],
-                capture_output=True, text=True, timeout=5, creationflags=no_win,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, creationflags=no_win,
             )
             if proc.returncode != 0 or not (proc.stdout or "").strip():
                 continue
@@ -228,7 +228,9 @@ def scan_host():
                     try:
                         sub_env = dict(os.environ)
                         sub_env["PATH"] = cand_dir + os.pathsep + sub_env.get("PATH", "")
-                        npm_p = subprocess.run([npm_bin, "--version"], capture_output=True, text=True, timeout=5, env=sub_env, creationflags=no_win)
+                        sub_env.setdefault("PYTHONUTF8", "1")
+                        sub_env.setdefault("PYTHONIOENCODING", "utf-8")
+                        npm_p = subprocess.run([npm_bin, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, env=sub_env, creationflags=no_win)
                         if npm_p.returncode == 0 and (npm_p.stdout or "").strip():
                             npm_ver = npm_p.stdout.strip().splitlines()[-1].strip()
                             break
@@ -491,6 +493,8 @@ def _exec_offline_pkg(off_spec):
         return {"executed": False, "reason": "EMPTY_OFFLINE_PKG"}
     inst_dir = _infer_worker_install_dir(py_path)
     sub_env = dict(os.environ)
+    sub_env.setdefault("PYTHONUTF8", "1")
+    sub_env.setdefault("PYTHONIOENCODING", "utf-8")
     extra_dirs = [os.path.dirname(p) for p in (py_path, nd_path) if p and os.path.isfile(p)]
     if extra_dirs:
         sub_env["PATH"] = os.pathsep.join(extra_dirs) + os.pathsep + sub_env.get("PATH", "")
@@ -500,24 +504,24 @@ def _exec_offline_pkg(off_spec):
             out_f.write(raw_bytes)
         if fname.endswith(".tgz"):
             npm_bin = _resolve_node_npm(nd_path)
-            proc = subprocess.run([npm_bin, "install", "-g", pkg_path], capture_output=True, text=True, timeout=eff_timeout, env=sub_env, creationflags=no_win)
+            proc = subprocess.run([npm_bin, "install", "-g", pkg_path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout, env=sub_env, creationflags=no_win)
             rc = int(proc.returncode)
             out_txt = ((proc.stdout or "") + (proc.stderr or "")).strip()
             if inst_dir and os.access(inst_dir, os.W_OK):
-                p2 = subprocess.run([npm_bin, "install", "--no-save", "--prefix", inst_dir, pkg_path], capture_output=True, text=True, timeout=eff_timeout, env=sub_env, creationflags=no_win)
+                p2 = subprocess.run([npm_bin, "install", "--no-save", "--prefix", inst_dir, pkg_path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout, env=sub_env, creationflags=no_win)
                 if p2.returncode == 0 and rc != 0:
                     rc = 0
                     out_txt = ((p2.stdout or "") + (p2.stderr or "")).strip()
             return {"executed": True, "exit_code": rc, "output": out_txt[:16000]}
         real_py = py_path if (py_path and os.path.isfile(py_path)) else (sys.executable or shutil.which("python3") or shutil.which("python") or "python3")
-        p1 = subprocess.run([real_py, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--find-links", tmpd, pkg_path], capture_output=True, text=True, timeout=eff_timeout, env=sub_env, creationflags=no_win)
+        p1 = subprocess.run([real_py, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--find-links", tmpd, pkg_path], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout, env=sub_env, creationflags=no_win)
         if p1.returncode == 0:
             return {"executed": True, "exit_code": 0, "output": ((p1.stdout or "") + (p1.stderr or "")).strip()[:16000]}
         pip_cmd = [real_py, "-m", "pip", "install", "--no-cache-dir"]
         if pypi_index:
             pip_cmd.extend(["-i", pypi_index])
         pip_cmd.append(pkg_path)
-        p2 = subprocess.run(pip_cmd, capture_output=True, text=True, timeout=eff_timeout, env=sub_env, creationflags=no_win)
+        p2 = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout, env=sub_env, creationflags=no_win)
         return {"executed": True, "exit_code": int(p2.returncode), "output": ((p2.stdout or "") + (p2.stderr or "")).strip()[:16000]}
 
 def run_shell_command(payload):
@@ -553,6 +557,8 @@ def run_shell_command(payload):
     py_path = str((payload or {}).get("python_path") or "").strip()
     nd_path = str((payload or {}).get("node_path") or "").strip()
     sub_env = dict(os.environ)
+    sub_env.setdefault("PYTHONUTF8", "1")
+    sub_env.setdefault("PYTHONIOENCODING", "utf-8")
     extra_dirs = []
     if py_path:
         extra_dirs.append(os.path.dirname(py_path))
@@ -584,7 +590,7 @@ def run_shell_command(payload):
     try:
         no_win_sh = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         proc = subprocess.run(
-            argv, capture_output=True, text=True, timeout=eff_timeout,
+            argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout,
             cwd=workdir or None, env=sub_env,
             creationflags=no_win_sh,
         )
@@ -597,7 +603,7 @@ def run_shell_command(payload):
                 if len(local_toks) >= 2:
                     p_loc = subprocess.run(
                         [_resolve_node_npm(nd_path), local_toks[0], "--no-save", "--prefix", inst_dir, *local_toks[1:]],
-                        capture_output=True, text=True, timeout=eff_timeout, env=sub_env, creationflags=no_win_sh,
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout, env=sub_env, creationflags=no_win_sh,
                     )
                     if p_loc.returncode == 0 and ret_code != 0:
                         ret_code = 0
@@ -644,7 +650,7 @@ def create_managed_venv(payload):
                 uv_cmd = [uv_bin, "venv", "--seed", venv_dir]
                 if req_py_ver:
                     uv_cmd.extend(["--python", req_py_ver])
-                r_uv = subprocess.run(uv_cmd, capture_output=True, text=True, timeout=120, creationflags=no_win)
+                r_uv = subprocess.run(uv_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=no_win)
                 created_ok = (r_uv.returncode == 0 and os.path.isfile(venv_py))
             if not created_ok:
                 base_cands = []
@@ -669,13 +675,13 @@ def create_managed_venv(payload):
                 for cand in base_cands:
                     if os.path.isdir(venv_dir) and not os.path.isfile(venv_py):
                         shutil.rmtree(venv_dir, ignore_errors=True)
-                    r_v = subprocess.run([cand, "-m", "venv", venv_dir], capture_output=True, text=True, timeout=90, creationflags=no_win)
+                    r_v = subprocess.run([cand, "-m", "venv", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=no_win)
                     if r_v.returncode == 0 and os.path.isfile(venv_py):
                         created_ok = True
                         break
                     shutil.rmtree(venv_dir, ignore_errors=True)
                 if not created_ok and base_cands:
-                    subprocess.run([base_cands[0], "-m", "venv", "--without-pip", venv_dir], capture_output=True, text=True, timeout=60, creationflags=no_win)
+                    subprocess.run([base_cands[0], "-m", "venv", "--without-pip", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
         if not os.path.isfile(venv_py):
             return {"created": False, "reason": "VENV_CREATION_FAILED", "venv_dir": venv_dir}
         try:
@@ -700,8 +706,8 @@ def create_managed_venv(payload):
             if pypi_index:
                 pip_cmd.extend(["-i", pypi_index])
             pip_cmd.extend(packages)
-            subprocess.run(pip_cmd, capture_output=True, text=True, timeout=180, creationflags=no_win)
-        v_out = subprocess.run([venv_py, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, timeout=15, creationflags=no_win)
+            subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=no_win)
+        v_out = subprocess.run([venv_py, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=no_win)
         meta = json.loads(v_out.stdout.strip()) if v_out.returncode == 0 and v_out.stdout.strip() else {}
         return {
             "created": True,

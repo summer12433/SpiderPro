@@ -32,24 +32,21 @@
 1. **初始管理员账号与团队强制登录**
    - 任意新部署环境首次启动时会自动初始化默认超级管理员账号：用户名 **`admin`**、初始密码 **`admin123`**（PBKDF2-HMAC-SHA256 120,000 轮加盐存储；后续可在「个人中心 → 修改密码」自主修改，改密后重启或升级绝不重置）。
    - 登录 `https://<MASTER_IP>:18446/spiderpro` →「系统 → 用户管理」可为团队成员创建限定 `allowed_projects` / `allowed_environments` 的 `user`（操作员）或 `readonly`（只读）账号。
-   - 在主控机控制强制登录开关（生产默认开启）：
-     ```bash
-     /home/crawler-platform-master/bin/toggle-public-ui-auth.sh enable
-     # 查看状态: toggle-public-ui-auth.sh status
-     # 应急回退: toggle-public-ui-auth.sh disable
-     ```
+   - 强制登录开关默认开启（`SPIDERPRO_REQUIRE_AUTH=1` / `public_ui_proxy.py --require-auth`）：
+     - **Docker Quickstart**：在 `deploy/quickstart/.env` 设置 `SPIDERPRO_REQUIRE_AUTH=1`（或 `0` 切换桥接模式）后执行 `docker compose up -d`。
+     - **Linux 原生 systemd**：在 `crawler-platform-master-public-ui.service` 单元配置 `--require-auth` 或 `Environment=SPIDERPRO_REQUIRE_AUTH=1` 后执行 `systemctl daemon-reload && systemctl restart crawler-platform-master-public-ui.service`。
 
 ## 3. 生产日常运维命令（Master 节点）
 
 | 运维场景 | 命令 | 说明 |
 |---|---|---|
-| 一键集群就绪/夜跑审计 | `/home/crawler-platform-master/bin/nightly-run-audit.py --base-url https://127.0.0.1:18445 --token-file /home/crawler-platform-master/secrets/management/operator.token --format text` | 核验节点在线、磁盘水位、证书剩余天数、PG Schema/备份/演练检查点与 Cron 状态；加 `--notify-wecom` 推送企微晨报 |
-| 手动触发 PG17 备份 | `/home/crawler-platform-master/bin/pg-backup-daily.py` | 每日 `03:30 CST` 自动运行，保留 14 份并注册 `BACKUP_MANIFEST` |
-| 独立隔离 PG17 恢复演练 | `/home/crawler-platform-master/bin/pg-restore-drill.py --min-schema-version 45` | 每周日 `04:30 CST` 自动运行，`--network none` 零端口临时容器全量 `pg_restore` 并注册 `RECOVERY_DRILL` |
-| 审计全群 Worker 证书 | `/home/crawler-platform-master/bin/rotate-worker-mtls-cert.py --mode audit` | 基于 `worker_presence` 精准核查各节点真实握手证书剩余天数与死节点残留证书 |
-| 本机 Worker 证书 365 天轮换 | `/home/crawler-platform-master/bin/rotate-worker-mtls-cert.py --mode rotate --worker-id <local-worker-id> --days 365 --install-local --revoke-old --apply` | 先写库重叠再切流，校验失败自动回滚 |
-| 远端 Worker 零信任 CSR 签发 | `/home/crawler-platform-master/bin/rotate-worker-mtls-cert.py --mode sign-csr --worker-id <wid> --csr-file worker.csr --out-cert worker.pem --days 365 --apply` | 私钥全程留在远端 Worker 本地，仅回传公钥 CSR 签发 |
-| 清理已禁用测试节点残留证书 | `/home/crawler-platform-master/bin/rotate-worker-mtls-cert.py --mode revoke-stale --worker-ids <wid1,wid2> --apply` | 强拒绝吊销任何 `ACTIVE` 或在线握手证书 |
+| 一键集群就绪/夜跑审计 | `python3 deploy/scripts/nightly_run_audit.py --base-url https://127.0.0.1:18445 --token-file /home/crawler-platform-master/secrets/management/operator.token --format text` | 核验节点在线、磁盘水位、证书剩余天数、PG Schema/备份/演练检查点与 Cron 状态；加 `--notify-wecom` 推送企微晨报 |
+| 手动触发 PG17 备份 | `python3 deploy/scripts/pg_backup_daily.py` | 每日 `03:30 CST` 自动运行，保留 14 份并注册 `BACKUP_MANIFEST` |
+| 独立隔离 PG17 恢复演练 | `python3 deploy/scripts/pg_restore_drill.py --min-schema-version 48` | 每周日 `04:30 CST` 自动运行，`--network none` 零端口临时容器全量 `pg_restore` 并注册 `RECOVERY_DRILL` |
+| 审计全群 Worker 证书 | `python3 deploy/scripts/rotate_worker_mtls_cert.py --mode audit` | 基于 `worker_presence` 精准核查各节点真实握手证书剩余天数与死节点残留证书 |
+| 本机 Worker 证书 365 天轮换 | `python3 deploy/scripts/rotate_worker_mtls_cert.py --mode rotate --worker-id <local-worker-id> --days 365 --install-local --revoke-old --apply` | 先写库重叠再切流，校验失败自动回滚 |
+| 远端 Worker 零信任 CSR 签发 | `python3 deploy/scripts/rotate_worker_mtls_cert.py --mode sign-csr --worker-id <wid> --csr-file worker.csr --out-cert worker.pem --days 365 --apply` | 私钥全程留在远端 Worker 本地，仅回传公钥 CSR 签发 |
+| 清理已禁用测试节点残留证书 | `python3 deploy/scripts/rotate_worker_mtls_cert.py --mode revoke-stale --worker-ids <wid1,wid2> --apply` | 强拒绝吊销任何 `ACTIVE` 或在线握手证书 |
 
 ## 4. Worker 只读项目缓存边界与启动前拒绝排查
 

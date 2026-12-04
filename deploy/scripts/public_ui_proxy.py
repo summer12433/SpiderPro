@@ -350,10 +350,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(host_headers) != 1:
             return self.send_error_code(403)
         matched_host = host_headers[0]
-        if allow_any_host:
-            if not re.fullmatch(r'[A-Za-z0-9._:\[\]-]{1,128}', matched_host):
-                return self.send_error_code(403)
-        elif matched_host not in self.server.allowed_host_headers:
+        if not _HOST_HEADER_RE.fullmatch(matched_host):
+            return self.send_error_code(403)
+        if not allow_any_host and matched_host not in self.server.allowed_host_headers:
             return self.send_error_code(403)
         origin = self.headers.get('Origin')
         if origin and origin not in ('http://' + matched_host, 'https://' + matched_host):
@@ -509,6 +508,45 @@ def _build_server_tls_context(cert_path: Path, key_path: Path) -> ssl.SSLContext
     return ctx
 
 
+_HOST_HEADER_RE = re.compile(r'[A-Za-z0-9._:\[\]-]{1,128}')
+
+
+def _build_allowed_host_headers(
+    allowed_hosts: set[str],
+    listen_port: int,
+    external_ui_port: str = '',
+) -> set[str]:
+    """Expand configured allowed hosts to cover :443 reverse proxies, listen port, and custom SPIDERPRO_UI_PORT."""
+    ports: set[int] = {int(listen_port), 443}
+    ext_raw = str(external_ui_port or '').strip()
+    if ext_raw.isdigit() and 1 <= int(ext_raw) <= 65535:
+        ports.add(int(ext_raw))
+    headers: set[str] = set()
+    for raw in allowed_hosts:
+        h = str(raw or '').strip()
+        if not h or not _HOST_HEADER_RE.fullmatch(h):
+            continue
+        if h.startswith('['):
+            if ']:' in h:
+                headers.add(h)
+            else:
+                headers.add(h)
+                for p in ports:
+                    headers.add(f'{h}:{p}')
+        elif h.count(':') > 1:
+            bracketed = f'[{h}]'
+            headers.add(bracketed)
+            for p in ports:
+                headers.add(f'{bracketed}:{p}')
+        elif ':' in h:
+            headers.add(h)
+        else:
+            headers.add(h)
+            for p in ports:
+                headers.add(f'{h}:{p}')
+    return headers
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ca', type=Path, required=True)
@@ -557,7 +595,11 @@ def main():
         for h in extra_public.split(','):
             if h.strip():
                 allowed_hosts.add(h.strip())
-    server.allowed_host_headers = {f'{h}:{args.port}' if ':' not in h else h for h in allowed_hosts}
+    server.allowed_host_headers = _build_allowed_host_headers(
+        allowed_hosts,
+        args.port,
+        os.environ.get('SPIDERPRO_UI_PORT', '').strip(),
+    )
     scheme = 'https' if server_tls_ctx is not None else 'http'
     mode = 'mandatory user login (RBAC)' if require_auth else ('operator session attached' if token else 'anonymous (read-only upstream)')
     print(f'PUBLIC_UI_PROXY {scheme}://{bind_host}:{args.port}/spiderpro (verified upstream HTTPS, {mode})', flush=True)

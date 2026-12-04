@@ -1,6 +1,6 @@
 # 分布式工作节点管理
 
-> **UI 入口**：左侧导航栏 **节点 (`workers`)** | **核心接口**：`GET /api/v1/workers/overview`、`POST /api/v1/workers/register`、`POST /api/v1/workers/probe-connectivity`、`POST /api/v1/workers/bootstrap-package`、`POST /api/v1/workers/{worker_id}/state` | **预计阅读**：10 分钟
+> **UI 入口**：左侧导航栏 **节点 (`workers`)** | **核心接口**：`GET /api/v1/workers/overview`、`POST /api/v1/workers/join-tokens`、`POST /api/v1/workers/{worker_id}/join`、`POST /api/v1/workers/{worker_id}/state`、`POST /api/v1/workers/{worker_id}/delete` | **预计阅读**：10 分钟
 
 **此页内容**
 - [分布式节点通信架构](#分布式节点通信架构)
@@ -61,7 +61,7 @@ sequenceDiagram
 2. 在「添加节点」下载当前 Master 现场签发的 ZIP。实际调用 `POST /api/v1/workers/join-tokens`（管理员、`Idempotency-Key`）；`deploy_mode` 为 `docker`、`linux_bin` 或 `windows_exe`。收到的 `.env`、证书和 Worker 私钥不得公开、写日志或将同一包复制给不同节点。
 
 ### 第二步：在目标主机启动并核对真正可执行状态
-- Linux 绿色包须由最终运行 Agent 的同一 UID 在私有目录解压；在容器内用该用户解压，或确保宿主绑定挂载目录同 UID。仅 `chmod 0700` 不会修复归属。然后运行 `bash start_worker.sh`；Windows x64 绿色包在独立 NTFS 目录运行 `start-worker.bat`；Docker 压缩包在解压目录 `docker compose up -d --build`（Windows Docker Desktop 选 Linux 容器）。
+- Linux 绿色包须由最终运行 Agent 的同一 UID 在私有目录解压；在容器内用该用户解压，或确保宿主绑定挂载目录同 UID。仅 `chmod 0700` 不会修复归属。然后运行 `bash start_worker.sh`；Windows x64 绿色包在独立 NTFS 目录使用 PowerShell 运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\start_worker.ps1`（交互桌面也可双击 `start-worker.bat`）；Docker 压缩包在解压目录运行 `docker compose up -d --build`（Windows Docker Desktop 选 Linux 容器）。
 - 节点主动拨管理端：探针使用 UI HTTPS（默认 `18446`），Go Agent/项目分发走 mTLS Edge（默认 `18443`，可映射到 `443`）。NAT 后不要给外部 Worker 填它自己的 localhost；UI 域名须由 Worker 可访问并与证书 SAN 相符。
 - 在节点页或 `GET /api/v1/workers/overview` 查看同一 ID 的 `online`、`mtls_online` 和 `task_capable` 均为 true。仅探针在线不等于可运行任务。Windows 有头执行还需已有登录桌面会话。
 
@@ -77,12 +77,14 @@ sequenceDiagram
    cd /opt/spiderpro-worker-01
    docker compose up -d --build
    ```
-3. **内网/离线镜像拉取失败排查**：提前从内网可达镜像仓拉取基础镜像并重打标签后再次构建：
-   ```bash
-   docker pull registry.example.internal/library/python:3.11-slim
-   docker tag registry.example.internal/library/python:3.11-slim python:3.11-slim
-   docker compose up -d --build
-   ```
+3. **内网/离线环境建议**：
+   - 若目标 Linux 宿主机完全离线（无法访问公网 `apt-get` 源），**推荐优先选择「Linux 免 Docker 绿色包（`worker-linux-green-<id>.zip`）」**——内置静态编译 Go `worker-agent` 与 Python 探针，零 `apt-get` 依赖、无需 Docker 或 root 权限，解压后直接 `bash start_worker.sh` 即可上线。
+   - 若仍需在内网环境使用 Docker 容器 Worker（需提前具备内网 apt 源或已构建好的镜像），可先从内网镜像仓拉取基础镜像并重打标签后构建：
+     ```bash
+     docker pull registry.example.internal/library/python:3.11-slim
+     docker tag registry.example.internal/library/python:3.11-slim python:3.11-slim
+     docker compose up -d --build
+     ```
 
 ---
 

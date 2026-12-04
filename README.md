@@ -42,15 +42,16 @@ flowchart LR
 Requires Linux with Docker Engine 24+ and Docker Compose v2:
 
 ```bash
-cd deploy/quickstart
+git clone https://github.com/summer12433/SpiderPro.git
+cd SpiderPro/deploy/quickstart
 bash install-master.sh
 ```
 
 What happens automatically:
 1. Generates a private `chmod 600` `.env` with cryptographically random PostgreSQL 17 and Redis 7 passwords.
 2. Starts **PostgreSQL 17** and **Redis 7** on an isolated `internal: true` Docker network (**zero host ports exposed**).
-3. Applies forward-only migrations `0001`–`0047` and creates least-privilege non-superuser login roles (`crawler_management_login`, `crawler_gateway_login`, `crawler_relay_login`).
-4. Issues a self-signed root CA + service TLS/mTLS certificates, runs `--check-config` preflights, launches all Master services plus a built-in `master-local` mTLS worker (Python 3.11 + Node.js 20 + zero-copy `spiderpro_telemetry` SDK) under a non-root `spiderpro (uid=10001)` container so single-server deployments can run tasks immediately.
+3. Applies forward-only migrations `0001`–`0048` (Schema v48) and creates least-privilege non-superuser login roles (`crawler_management_login`, `crawler_gateway_login`, `crawler_relay_login`).
+4. Issues a self-signed root CA + service TLS/mTLS certificates, runs `--check-config` preflights, launches all Master services plus a built-in `master-local` mTLS worker (Python 3.11 + Debian Bookworm distro Node.js + zero-copy `spiderpro_telemetry` SDK; configurable via `SPIDERPRO_ENABLE_LOCAL_WORKER` / `SPIDERPRO_LOCAL_WORKER_ID`) under a non-root `spiderpro (uid=10001)` container so single-server deployments can run tasks immediately.
 5. Opens SpiderPro at `https://<your-host>:18446/spiderpro` with initial administrator **`admin`** / **`admin123`** (please update in **Profile → Change Password** after first login — custom passwords are preserved across all restarts and upgrades).
 
 See [deploy/quickstart/README.md](deploy/quickstart/README.md) for `.env` options, intranet/offline image mirrors, and lifecycle commands.
@@ -80,7 +81,7 @@ See [deploy/quickstart/README.md](deploy/quickstart/README.md) for `.env` option
 - `deploy/quickstart/`: One-command Docker Compose Master deployment (`install-master.sh`, `docker-compose.yml`, `Dockerfile`, `entrypoint.py`)
 - `src/crawler_management/`: FastAPI management plane, scheduler/patrol daemon, RBAC, and `/spiderpro` Web UI
 - `gateway/` & `worker/`: Go mTLS Edge router, Gateway daemon, and Linux/Windows Worker agent
-- `migrations/`: Frozen forward-only PostgreSQL 17 migrations (`0001`–`0047`) and SHA-256 `manifest.json`
+- `migrations/`: Frozen forward-only PostgreSQL 17 migrations (`0001`–`0048`, Schema v48) and SHA-256 `manifest.json`
 - `proto/` & `schemas/`: gRPC/Protobuf and JSON Schema contracts
 - `sdk/`: Zero-dependency `spiderpro_telemetry.py` crawler telemetry reporter
 - `deploy/scripts/`: HTTPS UI proxy, atomic Master/Worker upgrader, one-command Worker bootstrapper, PG17 backup & isolated DR drill, mTLS cert rotation, and readiness audit CLI
@@ -107,9 +108,9 @@ Never commit `.env`, tokens, private keys, production certificates, internal hos
 
 1. Sign in at `https://<master-host>:18446/spiderpro` → **节点** → **+ 添加节点**.
 2. Choose one of the three zero-config mTLS bundles, enter a `worker_id` (e.g. `worker-01`), and download:
-   - **🐳 Docker 容器包**: `docker compose up -d --build` (Linux & Windows Docker Desktop; pre-pull `python:3.11-slim` on intranet hosts).
-   - **🐧 Linux 免 Docker 绿色包**: `bash start_worker.sh` (native static Go agent + probe daemon, no Docker or root required).
-   - **🪟 Windows 免安装绿色包**: `start-worker.bat` (native Go agent + interactive desktop headful browser runner).
+   - **🐳 Docker 容器包**: `unzip -o worker-docker-<id>.zip -d /opt/spiderpro-worker-<id> && cd /opt/spiderpro-worker-<id> && docker compose up -d --build` (Linux & Windows Docker Desktop; for air-gapped Linux hosts without apt access, prefer the zero-apt Linux Green Bundle below).
+   - **🐧 Linux 免 Docker 绿色包**: `bash start_worker.sh` (native static Go agent + probe daemon, no Docker, root, or apt required).
+   - **🪟 Windows 免安装绿色包**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\CrawlerWorker-<id>\start_worker.ps1` (or double-click `start-worker.bat`; native Go agent + interactive desktop headful browser runner).
 
 ## License
 

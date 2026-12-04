@@ -1,3 +1,12 @@
+# ==============================================================================
+# PROBE-ONLY REFERENCE TEMPLATE (NOT A COMPLETE mTLS TASK EXECUTION BUNDLE)
+# ------------------------------------------------------------------------------
+# This static directory only runs worker_daemon.py + sp_discover.py for HTTPS
+# join/telemetry probing and omits Go worker-agent + mTLS client certificates.
+# For production Worker deployment (capable of running crawler jobs), generate a
+# complete signed bundle from the SpiderPro Web UI: Nodes -> "+ Add Node"
+# (or POST /api/v1/workers/join-tokens).
+# ==============================================================================
 services:
   spiderpro-worker:
     build: .

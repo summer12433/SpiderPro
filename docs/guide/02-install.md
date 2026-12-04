@@ -18,7 +18,7 @@
 
 | 部署方式 | 适用场景 | 耗时 | 自动化程度 |
 | --- | --- | --- | --- |
-| **Docker Compose 一键部署** (`deploy/quickstart/`) | 新建测试/生产 Master、快速评估、标准化容器交付 | ~3 分钟 | 自动建库、执行迁移 `0001`–`0047`、建最小权限角色、签发自签名 PKI、启动全套 5 进程 |
+| **Docker Compose 一键部署** (`deploy/quickstart/`) | 新建测试/生产 Master、快速评估、标准化容器交付 | ~3 分钟 | 自动建库、执行迁移 `0001`–`0048`（Schema v48）、建最小权限角色、签发自签名 PKI、启动全套 5 进程 |
 | **Linux 原生 systemd 部署** (`deploy/scripts/`) | 已有独立 PG17/Redis7 容器、需与既有企业 CA 或 systemd 定时灾备深度集成的宿主机 | ~15 分钟 | 配合 `master-infra.sh`、`start-master.sh`、`upgrade-master.sh` 分阶段编排与无损升级 |
 
 ---
@@ -41,8 +41,8 @@
 ### 1. 获取源码并进入部署目录
 
 ```bash
-git clone <your-spiderpro-repo-url> spiderpro
-cd spiderpro/deploy/quickstart
+git clone https://github.com/summer12433/SpiderPro.git
+cd SpiderPro/deploy/quickstart
 ```
 
 ### 2. 一键执行安装脚本
@@ -57,9 +57,9 @@ bash install-master.sh
 2. **生成私密 `.env`（`chmod 600`）**：自动探测宿主机主 IPv4 并使用 `openssl rand -hex 24` 生成高强度随机 `POSTGRES_PASSWORD` 与 `REDIS_PASSWORD`（再次运行会复用既有 `.env`，不会覆盖已有密钥）。
 3. **多阶段静态构建**：`Dockerfile` 使用 Go 1.26 以 `CGO_ENABLED=0` 静态编译 `gateway-daemon`、`edge-router`、`project-cache`、`project-install`，运行期基于 `python:3.11-slim` 并降权至非 root 用户 `spiderpro (uid=10001)`。
 4. **隔离启动依赖服务**：`postgres:17.11-alpine3.23` 与 `redis:7.4-alpine`（AOF 持久化 + 密码认证）启动在 `spiderpro_internal (internal: true)` 隔离网络，不绑定任何宿主机端口。
-5. **幂等迁移与最小权限角色**：`entrypoint.py` 自动执行 `0001`–`0047` 前向迁移，并创建三个非超级用户登录角色（`crawler_management_login`、`crawler_gateway_login`、`crawler_relay_login`）绑定对应 `NOINHERIT` 权限组。
+5. **幂等迁移与最小权限角色**：`entrypoint.py` 自动执行 `0001`–`0048`（Schema v48）前向迁移，并创建三个非超级用户登录角色（`crawler_management_login`、`crawler_gateway_login`、`crawler_relay_login`）绑定对应 `NOINHERIT` 权限组。
 6. **自动签发 PKI 与四项预检**：使用独立最小 `openssl.cnf` 签发自签名根 CA、`manage.crawler.internal`、`worker.crawler.internal` 及包含本机 IP/DNS 的 `public-ui` TLS 证书，依次通过 `management-https`、`worker-artifacts`、`gateway-daemon`、`edge-router` 四项 `--check-config` 预检。
-7. **拉起全部 5 个 Master 进程并等待 `/healthz` 就绪**：就绪后自动输出访问 URL 与初始管理员信息。
+7. **拉起全部 5 个 Master 进程并等待 `/healthz` 就绪**：就绪后自动输出访问 URL 与登录说明（出于安全规范，安装脚本绝不向终端回显密码）。
 
 ```text
 ========================================================================
@@ -67,8 +67,8 @@ bash install-master.sh
 ------------------------------------------------------------------------
  Web UI (HTTPS) : https://<HOST_IP>:18446/spiderpro
  Worker mTLS    : <HOST_IP>:18443
- Initial Login  : admin / admin123
-                  (Please change password in Profile after first login)
+ Initial Login  : admin (initial password in the private .env file on first install)
+                  Change it in Profile after first login; it is not printed here.
 ========================================================================
 ```
 
@@ -91,6 +91,9 @@ bash install-master.sh
 | `SPIDERPRO_ALLOWED_HOSTS` | `*` | `*` 允许任意合规 Host 头（支持直连 IP、域名及 Nginx 反代）；生产固定域名可收紧为逗号分隔白名单 |
 | `SPIDERPRO_DEFAULT_ADMIN_PASSWORD` | `admin123` | **仅在全新空库首次初始化 `admin` 时生效**；用户改密后重启或升级永不覆盖 |
 | `SPIDERPRO_TRUST_DOMAIN` | `crawler.internal` | 内部 mTLS 信任域（`manage.<domain>` / `worker.<domain>`） |
+| `SPIDERPRO_ENABLE_LOCAL_WORKER` | `1` | `1` = 默认启动 Master 内置本地 mTLS 工作节点（单机开箱即跑任务）；`0` = 关闭内置节点 |
+| `SPIDERPRO_LOCAL_WORKER_ID` | `master-local` | 开启 `SPIDERPRO_ENABLE_LOCAL_WORKER=1` 时内置本地节点的 `worker_id` |
+| `GOPROXY` / `PIP_INDEX_URL` | 官方上游默认 | 可选内网构建代理参数，由 `docker-compose.yml` 自动传入 `Dockerfile` 加速 Go / Python 依赖构建 |
 
 ---
 
@@ -106,7 +109,7 @@ REDIS_IMAGE=registry.example.internal/library/redis:7.4-alpine
 ```
 
 > [!TIP]
-> 若构建 Python 依赖需走内网 PyPI 镜像，可在 `docker build` 前通过构建代理或在容器构建环境中设置 `PIP_INDEX_URL`。
+> 若构建 Go 模块或 Python 依赖需走内网镜像，直接在 `deploy/quickstart/.env` 中配置 `GOPROXY=https://goproxy.cn,direct` 与 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple` 后运行 `docker compose up -d --build` 即可（`docker-compose.yml` 已原生透传给 `Dockerfile` 构建参数）。
 
 ---
 
@@ -122,8 +125,8 @@ REDIS_IMAGE=registry.example.internal/library/redis:7.4-alpine
   - `crawler-platform-master-worker-artifacts.service`（`127.0.0.1:18444`）
   - `crawler-platform-master-gateway.service`（`127.0.0.1:18441`）
   - `crawler-platform-master-edge.service`（`<master-ip>:443`）
-  - `crawler-platform-master-public-ui.service`（`0.0.0.0:18446`，支持 `toggle-public-ui-auth.sh enable|disable|status` 热切换强制登录）
-- **增量热升级**：使用 `deploy/scripts/upgrade-master.sh`（及 `upgrade-worker.sh`），升级前自动备份代码快照、校验 `0001`–`0047` 迁移并经 HTTPS `/healthz` 验活，异常自动回滚。
+  - `crawler-platform-master-public-ui.service`（`0.0.0.0:18446`，通过 `public_ui_proxy.py --require-auth` 或环境变量 `SPIDERPRO_REQUIRE_AUTH=1` 控制强制登录开关）
+- **增量热升级**：使用 `deploy/scripts/upgrade-master.sh`（及 `upgrade-worker.sh`），升级前自动备份代码快照、校验 `0001`–`0048` 迁移并经 HTTPS `/healthz` 验活，异常自动回滚。
 
 ---
 

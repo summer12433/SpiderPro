@@ -1,12 +1,16 @@
 package agent
 
 import (
+	"archive/zip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -455,4 +459,179 @@ func TestMappedProjectPreparerRejectsDuplicateVersionMapKey(t *testing.T) {
 	if entries, err := os.ReadDir(runRoot); err != nil || len(entries) != 0 {
 		t.Fatalf("invalid map created task workspace: entries=%v err=%v", entries, err)
 	}
+}
+
+func makeDistinctArchive(t *testing.T, body string) ([]byte, string) {
+	t.Helper()
+	var b strings.Builder
+	zw := zip.NewWriter(&stringWriter{b: &b})
+	entry, err := zw.Create("main.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(b.String())
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+func TestInstallProjectPrunesBeforeEnforcingMaxVersionsRollover(t *testing.T) {
+	f := newProjectInstallFilesFixture(t)
+	archives := map[string][]byte{}
+	projects := map[string]string{}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/archive"):
+			dig := filepath.Base(filepath.Dir(r.URL.Path))
+			raw, ok := archives[dig]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Length", fmt.Sprint(len(raw)))
+			_, _ = w.Write(raw)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/receipt"):
+			var req map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "invalid", http.StatusBadRequest)
+				return
+			}
+			grant := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/internal/v1/deployments/"), "/receipt")
+			resp, _ := json.Marshal(map[string]any{
+				"grant_id": grant, "worker_id": installTestWorker, "project_id": projects[grant],
+				"archive_sha256": req["archive_sha256"], "manifest_sha256": req["manifest_sha256"],
+				"certificate_sha256": installTestCertificate, "status": "WORKER_REPORTED_ARCHIVE",
+				"replayed": false,
+			})
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", fmt.Sprint(len(resp)))
+			_, _ = w.Write(resp)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	baseTime := time.Now().UTC().Add(-10 * time.Minute)
+	var latestDigest string
+	for i := 1; i <= 6; i++ {
+		raw, dig := makeDistinctArchive(t, fmt.Sprintf("print('version-%d')\n", i))
+		grant := fmt.Sprintf("00000000-0000-4000-8000-%012x", i)
+		archives[dig] = raw
+		projects[grant] = "demo"
+		opts := f.optionsWithClient(server.URL, server.Client())
+		opts.GrantID = grant
+		opts.ProjectID = "demo"
+		opts.Digest = dig
+		opts.MaxVersions = 3
+		res, err := InstallProject(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("install rollover #%d failed (should have pruned before MaxVersions): %v", i, err)
+		}
+		if res.Status != "INSTALLED_AND_REPORTED" {
+			t.Fatalf("install #%d status=%q", i, res.Status)
+		}
+		// Give each published version a monotonic mtime so oldest-first eviction is deterministic.
+		ts := baseTime.Add(time.Duration(i) * time.Minute)
+		_ = os.Chtimes(filepath.Join(f.projectRoot, "versions", dig), ts, ts)
+		latestDigest = dig
+	}
+
+	entries, err := os.ReadDir(filepath.Join(f.projectRoot, "versions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) > 3 {
+		t.Fatalf("expected versions dir bounded by MaxVersions=3, got %d", len(entries))
+	}
+	versions, err := ReadProjectVersions(f.versionsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versions) > 3 || versions["demo@"+latestDigest] != latestDigest {
+		t.Fatalf("expected compacted versions.json with latest version present: %v", versions)
+	}
+	if _, err := project.Resolve(context.Background(), f.projectRoot, latestDigest); err != nil {
+		t.Fatalf("latest rolled-over version failed verification: %v", err)
+	}
+
+	// Verify quota still protects active versions of distinct projects (never evicts another project's sole active version).
+	f2 := newProjectInstallFilesFixture(t)
+	for idx, proj := range []string{"proj-a", "proj-b"} {
+		raw, dig := makeDistinctArchive(t, "print('"+proj+"')\n")
+		grant := fmt.Sprintf("00000000-0000-4000-8000-%012x", 100+idx)
+		archives[dig] = raw
+		projects[grant] = proj
+		opts := f2.optionsWithClient(server.URL, server.Client())
+		opts.GrantID, opts.ProjectID, opts.Digest, opts.MaxVersions = grant, proj, dig, 2
+		if _, err := InstallProject(context.Background(), opts); err != nil {
+			t.Fatalf("install distinct project %s failed: %v", proj, err)
+		}
+	}
+	rawC, digC := makeDistinctArchive(t, "print('proj-c')\n")
+	grantC := "00000000-0000-4000-8000-000000000199"
+	archives[digC] = rawC
+	projects[grantC] = "proj-c"
+	optsC := f2.optionsWithClient(server.URL, server.Client())
+	optsC.GrantID, optsC.ProjectID, optsC.Digest, optsC.MaxVersions = grantC, "proj-c", digC, 2
+	if _, err := InstallProject(context.Background(), optsC); err == nil || err.Error() != "WORKER_PROJECT_INSTALL_QUOTA" {
+		t.Fatalf("distinct-project full quota err=%v want WORKER_PROJECT_INSTALL_QUOTA", err)
+	}
+}
+
+func TestInstallProjectRecoversStaleLocksDeadPIDAndOldMtime(t *testing.T) {
+	t.Run("dead_pid", func(t *testing.T) {
+		f := newProjectInstallFixture(t)
+		// Spawn a short-lived no-op subprocess so we get a guaranteed-dead OS PID.
+		cmd := osexec.Command(os.Args[0], "-test.run=^$")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadPID := cmd.Process.Pid
+		_ = cmd.Wait()
+
+		lock := filepath.Join(f.projectRoot, ".project-install.lock")
+		meta, _ := json.Marshal(projectLockMeta{PID: deadPID, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+		if err := os.WriteFile(lock, append(meta, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := InstallProject(context.Background(), f.options())
+		if err != nil || res.Status != "INSTALLED_AND_REPORTED" {
+			t.Fatalf("dead-PID stale lock was not recovered: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("stale_mtime_legacy_empty_lock", func(t *testing.T) {
+		f := newProjectInstallFixture(t)
+		lock := filepath.Join(f.projectRoot, ".project-install.lock")
+		if err := os.WriteFile(lock, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-20 * time.Minute)
+		if err := os.Chtimes(lock, old, old); err != nil {
+			t.Fatal(err)
+		}
+		res, err := InstallProject(context.Background(), f.options())
+		if err != nil || res.Status != "INSTALLED_AND_REPORTED" {
+			t.Fatalf("stale-mtime legacy lock was not recovered: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("live_pid_still_busy", func(t *testing.T) {
+		f := newProjectInstallFixture(t)
+		lock := filepath.Join(f.projectRoot, ".project-install.lock")
+		meta, _ := json.Marshal(projectLockMeta{PID: os.Getpid(), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+		if err := os.WriteFile(lock, append(meta, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := InstallProject(context.Background(), f.options()); err == nil || err.Error() != "WORKER_PROJECT_INSTALL_BUSY" {
+			t.Fatalf("live-PID lock was stolen: err=%v", err)
+		}
+	})
 }

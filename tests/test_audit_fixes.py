@@ -1151,6 +1151,318 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertIn('"event":"summary"', out_txt)
         self.assertIn('"ok":false', out_txt)
 
+    def test_worker_daemon_retains_os_system_cas_and_pins_fallback(self):
+        import ssl
+
+        # Verify both static deploy/docker-worker/worker_daemon.py and generated _render_portable_worker_daemon
+        svc = object.__new__(ManagementService)
+        gen_src = svc._render_portable_worker_daemon(
+            "node-tls", "00000000-0000-4000-8000-000000000001", "a" * 64,
+            "tpjoin_abc123456789012345678901234", "https://spiderpro.example.com",
+            "https://pypi.tuna.tsinghua.edu.cn/simple/", "https://registry.npmmirror.com",
+        )
+        static_src = (CODE / "deploy/docker-worker/worker_daemon.py").read_text(encoding="utf-8")
+
+        for label, src in (("generated", gen_src), ("static", static_src)):
+            with self.subTest(daemon=label), tempfile.TemporaryDirectory() as td:
+                ca_file = Path(td) / "master_ui_ca.pem"
+                ca_file.write_text("dummy-ca", encoding="utf-8")
+                ns: dict = {"__file__": str(Path(td) / "worker_daemon.py")}
+                with patch.dict("os.environ", {"JOIN_TOKEN": "tpjoin_test_1234567890123456789012345678"}, clear=False):
+                    exec(compile(src, f"{label}_worker_daemon.py", "exec"), ns)
+
+                calls: list[tuple[str, object]] = []
+
+                class _FakeCtx:
+                    def __init__(self, cafile=None):
+                        self.cafile = cafile
+                        self.minimum_version = None
+                        self.verify_flags = 0
+                        self.check_hostname = True
+                        self.verify_mode = ssl.CERT_REQUIRED
+                        self.loaded_ca = None
+
+                    def load_verify_locations(self, cafile=None, **_kw):
+                        self.loaded_ca = cafile
+                        calls.append(("load_verify_locations", cafile))
+
+                def fake_default_ctx(*, cafile=None, **_kw):
+                    calls.append(("create_default_context", cafile))
+                    return _FakeCtx(cafile=cafile)
+
+                with patch.object(ssl, "create_default_context", side_effect=fake_default_ctx):
+                    # Primary check_hostname=True must retain OS system CAs (cafile=None) AND add pinned CA
+                    ctx1, has_pin1 = ns["_build_ssl_context"](check_hostname=True)
+                    self.assertTrue(has_pin1)
+                    self.assertIsNone(ctx1.cafile)
+                    self.assertEqual(ctx1.loaded_ca, str(ca_file))
+                    self.assertTrue(ctx1.check_hostname)
+
+                    # Fallback check_hostname=False must trust ONLY the pinned private CA with CERT_REQUIRED
+                    ctx2, has_pin2 = ns["_build_ssl_context"](check_hostname=False)
+                    self.assertTrue(has_pin2)
+                    self.assertEqual(ctx2.cafile, str(ca_file))
+                    self.assertFalse(ctx2.check_hostname)
+                    self.assertEqual(ctx2.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_distributed_pool_scheduling_runtime_rewrite_and_manual_run(self):
+        from crawler_management.service import TaskTemplate
+
+        sha = "b" * 64
+        ver_id = f"poolproj@{sha}"
+        runtimes = [
+            {"profile_id": "w1-py311", "worker_id": "linux-w1", "enabled": True, "python_path": "/opt/w1/bin/python"},
+            {"profile_id": "w2-py311", "worker_id": "linux-w2", "enabled": True, "python_path": "/opt/w2/bin/python"},
+        ]
+        workers_ov = [
+            {"worker_id": "linux-w1", "os": "linux", "online": True, "mtls_online": True, "task_capable": True, "active_runs": 1, "telemetry": {"cpu_percent": 10.0}},
+            {"worker_id": "linux-w2", "os": "linux", "online": True, "mtls_online": True, "task_capable": True, "active_runs": 0, "telemetry": {"cpu_percent": 5.0}},
+        ]
+
+        # 1) upsert_taskpyro_task with LINUX_POOL aligns env_id to selected worker and passes pool allowed_worker_ids
+        svc_up = object.__new__(ManagementService)
+        svc_up._default_worker_id = lambda: "linux-w1"
+        svc_up.list_workers_overview = lambda: {"workers": workers_ov}
+        svc_up.list_environments = lambda limit=100: {"runtimes": runtimes}
+        svc_up.list_project_versions = lambda pid: {"versions": [{"project_version_id": ver_id, "archive_sha256": sha}]}
+        svc_up.list_project_files = lambda pid, s: {"files": [{"path": "spiders/run.py"}]}
+        svc_up.list_template_catalog = lambda limit=100: {"templates": []}
+        svc_up.list_schedules = lambda limit=100: {"schedules": []}
+        svc_up._latest_entity_map = lambda et: {}
+        svc_up.deployments = None
+        svc_up.record_entity_lifecycle = lambda *a, **kw: None
+        captured_tpl: list[dict] = []
+        captured_sched: list[dict] = []
+        svc_up.create_template_catalog = lambda actor, tid, pvid, rpid, sp, **kw: captured_tpl.append({"tid": tid, "rpid": rpid, "sp": sp, **kw})
+        svc_up.create_schedule = lambda actor, sid, tid, wid, tk, **kw: captured_sched.append({"sid": sid, "wid": wid, **kw})
+
+        res_up = svc_up.upsert_taskpyro_task(
+            "admin", "pool-job",
+            command="python ./spiders/run.py --days 3",
+            trigger_kind="INTERVAL", interval_value=10, interval_unit="分",
+            first_start_at="2027-02-01T08:00:00+08:00",
+            worker_id="linux-w1", node_strategy="LINUX_POOL",
+            project_id="poolproj", env_id="w1-py311", key="k-pool-up-1",
+        )
+        # LINUX_POOL picked least-loaded linux-w2, so env_id MUST align to w2-py311 (no 409!) and allow both workers
+        self.assertEqual(res_up["worker_id"], "linux-w2")
+        self.assertEqual(captured_tpl[0]["rpid"], "w2-py311")
+        self.assertEqual(captured_tpl[0]["sp"], "spiders/run.py")
+        self.assertEqual(set(captured_tpl[0]["allowed_worker_ids"]), {"linux-w1", "linux-w2"})
+        self.assertEqual(captured_sched[0]["wid"], "linux-w2")
+        self.assertEqual(captured_sched[0]["first_start_at"], "2027-02-01T08:00:00+08:00")
+
+        # 2) trigger_schedule with ROUND_ROBIN load-balances across BOTH online workers and rewrites argv[0]
+        admitted: list[tuple[str, str]] = []
+        now_dt = datetime.now(timezone.utc)
+
+        class _FakeProto:
+            def validate_task(self, task, lease):
+                admitted.append((task["worker_id"], task["entrypoint"]["argv"][0]))
+
+        class _FakeDeps:
+            def has_receipt(self, cur, wid, pvid):
+                return True
+
+        class _FakeProjs:
+            def verify(self, archive_sha):
+                return True
+
+        class _PoolCur:
+            def __init__(self):
+                self._one = None
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self._one = None
+                if "FROM crawler.project_versions" in s:
+                    self._one = {"archive_sha256": sha}
+                elif "FROM crawler.workers w JOIN crawler.worker_presence" in s:
+                    self._one = {"worker_id": params[0]}
+                elif "crawler.commit_dispatch_admission" in s:
+                    self._one = {"out_fencing_generation": 1}
+                elif "INSERT INTO crawler.schedule_triggers" in s:
+                    self._one = {"triggered_at": now_dt}
+            def fetchone(self):
+                return self._one
+            def fetchall(self):
+                return []
+
+        @contextmanager
+        def pool_tx():
+            yield _PoolCur()
+
+        svc_tr = object.__new__(ManagementService)
+        svc_tr.transaction = pool_tx
+        svc_tr.protocol = _FakeProto()
+        svc_tr.deployments = _FakeDeps()
+        svc_tr.projects = _FakeProjs()
+        svc_tr._default_worker_id = lambda: "linux-w1"
+        svc_tr.list_workers_overview = lambda: {"workers": workers_ov}
+        svc_tr.list_environments = lambda limit=100: {"runtimes": runtimes}
+        svc_tr.audit = lambda *a, **kw: None
+        svc_tr.schedule_audit = lambda *a, **kw: None
+        svc_tr._cache_set = lambda *a, **kw: None
+        svc_tr._latest_entity_map = lambda et: (
+            {"sch-rr": {"action": "UPSERT", "payload": {"active_schedule_id": "sch-rr", "template_id": "tpl-rr", "node_strategy": "ROUND_ROBIN", "env_id": "w1-py311"}}}
+            if et == "task" else {}
+        )
+        svc_tr._fetch_schedule = lambda cur, sid: {
+            "schedule_id": sid, "template_id": "tpl-rr", "project_version_id": ver_id,
+            "worker_id": "linux-w1", "trigger_kind": "INTERVAL", "cron_expr": None,
+            "interval_seconds": 60, "once_at": None, "timezone": "Asia/Shanghai",
+            "overlap_policy": "ALLOW", "max_retries": 0, "enabled": True, "status": "ACTIVE",
+            "next_run_at": now_dt - timedelta(seconds=5), "active_run_id": None,
+        }
+        svc_tr._resolve_template = lambda tid, cur=None: TaskTemplate(
+            "tpl-rr", ver_id, ("linux-w1", "linux-w2"),
+            {"entrypoint": {"mode": "argv", "argv": ["/opt/w1/bin/python", "spiders/run.py"], "workdir": "."}, "timeout_sec": 120},
+        )
+
+        r1 = svc_tr.trigger_schedule("ops", "sch-rr", "k-rr-1")
+        r2 = svc_tr.trigger_schedule("ops", "sch-rr", "k-rr-2")
+        self.assertEqual([r1["worker_id"], r2["worker_id"]], ["linux-w1", "linux-w2"])
+        self.assertEqual(admitted, [("linux-w1", "/opt/w1/bin/python"), ("linux-w2", "/opt/w2/bin/python")])
+
+        # 3) create_run with node_strategy="ROUND_ROBIN" routes & rewrites interpreter; omitted strategy stays strictly pinned
+        admitted.clear()
+        m1 = svc_tr.create_run("ops", "tpl-rr", "linux-w1", "k-man-1", node_strategy="ROUND_ROBIN")
+        m2 = svc_tr.create_run("ops", "tpl-rr", "linux-w1", "k-man-2", node_strategy="ROUND_ROBIN")
+        self.assertEqual([m1["worker_id"], m2["worker_id"]], ["linux-w1", "linux-w2"])
+        self.assertEqual(admitted, [("linux-w1", "/opt/w1/bin/python"), ("linux-w2", "/opt/w2/bin/python")])
+        with self.assertRaises(Exception) as cm_pin:
+            svc_tr.create_run("ops", "tpl-rr", "unlisted-w3", "k-man-pin")
+        self.assertEqual(getattr(cm_pin.exception, "code", ""), "MANAGEMENT_TEMPLATE_WORKER_NOT_ALLOWED")
+
+    def test_entrypoint_parsing_install_hardening_ipv6_first_start_and_git_safety(self):
+        from crawler_management.service import (
+            ManagementError,
+            _detect_master_http_url,
+            _detect_master_tls_endpoint,
+            compute_next_run_at,
+        )
+
+        # 1) _parse_task_command strips leading ./ and rejects -m explicitly
+        sp, args = ManagementService._parse_task_command("python ./spiders/run.py --limit 10", [{"path": "spiders/run.py"}])
+        self.assertEqual(sp, "spiders/run.py")
+        self.assertEqual(args, ["--limit", "10"])
+        with self.assertRaises(ManagementError) as cm_m:
+            ManagementService._parse_task_command("python -m spiders.run")
+        self.assertEqual(cm_m.exception.code, "MANAGEMENT_TEMPLATE_SCRIPT_INVALID")
+
+        # 2) IPv6 request_host detection preserves IPv6 brackets
+        with patch.dict("os.environ", {"SPIDERPRO_MASTER_TLS_ENDPOINT": "", "SPIDERPRO_PUBLIC_URL": "", "SPIDERPRO_MASTER_TLS_PORT": "18443"}, clear=False):
+            self.assertEqual(_detect_master_tls_endpoint("[2001:db8::1]:18446"), "[2001:db8::1]:18443")
+            self.assertEqual(_detect_master_http_url("[2001:db8::1]:18446", "https"), "https://[2001:db8::1]:18446")
+
+        # 3) first_start_at wired into compute_next_run_at
+        now_t = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+        fs_t = datetime(2026, 12, 2, 1, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(compute_next_run_at("INTERVAL", now=now_t, enabled=True, interval_seconds=300, first_start_at=fs_t), fs_t)
+        self.assertEqual(compute_next_run_at("CRON", now=now_t, enabled=True, cron_expr="0 9 * * *", timezone_name="Asia/Shanghai", first_start_at=fs_t), fs_t)
+
+        # 4) Docker mode with win-* worker_id stays linux, docker_linux_command includes unzip, Windows green fixes & Bash 4.2 stop_worker.sh
+        svc = object.__new__(ManagementService)
+        svc.list_package_mirrors = lambda: {"pypi": [], "npm": []}
+        svc.register_worker_onboarding = lambda *a, **kw: {"onboarding_id": "00000000-0000-4000-8000-000000000077"}
+        svc.record_entity_lifecycle = lambda *a, **kw: None
+        class _Cur:
+            def execute(self, *a, **kw): pass
+            def fetchone(self): return None
+        @contextmanager
+        def _tx():
+            yield _Cur()
+        svc.transaction = _tx
+
+        res = svc.issue_worker_join_token(
+            "admin", "win-docker-01", "docker", "windows",
+            key="k-win-doc-1", request_host="198.51.100.10:18446", request_proto="https",
+        )
+        self.assertEqual(res["os_family"], "linux")
+        self.assertIn("unzip -o worker-docker-win-docker-01.zip -d /opt/spiderpro-worker-win-docker-01", res["docker_linux_command"])
+        self.assertIn(".\\CrawlerWorker-win-docker-01", res["windows_green_command"])
+        self.assertIn("start_worker.ps1", res["windows_green_command"])
+        self.assertNotIn("D:\\CrawlerWorker", res["windows_green_command"])
+
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(res["windows_bundle_base64"]))) as wzf:
+            ps1 = wzf.read("start_worker.ps1").decode("utf-8-sig")
+            self.assertIn("spiderpro_sdk.pth", ps1)
+            self.assertIn("WriteAllText($outLog, ''", ps1)
+            self.assertIn("Name LIKE 'python%.exe'", ps1)
+            self.assertIn("MASTER_TLS_ENDPOINT", ps1)
+            self.assertIn("Programs\\Python\\Python*\\python.exe", ps1)
+            stop_bat = wzf.read("stop-worker.bat").decode("utf-8")
+            self.assertIn("python*.exe", stop_bat)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(res["linux_bundle_base64"]))) as lzf:
+            lstop = lzf.read("stop_worker.sh").decode("utf-8")
+            self.assertNotIn("mapfile -d ''", lstop)
+            lstart = lzf.read("start_worker.sh").decode("utf-8")
+            self.assertIn("MASTER_TLS_ENDPOINT", lstart)
+            self.assertIn("sp_discover.scan_host()", lstart)
+
+        # 5) debug_run_project_code targeting remote worker fails explicitly instead of running locally on Master
+        svc_dbg = object.__new__(ManagementService)
+        svc_dbg.projects = object()
+        svc_dbg.deployments = object()
+        svc_dbg._default_worker_id = lambda: "master-local"
+        svc_dbg._is_local_master_worker = lambda wid: wid == "master-local"
+        svc_dbg._active_global_env_map = lambda: {}
+        svc_dbg.list_environments = lambda limit=100: {"runtimes": [
+            {"profile_id": "rem-py311", "worker_id": "remote-w1", "python_path": "/usr/bin/python3", "enabled": True}
+        ]}
+        svc_dbg._run_remote_agent_env_discovery = lambda *a, **kw: None
+        dbg_out = svc_dbg.debug_run_inline_script("admin", "rem-py311", code_text="print('SHOULD_NOT_RUN_ON_MASTER')\n")
+        self.assertFalse(dbg_out["ok"])
+        self.assertEqual(dbg_out["execution_location"], "remote_worker")
+        self.assertNotIn("SHOULD_NOT_RUN_ON_MASTER", dbg_out["stdout"])
+
+        # 6) onboard_worker_node.py Linux installer filters runtime_executables dynamically
+        spec = importlib.util.spec_from_file_location("onboard_worker_node_v2", CODE / "deploy/scripts/onboard_worker_node.py")
+        mod_ob = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod_ob)
+        lin_inst = mod_ob._render_linux_install_sh("/opt/sp-worker", "crawler-platform-worker")
+        self.assertIn("os.path.isfile(p)", lin_inst)
+        self.assertIn("missing from bundle", lin_inst)
+
+        # 7) upsert_git_project_and_sync fails explicitly on clone error (no fake scaffold) and never stores plaintext auth_secret
+        import subprocess as _subp
+        svc_git = object.__new__(ManagementService)
+        svc_git.projects = object()
+        svc_git._latest_entity_map = lambda et: {}
+        stored_git_params: list = []
+
+        class _GitCur:
+            def execute(self, sql, params=None):
+                if "INSERT INTO crawler.platform_git_project_configs" in sql:
+                    stored_git_params.append(params)
+            def fetchone(self):
+                return None
+
+        @contextmanager
+        def _git_tx():
+            yield _GitCur()
+
+        svc_git.transaction = _git_tx
+        fake_fail = _subp.CompletedProcess(["git"], 128, stdout="", stderr="fatal: auth failed for https://u:TOPSECRET99@github.com/org/repo.git")
+        with patch.object(_subp, "run", return_value=fake_fail):
+            with self.assertRaises(ManagementError) as cm_git:
+                svc_git.upsert_git_project_and_sync(
+                    "admin", "git-fail-proj", "git",
+                    repo_url="https://github.com/org/repo.git", branch="main",
+                    auth_username="u", auth_secret="TOPSECRET99", key="k-git-fail-1",
+                )
+        self.assertEqual(cm_git.exception.code, "MANAGEMENT_GIT_CLONE_FAILED")
+        self.assertNotIn("TOPSECRET99", cm_git.exception.detail)
+
+        # Successful zip/metadata sync must NEVER persist plaintext auth_secret in PG
+        svc_git.list_project_versions = lambda pid: {"versions": []}
+        res_zip_meta = svc_git.upsert_git_project_and_sync(
+            "admin", "zip-meta-proj", "zip",
+            auth_username="u", auth_secret="PLAINTEXT_DO_NOT_STORE", key="k-git-sec-1",
+        )
+        self.assertFalse(res_zip_meta["auth_secret_stored"])
+        self.assertEqual(stored_git_params[-1][11], "")
+        self.assertNotIn("PLAINTEXT_DO_NOT_STORE", str(stored_git_params[-1]))
+
 
 if __name__ == "__main__":
     unittest.main()

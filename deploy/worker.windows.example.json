@@ -24,7 +24,7 @@
     "base_url": "https://master.example.invalid:443",
     "server_name": "worker.crawler.internal",
     "staging_root": "D:\\CrawlerWorker\\data\\staging",
-    "poll_seconds": 15,
+    "poll_seconds": 5,
     "timeout_seconds": 120,
     "max_versions": 100
   },

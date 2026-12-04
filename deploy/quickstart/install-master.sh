@@ -70,11 +70,13 @@ SPIDERPRO_ALLOWED_HOSTS=*
 SPIDERPRO_DEFAULT_ADMIN_PASSWORD=admin123
 SPIDERPRO_TRUST_DOMAIN=crawler.internal
 
-# Optional registry mirrors for intranet / offline environments:
+# Optional registry mirrors / build proxies for intranet / offline environments:
 # GO_IMAGE=golang:1.26-bookworm
 # PYTHON_IMAGE=python:3.11-slim
 # POSTGRES_IMAGE=postgres:17.11-alpine3.23
 # REDIS_IMAGE=redis:7.4-alpine
+# GOPROXY=https://goproxy.cn,direct
+# PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 EOF
   chmod 600 .env
   echo "[spiderpro] Generated private .env (chmod 600) with SPIDERPRO_PUBLIC_HOST=${HOST_IP}"
@@ -109,6 +111,12 @@ mapped_port() {
   printf '%s' "$p"
 }
 UI_PORT="$(mapped_port 18446)" && EDGE_PORT="$(mapped_port 18443)" || { echo 'ERROR: Master ports not published' >&2; exit 1; }
+HAS_HOST_CURL=0
+if command -v curl >/dev/null 2>&1; then
+  HAS_HOST_CURL=1
+else
+  echo "[spiderpro] WARN: host 'curl' not found; falling back to container-side verified HTTPS health check." >&2
+fi
 echo "[spiderpro] Waiting for this Master container and its mapped HTTPS port ${UI_PORT}..."
 READY=0
 CHECK_DIR="$(mktemp -d)"; chmod 700 "$CHECK_DIR"
@@ -116,10 +124,15 @@ trap 'rm -f -- "$CHECK_DIR/ca.crt"; rmdir -- "$CHECK_DIR"' EXIT
 for _ in $(seq 1 60); do
   # Both gates matter: another process on an old/default port must never satisfy this check.
   if [[ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$CID" 2>/dev/null)" == healthy ]] &&
-     [[ "$(docker compose ps -q master)" == "$CID" ]] &&
-     docker exec "$CID" cat /data/secrets/pki/ca.crt > "$CHECK_DIR/ca.crt" 2>/dev/null &&
-     curl --noproxy '*' --cacert "$CHECK_DIR/ca.crt" --silent --fail --max-time 3 "https://127.0.0.1:${UI_PORT}/healthz" >/dev/null 2>&1; then
-    READY=1; break
+     [[ "$(docker compose ps -q master)" == "$CID" ]]; then
+    if [[ "$HAS_HOST_CURL" == 1 ]]; then
+      if docker exec "$CID" cat /data/secrets/pki/ca.crt > "$CHECK_DIR/ca.crt" 2>/dev/null &&
+         curl --noproxy '*' --cacert "$CHECK_DIR/ca.crt" --silent --fail --max-time 3 "https://127.0.0.1:${UI_PORT}/healthz" >/dev/null 2>&1; then
+        READY=1; break
+      fi
+    elif docker exec "$CID" curl --noproxy '*' --cacert /data/secrets/pki/ca.crt --silent --fail --max-time 3 "https://127.0.0.1:18446/healthz" >/dev/null 2>&1; then
+      READY=1; break
+    fi
   fi
   sleep 2
 done

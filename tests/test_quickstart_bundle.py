@@ -217,6 +217,54 @@ class QuickstartBundleTests(unittest.TestCase):
                 self.assertEqual(edge_res.returncode, 0, f"edge-router --check-config failed: {edge_res.stdout} {edge_res.stderr}")
                 self.assertIn("EDGE_CONFIG_OK", edge_res.stdout)
 
+    def test_quickstart_local_worker_env_isolates_master_secrets_and_build_args(self):
+        mod = _load_entrypoint()
+        poisoned_env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": "/home/spiderpro",
+            "LANG": "C.UTF-8",
+            "TZ": "Asia/Shanghai",
+            "PIP_INDEX_URL": "https://pypi.example.internal/simple",
+            "NPM_CONFIG_REGISTRY": "https://npm.example.internal",
+            "POSTGRES_PASSWORD": "super-secret-pg-password",
+            "REDIS_PASSWORD": "super-secret-redis-password",
+            "SPIDERPRO_DEFAULT_ADMIN_PASSWORD": "super-secret-admin-pw",
+            "SPIDERPRO_GITHUB_TOKEN": "ghp_super_secret_token_value",
+            "SPIDERPRO_WORKER_CA_KEY": "/data/secrets/pki/ca.key",
+        }
+        lw_env = mod._build_local_worker_env(poisoned_env, Path("/data/local-worker"), Path("/app"))
+        # Strict non-secret allowlist preserved
+        self.assertEqual(lw_env["PATH"], "/usr/local/bin:/usr/bin:/bin")
+        self.assertEqual(lw_env["INSTALL_DIR"], str(Path("/data/local-worker")))
+        self.assertEqual(lw_env["MANAGED_ENVS_DIR"], str(Path("/data/local-worker/envs")))
+        self.assertEqual(lw_env["PYTHONPATH"], str(Path("/app/sdk")))
+        self.assertEqual(lw_env["PIP_INDEX_URL"], "https://pypi.example.internal/simple")
+        self.assertEqual(lw_env["NPM_CONFIG_REGISTRY"], "https://npm.example.internal")
+        # Master secrets must NEVER leak into local-worker env
+        for forbidden in (
+            "POSTGRES_PASSWORD",
+            "REDIS_PASSWORD",
+            "SPIDERPRO_DEFAULT_ADMIN_PASSWORD",
+            "SPIDERPRO_GITHUB_TOKEN",
+            "SPIDERPRO_WORKER_CA_KEY",
+        ):
+            self.assertNotIn(forbidden, lw_env)
+
+        # Entrypoint sets SPIDERPRO_ENVS_DIR for management-https and Dockerfile/Compose wire intranet build args
+        ep_txt = ENTRYPOINT_PATH.read_text(encoding="utf-8")
+        self.assertIn("SPIDERPRO_ENVS_DIR", ep_txt)
+        self.assertIn("_build_local_worker_env", ep_txt)
+        df_txt = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        self.assertIn("ARG GOPROXY", df_txt)
+        self.assertIn("ARG PIP_INDEX_URL", df_txt)
+        compose_doc = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+        build_args = compose_doc["services"]["master"]["build"]["args"]
+        self.assertIn("GOPROXY", build_args)
+        self.assertIn("PIP_INDEX_URL", build_args)
+        install_txt = INSTALL_SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertIn("command -v curl", install_txt)
+        self.assertIn("HAS_HOST_CURL", install_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

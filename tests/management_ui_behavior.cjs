@@ -3325,3 +3325,245 @@ test("real browser suppresses duplicate throughput titles, Escape hides tooltip,
     vm.runInContext("resetWorkspaceSessionState();", context);
   }
 });
+
+test("live log drawer skips rebuild on empty poll, appends incrementally preserving scrollTop, and avoids false-positive red coloring", async () => {
+  const runId = "00000000-0000-4000-8000-000000000b11";
+  const attId = "00000000-0000-4000-8000-000000000b12";
+  let incStep = 0;
+  const initialLines = [
+    "2026-12-04 18:15:03 [INFO] GET /items => 200 OK (412ms)",
+    "2026-12-04 18:15:05 [INFO] upsert committed (duplicates=0, parse_errors=0)",
+    "2026-12-04 18:15:07 [ERROR] TimeoutError on SKU-884129",
+    "2026-12-04 18:15:10 [INFO] progress=1240/1500 items_succeeded=1240 items_failed=3",
+    "2026-12-04 18:15:11 [INFO] partial-start",
+  ].join("\n");
+
+  const s = setup((url) => {
+    if (url.endsWith("/runs/" + runId)) {
+      return { run_id: runId, attempt_id: attId, worker_id: "worker-linux-a", state: "RUNNING", created_at: "2026-12-04T10:15:00Z" };
+    }
+    if (url.includes("/runs/" + runId + "/logs")) {
+      if (url.includes("stream=STDERR")) return { records: [], next_after: -1, has_earlier: false, has_more: false };
+      if (url.includes("tail=true")) {
+        return {
+          records: [{ seq: 10, data_base64: Buffer.from(initialLines, "utf8").toString("base64") }],
+          first_seq: 10, next_after: 10, has_earlier: false, has_more: false,
+        };
+      }
+      incStep += 1;
+      if (incStep === 1) {
+        return { records: [], first_seq: null, next_after: 10, has_earlier: false, has_more: false };
+      }
+      return {
+        records: [{ seq: 11, data_base64: Buffer.from("-end\n2026-12-04 18:15:12 [INFO] appended-line\n", "utf8").toString("base64") }],
+        first_seq: 11, next_after: 11, has_earlier: false, has_more: false,
+      };
+    }
+    return {};
+  });
+
+  // Simulate real browser behavior where wiping out.textContent = "" resets scrollTop to 0
+  const out = s.nodes.get("tp-log-drawer-output");
+  let wipeCount = 0;
+  out.scrollTop = 0;
+  out.scrollHeight = 1200;
+  out.clientHeight = 320;
+  const origDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(out), "textContent");
+  Object.defineProperty(out, "textContent", {
+    get() { return origDesc.get.call(this); },
+    set(val) {
+      if (String(val) === "") { wipeCount += 1; this.scrollTop = 0; }
+      origDesc.set.call(this, val);
+    },
+    configurable: true,
+  });
+
+  await s.run(`openTpLogDrawer("${runId}", "shop-price")`);
+  const wipesAfterOpen = wipeCount;
+  const firstMetaNode = out.children[0];
+  const lineNodes = out.children;
+
+  // Verify false-positive red/green coloring is fixed
+  const okInfoNode = lineNodes.find((n) => n.textContent.includes("200 OK"));
+  const parseErrZeroNode = lineNodes.find((n) => n.textContent.includes("parse_errors=0"));
+  const itemsFailedNode = lineNodes.find((n) => n.textContent.includes("items_failed=3"));
+  const realErrNode = lineNodes.find((n) => n.textContent.includes("[ERROR] TimeoutError"));
+  assert.ok(okInfoNode && !okInfoNode.className.includes("tp-log-line-ok"), "[INFO] line with 200 OK must not be miscolored ok");
+  assert.ok(parseErrZeroNode && !parseErrZeroNode.className.includes("tp-log-line-err"), "parse_errors=0 must not be colored red");
+  assert.ok(itemsFailedNode && !itemsFailedNode.className.includes("tp-log-line-err"), "items_failed=3 must not be colored red");
+  assert.ok(realErrNode && realErrNode.className.includes("tp-log-line-err"), "genuine [ERROR] must be colored red");
+
+  // User scrolls up to read older logs (!wasNearBottom)
+  out.scrollTop = 180;
+  await s.run("refreshTpLogDrawer({ incremental: true })");
+  assert.equal(wipeCount, wipesAfterOpen, "empty incremental poll must skip full DOM wipe");
+  assert.equal(out.scrollTop, 180, "scrollTop must NOT snap back to 0 on empty poll");
+  assert.equal(out.children[0], firstMetaNode, "existing DOM nodes must stay untouched");
+
+  // Next poll delivers continuation of trailing partial line + 1 new line
+  await s.run("refreshTpLogDrawer({ incremental: true })");
+  assert.equal(wipeCount, wipesAfterOpen, "incremental append must patch & append without wiping DOM");
+  assert.equal(out.scrollTop, 180, "scrollTop must stay preserved when reading older logs during live append");
+  assert.equal(out.children[0], firstMetaNode, "first DOM node must not be recreated");
+  const texts = out.children.map((n) => n.textContent);
+  assert.ok(texts.includes("2026-12-04 18:15:11 [INFO] partial-start-end"), "partial trailing line must be patched in place");
+  assert.ok(texts.includes("2026-12-04 18:15:12 [INFO] appended-line"), "new line must be appended");
+  assert.equal(s.nodes.get("tp-log-scroll-bottom-btn").hidden, false, "scroll-to-bottom button should be visible when scrolled up");
+});
+
+test("live log drawer probes STDERR when RUNNING transitions to FAILED and Refresh button bumps openSeq to discard stale polls", async () => {
+  const runId = "00000000-0000-4000-8000-000000000b21";
+  const attId = "00000000-0000-4000-8000-000000000b22";
+  let runState = "RUNNING";
+  let stderrReady = false;
+  let releaseSlowPoll = null;
+  let holdSlowPoll = false;
+  let slowPollReturned = false;
+
+  const s = setup(async (url) => {
+    if (url.endsWith("/runs/" + runId)) {
+      if (holdSlowPoll) {
+        holdSlowPoll = false;
+        await new Promise((resolve) => { releaseSlowPoll = resolve; });
+        slowPollReturned = true;
+        return { run_id: runId, attempt_id: attId, worker_id: "worker-linux-a", state: "RUNNING" };
+      }
+      return { run_id: runId, attempt_id: attId, worker_id: "worker-linux-a", state: runState };
+    }
+    if (url.includes("/runs/" + runId + "/logs")) {
+      if (url.includes("stream=STDERR")) {
+        if (!stderrReady) return { records: [], next_after: -1, has_earlier: false, has_more: false };
+        return {
+          records: [{ seq: 0, data_base64: Buffer.from("Traceback (most recent call last):\nRuntimeError: boom\n", "utf8").toString("base64") }],
+          first_seq: 0, next_after: 0, has_earlier: false, has_more: false,
+        };
+      }
+      if (slowPollReturned) {
+        return {
+          records: [{ seq: 99, data_base64: Buffer.from("STALE_POLL_SHOULD_BE_DISCARDED\n", "utf8").toString("base64") }],
+          first_seq: 99, next_after: 99, has_earlier: false, has_more: false,
+        };
+      }
+      return { records: [], first_seq: null, next_after: -1, has_earlier: false, has_more: false };
+    }
+    return {};
+  });
+
+  // 1. Open drawer while RUNNING with 0 STDOUT chunks
+  await s.run(`openTpLogDrawer("${runId}", "failing-job")`);
+  assert.equal(s.run("tpDrawerState.stream"), "STDOUT");
+  assert.equal(s.run("tpDrawerState.hasStderr"), false);
+
+  // 2. Task fails into STDERR -> incremental poll probes STDERR, lights badge, auto-switches
+  runState = "FAILED";
+  stderrReady = true;
+  await s.run("refreshTpLogDrawer({ incremental: true })");
+  assert.equal(s.run("tpDrawerState.hasStderr"), true);
+  assert.equal(s.run("tpDrawerState.stream"), "STDERR");
+  assert.match(s.nodes.get("tp-log-stream-stderr").textContent, /STDERR ●/);
+  assert.match(s.nodes.get("tp-log-drawer-output").children.map((c) => c.textContent).join("\n"), /RuntimeError: boom/);
+
+  // 3. Clicking Refresh while an older poll is in-flight bumps openSeq and discards the stale poll
+  const seqBefore = s.run("tpDrawerState.openSeq");
+  holdSlowPoll = true;
+  const slowPromise = s.run("refreshTpLogDrawer({ incremental: true })");
+  await new Promise((r) => setTimeout(r, 5));
+  await s.nodes.get("tp-log-drawer-refresh").click();
+  assert.ok(s.run("tpDrawerState.openSeq") > seqBefore, "Refresh click must bump tpDrawerState.openSeq");
+  if (releaseSlowPoll) releaseSlowPoll();
+  await slowPromise;
+  const finalOut = s.nodes.get("tp-log-drawer-output").children.map((c) => c.textContent).join("\n");
+  assert.doesNotMatch(finalOut, /STALE_POLL_SHOULD_BE_DISCARDED/);
+});
+
+test("Add-Node copy command copies pure executable shell command without YAML concatenation, and task modal syncs OS pool runtimes, entrypoint command, and manual node_strategy", async () => {
+  const copied = [];
+  const postedRuns = [];
+  const s = setup((url, opts) => {
+    if (url === "/api/v1/runs" && opts && opts.method === "POST") {
+      postedRuns.push(JSON.parse(opts.body));
+      return { run_id: "run-pool-1" };
+    }
+    if (url.includes("/projects/demo-proj/versions") && !url.includes("/files")) {
+      return { versions: [{ archive_sha256: "a".repeat(64) }] };
+    }
+    if (url.includes("/files")) {
+      return { files: [{ path: "spiders/crawl_prices.py" }] };
+    }
+    return { runs: [], tasks: [], schedules: [] };
+  });
+  s.context.navigator = { clipboard: { writeText: async (t) => { copied.push(t); } } };
+
+  // 1. Add-Node copy command in Docker (Linux / Windows), Linux green, and Windows green modes
+  s.run(`
+    tpLastIssuedNodeBundle = {
+      worker_id: "node-edge-01",
+      mtls_ready: true,
+      master_tls_endpoint: "master.example:18443",
+      docker_linux_command: "unzip -o worker-docker-node-edge-01.zip -d /opt/spiderpro-worker && cd /opt/spiderpro-worker && docker compose up -d --build",
+      docker_windows_command: "Expand-Archive worker-docker-node-edge-01.zip -DestinationPath .\\\\worker -Force; Set-Location .\\\\worker; docker compose up -d --build",
+      docker_compose_preview: "services:\\n  worker:\\n    image: python:3.11-slim",
+      linux_green_command: "unzip -o worker-linux.zip -d ~/worker && cd ~/worker && bash start_worker.sh",
+      windows_green_command: "Expand-Archive worker-win.zip -DestinationPath .\\\\CrawlerWorker -Force; & .\\\\CrawlerWorker\\\\start_worker.ps1",
+    };
+    setTpAddNodeMode("docker");
+  `);
+  await s.nodes.get("tp-an-copy-cmd-btn").click();
+  assert.equal(copied[0], "unzip -o worker-docker-node-edge-01.zip -d /opt/spiderpro-worker && cd /opt/spiderpro-worker && docker compose up -d --build");
+  assert.doesNotMatch(copied[0], /services:|Expand-Archive/);
+
+  await s.nodes.get("tp-an-docker-os-win").click();
+  await s.nodes.get("tp-an-copy-cmd-btn").click();
+  assert.match(copied[1], /^Expand-Archive/);
+  assert.doesNotMatch(copied[1], /services:|unzip -o/);
+
+  await s.nodes.get("tp-an-mode-linuxbin").click();
+  await s.nodes.get("tp-an-copy-cmd-btn").click();
+  assert.equal(copied[2], "unzip -o worker-linux.zip -d ~/worker && cd ~/worker && bash start_worker.sh");
+
+  await s.nodes.get("tp-an-mode-winexe").click();
+  await s.nodes.get("tp-an-copy-cmd-btn").click();
+  assert.match(copied[3], /start_worker\.ps1$/);
+  assert.doesNotMatch(copied[3], /# 说明/);
+
+  // 2. Create Task modal filters runtimes by LINUX_POOL / WINDOWS_POOL and syncs #tp-ct-command
+  s.run(`
+    cache.workers = [
+      { worker_id: "worker-linux-a", os: "linux", online: true },
+      { worker_id: "worker-win-c", os: "windows", online: true },
+    ];
+    cache.workersOverview = cache.workers;
+    cache.projects = [{ project_id: "demo-proj" }];
+    cache.runtimes = [
+      { profile_id: "py311-linux", worker_id: "worker-linux-a", python_path: "/opt/py311/bin/python", python_version: "3.11", enabled: true },
+      { profile_id: "py311-win", worker_id: "worker-win-c", python_path: "C:\\\\Python311\\\\python.exe", python_version: "3.11", enabled: true },
+    ];
+    openTpCreateTaskModal(null);
+  `);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(s.nodes.get("tp-ct-command").value, "python spiders/crawl_prices.py", "auto-detected entrypoint must sync #tp-ct-command");
+
+  s.nodes.get("tp-ct-worker").value = "LINUX_POOL";
+  s.run("syncTpCreateTaskRuntimes()");
+  assert.deepEqual(s.nodes.get("tp-ct-runtime").children.map((o) => o.value), ["py311-linux"]);
+
+  s.nodes.get("tp-ct-worker").value = "WINDOWS_POOL";
+  s.run("syncTpCreateTaskRuntimes()");
+  assert.deepEqual(s.nodes.get("tp-ct-runtime").children.map((o) => o.value), ["py311-win"]);
+
+  // 3. Manual ▶ 运行 passes node_strategy for pool tasks
+  s.run(`
+    tpTasksApiCache = [{
+      id: "pool-task-1", schedule_id: "pool-task-1", is_schedule: true, template_id: "tpl-pool-1",
+      worker_id: "worker-linux-a", node_strategy: "LINUX_POOL", project_id: "demo-proj", env_id: "py311-linux",
+      command: "python spiders/crawl_prices.py", trigger_kind: "CRON", cron_expr: "0 * * * *", active: true,
+    }];
+    tpPagerStates.tasks.page = 1;
+    renderTpTasksFromCache();
+  `);
+  const runBtns = childrenByLabel(s.nodes.get("tp-unified-tasks-list"), "▶ 运行");
+  assert.equal(runBtns.length, 1);
+  await runBtns[0].click();
+  assert.equal(postedRuns.length, 1);
+  assert.deepEqual(postedRuns[0], { template_id: "tpl-pool-1", worker_id: "worker-linux-a", node_strategy: "LINUX_POOL" });
+});

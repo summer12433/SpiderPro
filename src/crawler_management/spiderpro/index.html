@@ -207,7 +207,7 @@
               <button id="sp-home-ai-fail-btn" type="button" class="sp-ai-sec-chip">一键排查最近失败任务 ↗</button>
               <div class="sp-home-ai-input-row">
                 <input id="sp-home-ai-input" type="text" placeholder="输入指令或诊断问题…" aria-label="快捷向 AI 提问">
-                <button id="sp-home-ai-send" type="button" class="sp-home-ai-go" title="发送至 AI 助手">→</button>
+                <button id="sp-home-ai-send" type="button" class="sp-home-ai-go" title="发送至 AI 助手" aria-label="发送至 AI 助手">→</button>
               </div>
             </article>
           </div>
@@ -264,7 +264,7 @@
                 <div>
                   <h3>快捷终端 · 告警守卫</h3>
                 </div>
-                <button id="sp-home-shell-open" type="button" class="text-button sp-mini-link" title="前往环境管理打开完整远程终端">↗</button>
+                <button id="sp-home-shell-open" type="button" class="text-button sp-mini-link" title="前往环境管理打开完整远程终端" aria-label="前往环境管理打开完整远程终端">↗</button>
               </div>
               <div id="sp-home-mini-term" class="sp-mini-term" role="region" aria-label="集群实时摘要终端">
                 <div class="sp-term-line"><span class="sp-term-prompt">$</span> <span>spiderpro status --cluster</span></div>
@@ -574,10 +574,10 @@
         <div class="page-heading">
           <div><p class="eyebrow">DISTRIBUTED PROJECTS · ZIP &amp; GIT 仓库协同</p><h2>项目管理</h2><p class="subcopy">管理您的分布式爬虫项目与代码：支持 ZIP 上传与 Git 仓库定时拉取、工作路径配置、项目标签与在线 IDE 改码。</p></div>
           <div class="row-actions">
-            <button id="tp-open-create-project-btn" type="button" data-write="true" class="primary-button tp-dark-btn" disabled>+ 创建项目</button>
             <button id="download-scaffold-btn" type="button" class="secondary-button">🧰 下载标准爬虫接入模板包 (.zip)</button>
             <button id="renew-all-deployments-btn" data-write="true" class="secondary-button" disabled>🔄 一键续签全节点 24h 部署租约</button>
             <button data-action="projects" class="secondary-button">刷新项目</button>
+            <button id="tp-open-create-project-btn" type="button" data-write="true" class="primary-button tp-dark-btn" disabled>+ 创建项目</button>
           </div>
         </div>
         <!-- SpiderPro /projects 1:1 Project Cards View -->
@@ -624,7 +624,7 @@
                 <div class="row-actions">
                   <button id="tp-pide-new-file-btn" type="button" class="text-button" title="新建文件">+ 文件</button>
                   <button id="tp-pide-new-dir-btn" type="button" class="text-button" title="新建文件夹">+ 目录</button>
-                  <button id="tp-pide-del-file-btn" type="button" class="text-button" title="删除当前文件">🗑</button>
+                  <button id="tp-pide-del-file-btn" type="button" class="text-button" title="删除当前文件" aria-label="删除当前文件">🗑</button>
                 </div>
               </div>
               <input id="tp-pide-tree-search" type="search" placeholder="快速过滤文件名…">
@@ -654,7 +654,7 @@
                   </div>
                   <div class="row-actions">
                     <span id="tp-pide-exit-pill" class="tp-pill tp-pill-blue">就绪</span>
-                    <button id="tp-pide-exec-btn" type="button" data-write="true" class="primary-button tp-dark-btn">▶ 立即运行</button>
+                    <button id="tp-pide-exec-btn" type="button" data-write="true" class="secondary-button sp-tinted-action-btn">▶ 立即运行</button>
                     <button id="tp-pide-to-task-btn" type="button" class="secondary-button">➕ 转为定时任务</button>
                     <button id="tp-pide-clear-out-btn" type="button" class="text-button">清空</button>
                   </div>
@@ -788,7 +788,7 @@
               <button id="tp-tasks-batch-resume" type="button" data-write="true" class="secondary-button">▶ 批量启动</button>
               <button id="tp-tasks-batch-delete" type="button" data-write="true" class="danger-button">🗑 批量删除</button>
             </div>
-            <button id="tp-refresh-tasks-btn" type="button" class="secondary-button">↻</button>
+            <button id="tp-refresh-tasks-btn" type="button" class="secondary-button" title="刷新任务列表" aria-label="刷新任务列表">↻</button>
             <button id="tp-open-create-task-btn" type="button" data-write="true" class="primary-button tp-dark-btn" disabled>创建任务 +</button>
             <label class="switch-label"><input id="auto-refresh" type="checkbox"><span>手动开启 10 秒刷新</span></label>
           </div>
@@ -1324,7 +1324,7 @@
         <div class="page-heading">
           <div><p class="eyebrow">ENVIRONMENTS</p><h2>Python / Node.js 环境</h2><p class="subcopy">自动探测识别各工作节点的 Python、Conda 与 Node.js 运行环境、可执行路径、版本号及依赖库。</p></div>
           <div class="row-actions">
-            <button data-action="environments" class="secondary-button">↻</button>
+            <button data-action="environments" class="secondary-button" title="刷新环境列表" aria-label="刷新环境列表">↻</button>
             <button id="tp-discover-envs-top-btn" type="button" data-write="true" class="secondary-button" disabled>🔍 自动识别节点环境</button>
             <button id="sp-open-pyver-drawer-btn" type="button" class="secondary-button">🐍 Python 版本</button>
             <button id="tp-open-env-ide-btn" type="button" class="secondary-button" hidden>💻 在线调试台</button>
@@ -2091,19 +2091,28 @@ axios@1.7.7</textarea></label>
                 <label class="tp-chk-row sp-switch-item"><span><strong>启用全局异常告警推送</strong></span><input id="tp-alt-master-enable" type="checkbox" class="sp-ios-switch"></label>
                 <label class="tp-chk-row sp-switch-item"><span>任务执行失败 / 异常退出码自动告警</span><input id="tp-alt-on-fail" type="checkbox" class="sp-ios-switch" checked></label>
                 <div class="tp-hour-task-meta sp-switch-item">
-                  <label class="tp-chk-row sp-switch-row"><input id="tp-alt-suppress-high-health" type="checkbox" class="sp-ios-switch" checked><span>高健康率局部异常降噪（防偶发超时误报）</span></label>
-                  <label class="sp-inline-num-field"><span>健康率阈值(%)</span><input id="tp-alt-health-thresh" type="number" min="0" max="100" step="0.5" value="95" placeholder="默认 95"></label>
+                  <label for="tp-alt-suppress-high-health" class="sp-switch-row"><span>高健康率局部异常降噪（防偶发超时误报）</span></label>
+                  <div class="sp-switch-right-group">
+                    <label class="sp-inline-num-field"><span>健康率阈值(%)</span><input id="tp-alt-health-thresh" type="number" min="0" max="100" step="0.5" value="95" placeholder="默认 95"></label>
+                    <input id="tp-alt-suppress-high-health" type="checkbox" class="sp-ios-switch" aria-label="高健康率局部异常降噪" checked>
+                  </div>
                 </div>
                 <div class="tp-hour-task-meta sp-switch-item">
-                  <label class="tp-chk-row sp-switch-row"><input id="tp-alt-on-rule" type="checkbox" class="sp-ios-switch" checked><span>规则告警（技术异常 / 零数据 / 积压）联动与恢复推送</span></label>
-                  <label class="sp-inline-num-field"><span>冷却(分钟)</span><input id="tp-alt-rule-cooldown" type="number" min="1" max="1440" value="30"></label>
+                  <label for="tp-alt-on-rule" class="sp-switch-row"><span>规则告警（技术异常 / 零数据 / 积压）联动与恢复推送</span></label>
+                  <div class="sp-switch-right-group">
+                    <label class="sp-inline-num-field"><span>冷却(分钟)</span><input id="tp-alt-rule-cooldown" type="number" min="1" max="1440" value="30"></label>
+                    <input id="tp-alt-on-rule" type="checkbox" class="sp-ios-switch" aria-label="规则告警联动与恢复推送" checked>
+                  </div>
                 </div>
                 <label class="tp-chk-row sp-switch-item"><span>任务超时或被手动强制终止时告警</span><input id="tp-alt-on-stop" type="checkbox" class="sp-ios-switch" checked></label>
                 <label class="tp-chk-row sp-switch-item"><span>分布式工作节点离线 / 心跳失联与恢复告警</span><input id="tp-alt-on-offline" type="checkbox" class="sp-ios-switch" checked></label>
                 <label class="tp-chk-row sp-switch-item"><span>任务执行完成结果推送</span><input id="tp-alt-on-succ" type="checkbox" class="sp-ios-switch"></label>
                 <div class="tp-hour-task-meta sp-switch-item">
-                  <label class="tp-chk-row sp-switch-row"><input id="tp-alt-nodechk-enable" type="checkbox" class="sp-ios-switch"><span>工作节点定时巡检</span></label>
-                  <label class="sp-inline-num-field"><span>间隔(小时)</span><input id="tp-alt-nodechk-hours" type="number" min="1" max="168" value="1"></label>
+                  <label for="tp-alt-nodechk-enable" class="sp-switch-row"><span>工作节点定时巡检</span></label>
+                  <div class="sp-switch-right-group">
+                    <label class="sp-inline-num-field"><span>间隔(小时)</span><input id="tp-alt-nodechk-hours" type="number" min="1" max="168" value="1"></label>
+                    <input id="tp-alt-nodechk-enable" type="checkbox" class="sp-ios-switch" aria-label="工作节点定时巡检">
+                  </div>
                 </div>
                 <div class="row-actions sp-editor-foot">
                   <span id="tp-alt-policy-status" class="inline-status" role="status"></span>
@@ -2281,8 +2290,8 @@ axios@1.7.7</textarea></label>
           <div><p class="eyebrow">ACCESS CONTROL &amp; AUDIT</p><h2>权限与审计</h2><p class="subcopy">基于角色的访问控制 (RBAC) 与全平台不可篡改操作审计流水。</p></div>
           <div class="row-actions">
             <button id="tp-open-login-modal-btn" type="button" class="secondary-button">🔑 账号密码登录</button>
-            <button id="tp-open-add-user-btn" type="button" data-write="true" class="primary-button tp-dark-btn" disabled>👤+ 添加用户</button>
             <button data-action="access" class="secondary-button">↻ 刷新</button>
+            <button id="tp-open-add-user-btn" type="button" data-write="true" class="primary-button tp-dark-btn" disabled>👤+ 添加用户</button>
           </div>
         </div>
         <div class="tp-segmented-tabs sp-inner-seg" role="tablist" aria-label="权限与审计视图切换">
@@ -3098,16 +3107,23 @@ axios@1.7.7</textarea></label>
           <span id="tp-an-status" class="inline-status" role="status"></span>
         </div>
         <div id="tp-an-result-box" class="tp-onboard-result-box" hidden>
-          <div class="tp-paths-head">
-            <div>
+          <div class="tp-paths-head tp-an-result-head">
+            <div class="tp-an-result-title-row">
               <strong id="tp-an-result-title">已生成节点接入凭证</strong>
               <small id="tp-an-token-label">JOIN_TOKEN: —</small>
             </div>
-            <div class="row-actions">
+            <div class="row-actions tp-an-action-bar">
               <button id="tp-an-dl-docker-btn" type="button" class="primary-button">🐳 下载 Docker 包 (.zip)</button>
               <button id="tp-an-dl-linux-btn" type="button" class="secondary-button">🐧 下载 Linux 绿色包 (.zip)</button>
               <button id="tp-an-dl-win-btn" type="button" class="secondary-button">⊞ 下载 Windows 绿色包 (.zip)</button>
               <button id="tp-an-copy-cmd-btn" type="button" class="secondary-button">⎘ 复制启动命令</button>
+            </div>
+            <div id="tp-an-docker-os-row" class="tp-an-docker-os-row">
+              <span class="tp-an-docker-os-lbl">复制命令目标主机：</span>
+              <div class="tp-segmented-tabs tp-an-docker-os-seg" role="tablist" aria-label="Docker 启动命令目标系统">
+                <button id="tp-an-docker-os-linux" type="button" class="tp-seg-tab active">Linux Bash</button>
+                <button id="tp-an-docker-os-win" type="button" class="tp-seg-tab">Windows PowerShell</button>
+              </div>
             </div>
           </div>
           <pre id="tp-an-cmd-preview" class="log-view"></pre>
@@ -3305,7 +3321,7 @@ axios@1.7.7</textarea></label>
       </div>
       <div class="tp-user-modal-body">
         <div class="tp-es-status-bar">
-          <span>状态: <strong id="tp-es-env-name-lbl">default-env</strong></span>
+          <span>环境: <strong id="tp-es-env-name-lbl">default-env</strong></span>
           <span>工作目录（可选）: <strong id="tp-es-cwd-lbl">默认虚拟环境目录</strong></span>
           <span>状态: <strong class="tp-text-green">已连接</strong></span>
         </div>
@@ -3684,32 +3700,43 @@ axios@1.7.7</textarea></label>
   <div id="tp-log-drawer-backdrop" class="tp-drawer-backdrop" hidden>
     <aside id="tp-log-drawer" class="tp-log-drawer" aria-label="任务运行终端日志">
       <div class="tp-log-drawer-head">
-        <div>
-          <h3 id="tp-log-drawer-title">🖥 任务运行终端日志</h3>
-          <p id="tp-log-drawer-meta" class="tp-log-drawer-sub">正在加载最新执行记录…</p>
-          <p class="tp-log-drawer-sub">任务时间按主控时区显示；下方日志保留程序原文，不转换正文里的时间戳。</p>
-        </div>
-        <div class="row-actions">
-          <input id="tp-log-filter-q" type="search" placeholder="搜索日志关键字…" aria-label="日志关键词搜索">
-          <select id="tp-log-level-filter" aria-label="日志级别过滤">
-            <option value="">全部级别</option>
-            <option value="INFO">INFO</option>
-            <option value="ERROR">ERROR / WARN</option>
-          </select>
-          <label class="tp-chk-row"><input id="tp-log-auto-poll" type="checkbox"><span>实时刷新</span></label>
-          <button id="tp-log-stream-stdout" type="button" class="tp-term-tab active">STDOUT</button>
-          <button id="tp-log-stream-stderr" type="button" class="tp-term-tab">STDERR</button>
-          <button id="tp-log-stream-event" type="button" class="tp-term-tab">EVENT</button>
-          <button id="tp-log-drawer-refresh" type="button" class="tp-term-btn">↻ 刷新</button>
-          <button id="tp-log-drawer-copy" type="button" class="tp-term-btn">⎘ 复制</button>
-          <button id="tp-log-drawer-jump" type="button" class="tp-term-btn">完整详情 ↗</button>
+        <div class="tp-log-drawer-title-row">
+          <div class="tp-log-drawer-title-copy">
+            <h3 id="tp-log-drawer-title">🖥 任务运行终端日志</h3>
+            <p id="tp-log-drawer-meta" class="tp-log-drawer-sub">正在加载最新执行记录…</p>
+            <p class="tp-log-drawer-sub tp-log-drawer-tz-hint">任务时间按主控时区显示；下方日志保留程序原文，不转换正文里的时间戳。</p>
+          </div>
           <button id="tp-log-drawer-close" type="button" class="tp-modal-close" aria-label="关闭日志抽屉">×</button>
+        </div>
+        <div class="tp-log-drawer-toolbar">
+          <div class="tp-log-stream-seg" role="tablist" aria-label="日志流切换">
+            <button id="tp-log-stream-stdout" type="button" class="tp-term-tab active">STDOUT</button>
+            <button id="tp-log-stream-stderr" type="button" class="tp-term-tab">STDERR</button>
+            <button id="tp-log-stream-event" type="button" class="tp-term-tab">EVENT</button>
+          </div>
+          <div class="tp-log-filter-group">
+            <input id="tp-log-filter-q" type="search" placeholder="搜索日志关键字…" aria-label="日志关键词搜索">
+            <select id="tp-log-level-filter" aria-label="日志级别过滤">
+              <option value="">全部级别</option>
+              <option value="INFO">INFO</option>
+              <option value="ERROR">ERROR / WARN</option>
+            </select>
+            <label class="tp-chk-row tp-log-poll-toggle"><input id="tp-log-auto-poll" type="checkbox"><span>实时刷新</span></label>
+          </div>
+          <div class="tp-log-action-group">
+            <button id="tp-log-drawer-refresh" type="button" class="tp-term-btn" aria-label="刷新日志">↻ 刷新</button>
+            <button id="tp-log-drawer-copy" type="button" class="tp-term-btn" aria-label="复制日志">⎘ 复制</button>
+            <button id="tp-log-drawer-jump" type="button" class="tp-term-btn">完整详情 ↗</button>
+          </div>
         </div>
       </div>
       <div id="tp-log-drawer-output" class="tp-log-terminal" role="log" aria-live="polite"></div>
       <div class="tp-log-drawer-foot">
         <span id="tp-log-drawer-count" class="tp-log-drawer-sub"></span>
-        <button id="tp-log-drawer-more" type="button" class="tp-term-btn" hidden>⬇ 加载更多日志</button>
+        <div class="tp-log-foot-actions">
+          <button id="tp-log-scroll-bottom-btn" type="button" class="tp-term-btn" hidden>↓ 回到底部</button>
+          <button id="tp-log-drawer-more" type="button" class="tp-term-btn" hidden>⬇ 加载更多日志</button>
+        </div>
       </div>
     </aside>
   </div>

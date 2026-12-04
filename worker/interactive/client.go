@@ -151,9 +151,30 @@ func (c *Client) Run(ctx context.Context, req workerexec.Request) (workerexec.Re
 				started = true
 				result.Pid = int(s.PID)
 				if req.OnStarted != nil {
+					if canceled || ctx.Err() != nil {
+						if !canceled {
+							ctxDone = nil
+							canceled = true
+							if send(KindCancel, CancelFrame{RequestID: id}) != nil {
+								return result, ErrDeliveryFailed
+							}
+						}
+						continue
+					}
 					callbackErr = req.OnStarted(int(s.PID))
 				}
 				if callbackErr != nil {
+					if ctx.Err() != nil {
+						callbackErr = nil
+						if !canceled {
+							ctxDone = nil
+							canceled = true
+							if send(KindCancel, CancelFrame{RequestID: id}) != nil {
+								return result, ErrDeliveryFailed
+							}
+						}
+						continue
+					}
 					callbackErr = workerexec.ErrStartedCallback
 					if send(KindCancel, CancelFrame{RequestID: id}) != nil {
 						return result, ErrDeliveryFailed
@@ -173,11 +194,31 @@ func (c *Client) Run(ctx context.Context, req workerexec.Request) (workerexec.Re
 					return result, ErrFrameBudget
 				}
 				if req.OnOutput != nil && callbackErr == nil {
+					if canceled || ctx.Err() != nil {
+						if !canceled {
+							ctxDone = nil
+							canceled = true
+							if send(KindCancel, CancelFrame{RequestID: id}) != nil {
+								return result, ErrDeliveryFailed
+							}
+						}
+						continue
+					}
 					stream := workerexec.OutputStdout
 					if chunk.Stream == "STDERR" {
 						stream = workerexec.OutputStderr
 					}
 					if req.OnOutput(ctx, stream, chunk.Data) != nil {
+						if ctx.Err() != nil {
+							if !canceled {
+								ctxDone = nil
+								canceled = true
+								if send(KindCancel, CancelFrame{RequestID: id}) != nil {
+									return result, ErrDeliveryFailed
+								}
+							}
+							continue
+						}
 						callbackErr = workerexec.ErrOutputCallback
 						if send(KindCancel, CancelFrame{RequestID: id}) != nil {
 							return result, ErrDeliveryFailed
@@ -198,7 +239,7 @@ func (c *Client) Run(ctx context.Context, req workerexec.Request) (workerexec.Re
 					}
 					*dest = append(*dest, chunk.Data...)
 				}
-				if callbackErr == nil {
+				if callbackErr == nil && !canceled {
 					if send(KindDeliveryAck, DeliveryAckFrame{RequestID: id, Kind: KindChunk, Seq: seq}) != nil {
 						return result, ErrDeliveryFailed
 					}

@@ -170,6 +170,9 @@ class RunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     template_id: str
     worker_id: str
+    node_strategy: Literal[
+        "", "PINNED", "SPECIFIC", "AUTO", "ROUND_ROBIN", "LEAST_LOADED", "LINUX_POOL", "WINDOWS_POOL", "MASTER"
+    ] | None = None
 
 
 class DeploymentRequest(BaseModel):
@@ -2363,6 +2366,8 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     @app.post("/api/v1/runs", status_code=201)
     def create(body: RunRequest, idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=128), p: Credential = Depends(operator)):
         _enforce_template_project_scope(p, body.template_id)
+        if body.node_strategy:
+            return service.create_run(p.actor_id, body.template_id, body.worker_id, idempotency_key, node_strategy=body.node_strategy)
         return service.create_run(p.actor_id, body.template_id, body.worker_id, idempotency_key)
 
     @app.get("/api/v1/runs/{run_id}")
@@ -3073,20 +3078,40 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     def ui_redesign_css(request: Request):
         return _serve_spiderpro_asset(request, "redesign.css", "text/css")
 
+    def _enforce_run_project_scope(p: Credential, run_id: str, *, allow_missing: bool = True) -> None:
+        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
+        if eff_tp == "admin" or not p.allowed_projects or "*" in p.allowed_projects:
+            return
+        scope_getter = getattr(service, "get_run_project_scope", None)
+        if callable(scope_getter):
+            try:
+                proj_id = scope_getter(run_id)
+            except ManagementError:
+                if not allow_missing:
+                    raise
+                proj_id = None
+            if proj_id is None:
+                return
+            if isinstance(proj_id, str):
+                if proj_id:
+                    _check_project_scope(p, proj_id)
+                return
+        getter = getattr(service, "get_run", None)
+        if callable(getter):
+            try:
+                r_obj = getter(run_id)
+            except ManagementError:
+                if not allow_missing:
+                    raise
+                r_obj = None
+            if isinstance(r_obj, dict):
+                proj_id = str(r_obj.get("project_version_id") or "").split("@", 1)[0]
+                if proj_id:
+                    _check_project_scope(p, proj_id)
+
     @app.post("/api/v1/runs/{run_id}/cancel", status_code=202)
     def cancel(run_id: str, p: Credential = Depends(operator)):
-        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
-        if eff_tp != "admin" and p.allowed_projects and "*" not in p.allowed_projects:
-            getter = getattr(service, "get_run", None)
-            if callable(getter):
-                try:
-                    r_obj = getter(run_id)
-                except ManagementError:
-                    r_obj = None
-                if isinstance(r_obj, dict):
-                    proj_id = str(r_obj.get("project_version_id") or "").split("@", 1)[0]
-                    if proj_id:
-                        _check_project_scope(p, proj_id)
+        _enforce_run_project_scope(p, run_id, allow_missing=True)
         return service.cancel_run(p.actor_id, run_id)
 
     @app.get("/api/v1/runs/{run_id}/logs")
@@ -3096,33 +3121,14 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
              tail: bool = Query(default=False),
              before: int | None = Query(default=None, ge=0, le=2**63-1),
              p: Credential = Depends(principal)):
-        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
-        if eff_tp != "admin" and p.allowed_projects and "*" not in p.allowed_projects:
-            getter = getattr(service, "get_run", None)
-            if callable(getter):
-                try:
-                    r_obj = getter(run_id)
-                except ManagementError:
-                    r_obj = None
-                if isinstance(r_obj, dict):
-                    proj_id = str(r_obj.get("project_version_id") or "").split("@", 1)[0]
-                    if proj_id:
-                        _check_project_scope(p, proj_id)
+        _enforce_run_project_scope(p, run_id, allow_missing=True)
         if tail or before is not None:
             return service.logs(run_id, attempt_id, stream, after, limit, tail=tail, before=before)
         return service.logs(run_id, attempt_id, stream, after, limit)
 
     @app.get("/api/v1/runs/{run_id}/logs/download")
     def download_run_logs(run_id: str, p: Credential = Depends(principal)):
-        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
-        if eff_tp != "admin" and p.allowed_projects and "*" not in p.allowed_projects:
-            getter = getattr(service, "get_run", None)
-            if callable(getter):
-                r_obj = getter(run_id)
-                if isinstance(r_obj, dict):
-                    proj_id = str(r_obj.get("project_version_id") or "").split("@", 1)[0]
-                    if proj_id:
-                        _check_project_scope(p, proj_id)
+        _enforce_run_project_scope(p, run_id, allow_missing=False)
         return service.export_run_logs_text(run_id)
 
     return app

@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
+	"time"
 
 	v2 "crawler-platform/contracts/gen/agent/v2"
 	"crawler-platform/contracts/worker/project"
@@ -91,45 +93,75 @@ func uniqueMapJSON(raw []byte) bool {
 	return err == nil && end == json.Delim('}') && dec.Decode(new(any)) == io.EOF
 }
 
-func writeProjectVersions(ctx context.Context, path, versionID, archiveDigest string) (bool, error) {
-	if err := validateMapPath(path); err != nil {
-		return false, err
+func splitCanonicalProjectVersionKey(versionID, digest string) (string, bool) {
+	projID, suffix, ok := strings.Cut(versionID, "@")
+	if !ok || !projectIDPattern.MatchString(projID) || suffix != digest || !projectDigestPattern.MatchString(digest) {
+		return "", false
 	}
-	if !mappedVersionID.MatchString(versionID) || !projectDigestPattern.MatchString(archiveDigest) {
-		return false, errors.New("WORKER_PROJECT_MAP_INVALID")
+	return projID, true
+}
+
+func compactVersionMap(versions map[string]string, projectRoot, protectVersionID string, keepPerProject int) int {
+	if keepPerProject < 1 {
+		keepPerProject = defaultProjectKeepPerProject
 	}
-	if err := ctx.Err(); err != nil {
-		return false, err
+	type entry struct {
+		versionID string
+		digest    string
+		protected bool
+		onDisk    bool
+		modTime   time.Time
 	}
-	lockPath := path + ".lock"
-	fd, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return false, errors.New("WORKER_PROJECT_MAP_BUSY")
-	}
-	_ = fd.Close()
-	defer os.Remove(lockPath)
-	versions, err := ReadProjectVersions(path)
-	if err != nil {
-		return false, err
-	}
-	if old, ok := versions[versionID]; ok {
-		if old != archiveDigest {
-			return false, errors.New("WORKER_PROJECT_MAP_CONFLICT")
+	byProject := map[string][]entry{}
+	for id, dig := range versions {
+		projID, ok := splitCanonicalProjectVersionKey(id, dig)
+		if !ok {
+			continue
 		}
-		return false, nil
+		e := entry{
+			versionID: id,
+			digest:    dig,
+			protected: id == protectVersionID,
+		}
+		if projectRoot != "" {
+			if info, err := os.Lstat(filepath.Join(projectRoot, "versions", dig)); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+				e.onDisk = true
+				e.modTime = info.ModTime()
+			}
+		}
+		byProject[projID] = append(byProject[projID], e)
 	}
-	if len(versions) >= 1024 {
-		return false, errors.New("WORKER_PROJECT_MAP_QUOTA")
+	removed := 0
+	for _, items := range byProject {
+		if len(items) <= keepPerProject {
+			continue
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].protected != items[j].protected {
+				return items[i].protected
+			}
+			if projectRoot != "" && items[i].onDisk != items[j].onDisk {
+				return items[i].onDisk
+			}
+			if !items[i].modTime.Equal(items[j].modTime) {
+				return items[i].modTime.After(items[j].modTime)
+			}
+			return items[i].versionID > items[j].versionID
+		})
+		for _, drop := range items[keepPerProject:] {
+			delete(versions, drop.versionID)
+			removed++
+		}
 	}
-	versions[versionID] = archiveDigest
-	body, err := json.Marshal(versions)
-	if err != nil {
-		return false, errors.New("WORKER_PROJECT_MAP_INVALID")
-	}
+	return removed
+}
+
+func persistProjectVersionsLocked(path string, versions map[string]string) error {
+	body := sortedMapJSON(versions)
 	parent := filepath.Dir(path)
 	tmp, err := os.CreateTemp(parent, ".project-versions-*.tmp")
 	if err != nil {
-		return false, errors.New("WORKER_PROJECT_MAP_WRITE_FAILED")
+		return errors.New("WORKER_PROJECT_MAP_WRITE_FAILED")
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
@@ -143,16 +175,84 @@ func writeProjectVersions(ctx context.Context, path, versionID, archiveDigest st
 		err = closeErr
 	}
 	if err != nil {
-		return false, errors.New("WORKER_PROJECT_MAP_WRITE_FAILED")
+		return errors.New("WORKER_PROJECT_MAP_WRITE_FAILED")
 	}
 	if err = replaceProjectVersions(tmpName, path); err != nil {
-		return false, errors.New("WORKER_PROJECT_MAP_WRITE_FAILED")
+		return errors.New("WORKER_PROJECT_MAP_WRITE_FAILED")
 	}
-	err = syncProjectVersionsDir(parent)
+	if err = syncProjectVersionsDir(parent); err != nil {
+		return errors.New("WORKER_PROJECT_MAP_WRITE_FAILED")
+	}
+	return nil
+}
+
+func writeProjectVersions(ctx context.Context, path, versionID, archiveDigest string) (bool, error) {
+	return writeProjectVersionsWithRetain(ctx, path, "", versionID, archiveDigest, defaultProjectKeepPerProject)
+}
+
+func writeProjectVersionsWithRetain(ctx context.Context, path, projectRoot, versionID, archiveDigest string, keepPerProject int) (bool, error) {
+	if err := validateMapPath(path); err != nil {
+		return false, err
+	}
+	if !mappedVersionID.MatchString(versionID) || !projectDigestPattern.MatchString(archiveDigest) {
+		return false, errors.New("WORKER_PROJECT_MAP_INVALID")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	lockPath := path + ".lock"
+	if err := acquireProjectLock(lockPath, "WORKER_PROJECT_MAP_BUSY", "WORKER_PROJECT_MAP_WRITE_FAILED"); err != nil {
+		return false, err
+	}
+	defer os.Remove(lockPath)
+	versions, err := ReadProjectVersions(path)
 	if err != nil {
-		return false, errors.New("WORKER_PROJECT_MAP_WRITE_FAILED")
+		return false, err
+	}
+	if old, ok := versions[versionID]; ok {
+		if old != archiveDigest {
+			return false, errors.New("WORKER_PROJECT_MAP_CONFLICT")
+		}
+		return false, nil
+	}
+	versions[versionID] = archiveDigest
+	compactVersionMap(versions, projectRoot, versionID, keepPerProject)
+	if len(versions) > 1024 {
+		return false, errors.New("WORKER_PROJECT_MAP_QUOTA")
+	}
+	if err := persistProjectVersionsLocked(path, versions); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+func compactProjectVersionsFile(ctx context.Context, path, projectRoot string, keepPerProject int) (int, error) {
+	if err := validateMapPath(path); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return 0, nil
+	}
+	lockPath := path + ".lock"
+	if err := acquireProjectLock(lockPath, "WORKER_PROJECT_MAP_BUSY", "WORKER_PROJECT_MAP_WRITE_FAILED"); err != nil {
+		return 0, err
+	}
+	defer os.Remove(lockPath)
+	versions, err := ReadProjectVersions(path)
+	if err != nil {
+		return 0, err
+	}
+	removed := compactVersionMap(versions, projectRoot, "", keepPerProject)
+	if removed == 0 {
+		return 0, nil
+	}
+	if err := persistProjectVersionsLocked(path, versions); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 // NewMappedProjectPreparer reloads the map for every offer, allowing a running
