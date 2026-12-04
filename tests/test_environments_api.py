@@ -602,15 +602,32 @@ class EnvironmentAPITests(unittest.TestCase):
         self.assertIn("resolve_worker_dirs", daemon_src)
         self.assertNotIn("C:/CrawlerWorker/envs", daemon_src)
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        # Real packages put their credential in .env, not in generated/executable source.
+        self.assertNotIn("tpjoin_test_012345678901234567890123", daemon_src)
+        with patch.dict(os.environ, {}, clear=False), tempfile.TemporaryDirectory() as tmp_dir:
+            for name in ("WORKER_ID", "JOIN_TOKEN", "INSTALL_DIR", "MANAGED_ENVS_DIR", "PROJECTS_DIR", "RUNS_DIR"):
+                os.environ.pop(name, None)
             bundle_dir = Path(tmp_dir) / "SpiderWorkerPort"
             bundle_dir.mkdir(parents=True)
-            (bundle_dir / ".env").write_text("WORKER_ID=win-auto-1\n", encoding="utf-8")
+            env_file = bundle_dir / ".env"
+            env_file.write_text("WORKER_ID=win-auto-1\n", encoding="utf-8")
             daemon_file = bundle_dir / "worker_daemon.py"
             daemon_file.write_text(daemon_src, encoding="utf-8")
-            ns: dict[str, object] = {"__name__": "__not_main__", "__file__": str(daemon_file)}
-            exec(compile(daemon_src, str(daemon_file), "exec"), ns)
-            inst_dir, envs_dir, proj_dir = ns["resolve_worker_dirs"]()
+            def read_daemon():
+                result = {"__name__": "__not_main__", "__file__": str(daemon_file)}
+                exec(compile(daemon_src, str(daemon_file), "exec"), result)
+                return result
+            with self.assertRaisesRegex(RuntimeError, "JOIN_TOKEN missing"):
+                read_daemon()
+            env_file.write_text("WORKER_ID=win-auto-1\nJOIN_TOKEN=fixture-from-private-env\n", encoding="utf-8")
+            ns = read_daemon()
+            self.assertEqual(ns["JOIN_TOKEN"], "fixture-from-private-env")
+            os.environ["JOIN_TOKEN"] = "explicit-fixture-override"
+            self.assertEqual(read_daemon()["JOIN_TOKEN"], "explicit-fixture-override")
+            # Exercise native auto-discovery, even when the outer test suite itself runs in Docker.
+            original_isfile = os.path.isfile
+            with patch("os.path.isfile", side_effect=lambda path: False if path == "/.dockerenv" else original_isfile(path)):
+                inst_dir, envs_dir, proj_dir = ns["resolve_worker_dirs"]()
             self.assertEqual(Path(inst_dir).resolve(), bundle_dir.resolve())
             self.assertEqual(Path(envs_dir).resolve(), (bundle_dir / "envs").resolve())
             self.assertEqual(Path(proj_dir).resolve(), (bundle_dir / "projects").resolve())

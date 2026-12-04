@@ -25,7 +25,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from .service import IDENTIFIER, ManagementError, ManagementService
-from .service import TASKPYRO_ALLOWED_PATHS
+from .service import TASKPYRO_ALLOWED_PATHS, SESSION_SHORT_SECONDS, SESSION_REMEMBER_SECONDS
 from .projects import MAX_UPLOAD_BYTES, PROJECT_ID, SHA256
 
 logger = logging.getLogger("crawler_management.api")
@@ -604,6 +604,9 @@ class TaskPyroUserLoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     username: str
     password: str
+    # Browsers send cookie_only; legacy API consumers may still request their short-lived bearer.
+    cookie_only: bool = False
+    remember_me: bool = False
 
 
 class TaskPyroChangePasswordRequest(BaseModel):
@@ -805,6 +808,19 @@ class LogCleanupRequest(BaseModel):
     target_task: str = Field(default="", max_length=128)
 
 
+class MetricSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["run", "project", "worker", "hour"]
+    keys: list[str] = Field(min_length=1, max_length=100)
+    project_id: str | None = Field(default=None, max_length=64)
+    worker_id: str | None = Field(default=None, max_length=128)
+
+
+class MetricDeletion(MetricSelection):
+    expected_digest: str = Field(pattern="^[0-9a-f]{64}$")
+    expected_count: int = Field(ge=1, le=10000)
+
+
 class AIProviderConfigRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     provider: Literal["deepseek", "custom"]
@@ -847,6 +863,7 @@ class SmtpEmailConfigRequest(BaseModel):
     smtp_port: int = 465
     smtp_user: str = ""
     smtp_password: str = ""
+    clear_password: bool = False
     from_email: str = ""
     to_emails: str = ""
     use_tls: bool = True
@@ -858,6 +875,7 @@ class SmtpEmailTestRequest(BaseModel):
     smtp_port: int = Field(default=0, ge=0, le=65535)
     smtp_user: str = ""
     smtp_password: str = ""
+    clear_password: bool = False
     from_email: str = ""
     to_emails: str = ""
     use_tls: bool | None = None
@@ -1005,6 +1023,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             def _patrol_worker():
                 if delay > 0 and stop_ev.wait(delay):
                     return
+                last_patrol = None
                 while not stop_ev.is_set():
                     interval = 30
                     enabled = True
@@ -1016,8 +1035,10 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                     except Exception:
                         logger.warning("PATROL_CONFIG_READ_FAILED", exc_info=True)
                     if not stop_ev.is_set():
-                        bucket = int(time.time() // max(10, interval))
-                        if enabled:
+                        now_mono = time.monotonic()
+                        if enabled and (last_patrol is None or now_mono - last_patrol >= interval):
+                            bucket = int(time.time() // interval)
+                            last_patrol = now_mono
                             try:
                                 service.execute_unattended_patrol(
                                     "patrol-daemon",
@@ -1027,8 +1048,9 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                             except Exception:
                                 logger.warning("PATROL_DAEMON_TICK_FAILED", exc_info=True)
                         else:
-                            # Keep core cron scheduling, expired-run reconciliation, and 24h
-                            # deployment grant renewal running even when alert notifications are paused.
+                            # Alert/patrol policy may be paused or hourly. Neither
+                            # should delay cron dispatch for the intervening hour.
+                            bucket = int(time.time() // 10)
                             try:
                                 service.run_automation_tick(
                                     "patrol-daemon",
@@ -1037,7 +1059,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                                 )
                             except Exception:
                                 logger.warning("CORE_AUTOMATION_TICK_FAILED", exc_info=True)
-                    if stop_ev.wait(interval):
+                    if stop_ev.wait(10):
                         break
 
             th = threading.Thread(
@@ -1277,7 +1299,8 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                 raise ManagementError("MANAGEMENT_LOGIN_RATE_LIMITED", 429)
             _login_failures[rate_key] = recent
         try:
-            res = service.login_platform_user(body.username, body.password)
+            ttl = SESSION_REMEMBER_SECONDS if body.remember_me else SESSION_SHORT_SECONDS
+            res = service.login_platform_user(body.username, body.password, ttl_seconds=ttl)
         except ManagementError:
             with _login_rate_lock:
                 recent = [t for t in _login_failures.get(rate_key, ()) if now_m - t < _LOGIN_WINDOW_SEC]
@@ -1288,10 +1311,13 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             raise
         with _login_rate_lock:
             _login_failures.pop(rate_key, None)
+        browser = body.cookie_only or body.remember_me
         response.set_cookie(
-            "tp_session", res["access_token"],
-            httponly=True, samesite="lax", secure=_is_https_request(request), path="/", max_age=43200,
+            "tp_session", res["access_token"], httponly=True, samesite="lax", secure=True, path="/",
+            max_age=(ttl if body.remember_me or not browser else None),
         )
+        if browser:
+            return {"user": res["user"], "remembered": body.remember_me, "expires_in": ttl}
         return res
 
     @app.get("/api/v1/users")
@@ -1344,7 +1370,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         res = service.logout_session_token(p.actor_id, p.token_sha256)
         response.set_cookie(
             "tp_session", "logged_out",
-            httponly=True, samesite="lax", secure=_is_https_request(request), path="/", max_age=86400,
+            httponly=True, samesite="lax", secure=True, path="/", max_age=SESSION_REMEMBER_SECONDS,
         )
         return res
 
@@ -1810,7 +1836,8 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         return service.save_smtp_email_config(
             p.actor_id, body.enabled, body.smtp_host, body.smtp_port,
-            body.smtp_user, body.smtp_password, body.from_email, body.to_emails, body.use_tls, key=idempotency_key,
+            body.smtp_user, body.smtp_password, body.from_email, body.to_emails, body.use_tls,
+            clear_password=body.clear_password, key=idempotency_key,
         )
 
     @app.post("/api/v1/settings/email/test")
@@ -1819,23 +1846,20 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         saved = service.get_smtp_email_config()
         raw_saved = service._get_raw_smtp_config() if hasattr(service, "_get_raw_smtp_config") else None
         merged = dict(raw_saved or saved or {})
-        if body.smtp_host.strip():
-            merged["smtp_host"] = body.smtp_host.strip()
+        # Omitted fields request a test of the saved configuration. An explicitly blank
+        # recipient, sender, account or host is a draft edit, not a request to restore it.
+        for field in ("smtp_host", "smtp_user", "from_email", "to_emails"):
+            if field in body.model_fields_set:
+                merged[field] = getattr(body, field).strip()
         if body.smtp_port > 0:
             merged["smtp_port"] = int(body.smtp_port)
-        if body.smtp_user.strip():
-            merged["smtp_user"] = body.smtp_user.strip()
-        if body.from_email.strip():
-            merged["from_email"] = body.from_email.strip()
-        if body.to_emails.strip():
-            merged["to_emails"] = body.to_emails.strip()
         if body.use_tls is not None:
             merged["use_tls"] = bool(body.use_tls)
         host = str(merged.get("smtp_host") or "").strip()
         port = int(merged.get("smtp_port") or 465)
         if not host:
             raise ManagementError("MANAGEMENT_SMTP_HOST_REQUIRED")
-        merged["smtp_password"] = ManagementService.resolve_smtp_password(raw_saved, merged, body.smtp_password)
+        merged["smtp_password"] = "" if body.clear_password else ManagementService.resolve_smtp_password(raw_saved, merged, body.smtp_password)
         if merged.get("from_email") and merged.get("to_emails") and hasattr(service, "_deliver_smtp_email"):
             res = service._deliver_smtp_email(
                 merged,
@@ -2391,12 +2415,42 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         _check_env_scope(p, profile_id)
         return service.probe_runtime_profile(p.actor_id, profile_id, idempotency_key, template_id=body.template_id)
 
+    @app.get("/api/v1/dashboard/activity")
+    def dashboard_activity(p: Credential = Depends(principal)):
+        scope = None if p.tp_role == "admin" or not p.allowed_projects or "*" in p.allowed_projects else tuple(p.allowed_projects)
+        return service.dashboard_activity(project_scope=scope)
+
+    def metric_project_scope(p):
+        if p.tp_role == 'admin' or not p.allowed_projects or '*' in p.allowed_projects:
+            return None
+        return list(p.allowed_projects)
+
+    def metric_operator(p: Credential = Depends(operator)):
+        if p.tp_role != 'admin' and '/metrics' not in p.allowed_paths and '*' not in p.allowed_paths:
+            raise ManagementError('MANAGEMENT_FORBIDDEN', 403)
+        return p
+
+    @app.post("/api/v1/metrics/deletions/preview")
+    def preview_metric_delete(body: MetricSelection, p: Credential = Depends(metric_operator)):
+        from .metric_deletions import remove_metrics
+        return remove_metrics(service, p.actor_id, allowed_projects=metric_project_scope(p), **body.model_dump())
+
+    @app.post("/api/v1/metrics/deletions/confirm")
+    def confirm_metric_delete(body: MetricDeletion, request: Request, p: Credential = Depends(metric_operator),
+                              key: str = Header(alias="Idempotency-Key", min_length=1, max_length=128)):
+        from .metric_deletions import remove_metrics
+        if len(request.headers.getlist("idempotency-key")) != 1:
+            raise ManagementError("MANAGEMENT_REQUEST_INVALID")
+        return remove_metrics(service, p.actor_id, allowed_projects=metric_project_scope(p), idempotency_key=key, **body.model_dump())
+
     @app.get("/api/v1/metrics")
     def metrics_summary(limit: int = Query(default=50, ge=1, le=100),
                         project_id: str | None = Query(default=None, max_length=64),
                         worker_id: str | None = Query(default=None, max_length=128),
                         p: Credential = Depends(principal)):
-        return service.get_metrics(limit, project_id=project_id, worker_id=worker_id)
+        if project_id: _check_project_scope(p, project_id)
+        scope = metric_project_scope(p)
+        return service.get_metrics(limit, project_id=project_id, worker_id=worker_id, **({'allowed_projects': scope} if scope is not None else {}))
 
     @app.get("/api/v1/alerts")
     def alerts_list(limit: int = Query(default=50, ge=1, le=100), p: Credential = Depends(principal)):

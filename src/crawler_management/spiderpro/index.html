@@ -161,33 +161,19 @@
                   <span class="sp-tile-kicker">分布式集群状态</span>
                   <h3>实时集群脉搏</h3>
                 </div>
-                <span id="sp-pulse-status-pill" class="sp-status-chip is-ok"><i aria-hidden="true"></i>运行正常</span>
+                <span id="sp-pulse-status-pill" class="sp-status-chip"><i aria-hidden="true"></i>等待节点状态</span>
               </div>
               <div class="sp-hero-metric-line">
-                <strong id="tp-sysov-24h-runs" class="sp-hero-num">0</strong>
+                <strong id="tp-sysov-24h-runs" class="sp-hero-num">—</strong>
                 <span class="sp-hero-unit">次/24h</span>
                 <span class="sp-hero-sep">·</span>
-                <strong id="tp-sysov-24h-rate" class="sp-hero-rate">0%</strong>
+                <strong id="tp-sysov-24h-rate" class="sp-hero-rate" title="成功运行数占过去24小时创建的所有运行数">—</strong>
                 <span class="sp-hero-sub-meta">成功 <span id="tp-sysov-24h-succ">0</span> · 活跃任务 <span id="tp-sysov-active-tasks">0</span> / <span id="tp-sysov-total-tasks">0</span></span>
               </div>
-              <div class="sp-pulse-stage" aria-hidden="true">
-                <svg id="sp-hero-pulse-svg" class="sp-pulse-svg" viewBox="0 0 460 92" fill="none">
-                  <defs>
-                    <linearGradient id="spPulseGrad" x1="0" y1="0" x2="460" y2="0" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stop-color="#38bdf8"/>
-                      <stop offset="50%" stop-color="#34d399"/>
-                      <stop offset="100%" stop-color="#818cf8"/>
-                    </linearGradient>
-                    <linearGradient id="spPulseFill" x1="0" y1="10" x2="0" y2="92" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
-                      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
-                    </linearGradient>
-                  </defs>
-                  <path class="sp-pulse-ribbon" d="M0 68 C45 48, 82 28, 125 46 C175 68, 210 22, 265 36 C320 50, 375 18, 460 32 L460 92 L0 92 Z" fill="url(#spPulseFill)"/>
-                  <path class="sp-pulse-wave" d="M0 68 C45 48, 82 28, 125 46 C175 68, 210 22, 265 36 C320 50, 375 18, 460 32" stroke="url(#spPulseGrad)" stroke-width="2.2" stroke-linecap="round"/>
-                  <path class="sp-pulse-ecg" d="M4 54 L58 54 L68 44 L76 64 L85 20 L95 76 L104 48 L114 54 L178 54 L188 45 L196 63 L205 18 L215 78 L224 48 L234 54 L298 54 L308 45 L316 63 L325 22 L335 74 L344 48 L354 54 L418 54 L428 46 L436 62 L444 26 L454 54" stroke="url(#spPulseGrad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-              </div>
+              <div id="sp-pulse-series" class="sp-real-pulse" role="group" aria-label="过去24小时运行创建次数，每小时一格"></div>
+              <div class="sp-pulse-axis" aria-hidden="true"><span>24 小时前</span><span>12 小时前</span><span>现在</span></div>
+              <div id="sp-pulse-freshness" class="sp-ops-readout">等待首个快照</div>
+              <div id="sp-pulse-detail" class="sp-ops-readout">悬停或键盘聚焦查看实值</div>
               <div class="sp-tile-foot-pills">
                 <div id="sp-hero-node-pills" class="sp-node-pill-group"></div>
                 <span class="sp-meta-chip">在线 <strong id="tp-sysov-nodes-conn">— / —</strong></span>
@@ -199,10 +185,11 @@
               <div class="sp-tile-head">
                 <div>
                   <h3>30天采集活跃热力矩阵</h3>
-                  <p>按日汇总执行频次，点击任意方块查看当日任务详情</p>
+                  <p>按北京时间统计最近 30 个自然日，含今天；悬停、点按或键盘聚焦查看结果。</p>
                 </div>
               </div>
-              <div id="sp-bento-heatmap" class="sp-heatmap-grid" role="grid" aria-label="最近30天采集活跃热力矩阵"></div>
+              <div id="sp-bento-heatmap" class="sp-heatmap-grid" role="group" aria-label="最近30天采集活跃热力矩阵"></div>
+              <div id="sp-heat-detail" class="sp-ops-readout">正在查询</div>
               <div class="sp-heatmap-legend">
                 <span>低</span>
                 <i class="sp-hm-lv0"></i><i class="sp-hm-lv1"></i><i class="sp-hm-lv2"></i><i class="sp-hm-lv3"></i><i class="sp-hm-lv4"></i>
@@ -231,7 +218,7 @@
               <div class="sp-tile-head">
                 <div>
                   <h3>分布式节点 · 实时遥测</h3>
-                  <p>主控与容器节点 CPU / 内存 / 磁盘与运行环境</p>
+                  <p><span id="sp-node-ring-count">等待节点清单</span> · CPU / 内存与运行环境</p>
                 </div>
                 <button id="sp-bento-goto-workers" type="button" class="text-button sp-mini-link">节点集群 ↗</button>
               </div>
@@ -2024,32 +2011,36 @@ axios@1.7.7</textarea></label>
             <div class="panel-head">
               <div>
                 <h3>节点与项目吞吐分布</h3>
-                <p>展示集群节点与各爬虫项目采集条数及字节占比。</p>
+                <p>按当前指标样本显示所有节点和项目；可切换采集条数、字节或运行次数。</p>
               </div>
               <span class="panel-meta" id="metrics-worker-meta">多维对比</span>
             </div>
-            <div id="metrics-worker-chart" class="svg-chart-stage" role="img" aria-label="节点与项目吞吐能量柱状对比图"></div>
+            <div id="metrics-worker-chart" class="sp-throughput-stage" role="group" aria-label="节点与项目吞吐分布"></div>
           </article>
         </div>
         <div class="equal-grid">
         <article class="panel">
           <div class="panel-head"><div><h3>按项目指标汇总</h3><p>来自 PostgreSQL runs 与 stream_records 权威聚合</p></div></div>
-          <div class="table-wrap"><table id="metrics-projects"><thead><tr><th>项目</th><th>Run 总数</th><th>成功</th><th>失败</th><th>取消</th><th>LEASED</th><th>请求成功</th><th>Item 成功</th><th>采集字节</th></tr></thead><tbody></tbody></table></div><div class="pager-bar" id="metrics-projects-pager" hidden></div>
+          <button type="button" class="secondary-button" data-write="true" id="metrics-projects-delete" disabled>删除勾选（0）</button>
+          <div class="table-wrap"><table id="metrics-projects"><thead><tr><th>选择</th><th>项目</th><th>Run 总数</th><th>成功</th><th>失败</th><th>取消</th><th>LEASED</th><th>请求成功</th><th>Item 成功</th><th>采集字节</th><th>操作</th></tr></thead><tbody></tbody></table></div><div class="pager-bar" id="metrics-projects-pager" hidden></div>
         </article>
         <article class="panel">
           <div class="panel-head"><div><h3>按 Worker 节点汇总</h3><p>关联节点在线状态与采集吞吐</p></div></div>
-          <div class="table-wrap"><table id="metrics-workers"><thead><tr><th>Worker</th><th>在线</th><th>Run 总数</th><th>成功</th><th>失败</th><th>取消</th><th>LEASED</th><th>Item 成功</th><th>采集字节</th></tr></thead><tbody></tbody></table></div><div class="pager-bar" id="metrics-workers-pager" hidden></div>
+          <button type="button" class="secondary-button" data-write="true" id="metrics-workers-delete" disabled>删除勾选（0）</button>
+          <div class="table-wrap"><table id="metrics-workers"><thead><tr><th>选择</th><th>Worker</th><th>在线</th><th>Run 总数</th><th>成功</th><th>失败</th><th>取消</th><th>LEASED</th><th>Item 成功</th><th>采集字节</th><th>操作</th></tr></thead><tbody></tbody></table></div><div class="pager-bar" id="metrics-workers-pager" hidden></div>
         </article>
         </div>
         <details class="raw-panel advanced-drawer" open>
           <summary>📋 展开底层时间分桶明细与单次运行采集流水表</summary>
         <article class="panel">
           <div class="panel-head"><div><h3>按小时采集与成功率趋势分桶</h3><p>按 UTC 小时聚合 Run 成功率、请求与 Item 吞吐</p></div></div>
-          <div class="table-wrap"><table id="metrics-hourly"><thead><tr><th>小时分桶 (UTC)</th><th>Run 总数</th><th>成功</th><th>失败</th><th>取消</th><th>请求成功</th><th>Item 成功</th><th>采集字节</th></tr></thead><tbody></tbody></table></div><div class="pager-bar" id="metrics-hourly-pager" hidden></div>
+          <button type="button" class="secondary-button" data-write="true" id="metrics-hourly-delete" disabled>删除勾选（0）</button>
+          <div class="table-wrap"><table id="metrics-hourly"><thead><tr><th>选择</th><th>小时分桶 (UTC)</th><th>Run 总数</th><th>成功</th><th>失败</th><th>取消</th><th>请求成功</th><th>Item 成功</th><th>采集字节</th><th>操作</th></tr></thead><tbody></tbody></table></div><div class="pager-bar" id="metrics-hourly-pager" hidden></div>
         </article>
         <article class="panel">
           <div class="panel-head"><div><h3>近期 Run 采集明细</h3><p>解析 CRAWL-REPORT / CRAWLER-REPORT / CRAWLED 与 EVENT 流记录</p></div></div>
-          <div class="table-wrap"><table id="metrics-runs"><thead><tr><th>Run ID</th><th>项目</th><th>Worker</th><th>状态</th><th>耗时(ms)</th><th>请求(成/败)</th><th>Item(成/败)</th><th>采集字节</th><th>时间</th></tr></thead><tbody></tbody></table></div><div class="pager-bar" id="metrics-runs-pager" hidden></div>
+          <button type="button" class="secondary-button" data-write="true" id="metrics-runs-delete" disabled>删除勾选（0）</button>
+          <div class="table-wrap"><table id="metrics-runs"><thead><tr><th>选择</th><th>Run ID</th><th>项目</th><th>Worker</th><th>状态</th><th>耗时(ms)</th><th>请求(成/败)</th><th>Item(成/败)</th><th>采集字节</th><th>时间</th><th>操作</th></tr></thead><tbody></tbody></table></div><div class="pager-bar" id="metrics-runs-pager" hidden></div>
         </article>
         </details>
       </section>
@@ -2101,7 +2092,7 @@ axios@1.7.7</textarea></label>
                 <label class="tp-chk-row sp-switch-item"><span>任务执行失败 / 异常退出码自动告警</span><input id="tp-alt-on-fail" type="checkbox" class="sp-ios-switch" checked></label>
                 <div class="tp-hour-task-meta sp-switch-item">
                   <label class="tp-chk-row sp-switch-row"><input id="tp-alt-suppress-high-health" type="checkbox" class="sp-ios-switch" checked><span>高健康率局部异常降噪（防偶发超时误报）</span></label>
-                  <label class="sp-inline-num-field"><span>健康率阈值(%)</span><input id="tp-alt-health-thresh" type="number" min="0" max="100" step="0.5" value="95"></label>
+                  <label class="sp-inline-num-field"><span>健康率阈值(%)</span><input id="tp-alt-health-thresh" type="number" min="0" max="100" step="0.5" value="95" placeholder="默认 95"></label>
                 </div>
                 <div class="tp-hour-task-meta sp-switch-item">
                   <label class="tp-chk-row sp-switch-row"><input id="tp-alt-on-rule" type="checkbox" class="sp-ios-switch" checked><span>规则告警（技术异常 / 零数据 / 积压）联动与恢复推送</span></label>
@@ -2422,12 +2413,14 @@ axios@1.7.7</textarea></label>
             <div class="tp-user-modal-body">
               <label class="tp-field-block">
                 <span>用户名</span>
-                <input id="tp-login-username" type="text" placeholder="admin 或已创建的用户名" autocomplete="off">
+                <input id="tp-login-username" name="username" type="text" placeholder="输入平台用户名" autocomplete="username">
               </label>
               <label class="tp-field-block">
                 <span>密码</span>
-                <input id="tp-login-password" type="password" placeholder="*******" autocomplete="current-password">
+                <input id="tp-login-password" name="password" type="password" placeholder="*******" autocomplete="current-password">
               </label>
+              <label class="tp-remember-choice"><input id="tp-login-remember" type="checkbox" checked> 在此设备记住登录 7 天</label>
+              <small>公用设备请取消勾选；此选项不会保存密码。</small>
               <p id="tp-login-status" class="inline-status" role="status"></p>
             </div>
             <div class="tp-modal-foot">
@@ -2906,7 +2899,7 @@ axios@1.7.7</textarea></label>
                   <option value="custom">自定义模型 (OpenAI 兼容)</option>
                 </select></label>
                 <label>API Base URL<input id="tp-aicfg-baseurl" type="url" value="https://api.deepseek.com" placeholder="https://api.example.com/v1"></label>
-                <label>API Key 密钥<input id="tp-aicfg-key" type="password" placeholder="sk-... (保存后自动以 •••••••• 脱敏)"></label>
+                <label>API Key 密钥<input id="tp-aicfg-key" type="password" placeholder="原地址留空保留密钥；更换地址请重输，要删除请点「清除密钥」"></label>
                 <label>模型名称<input id="tp-aicfg-model" type="text" value="deepseek-chat" placeholder="如 deepseek-chat / qwen-plus"></label>
               </div>
               <div class="row-actions tp-row-wrap tp-aicfg-actions-row">
@@ -2959,6 +2952,7 @@ axios@1.7.7</textarea></label>
                   <label>App ID / AgentId<input id="tp-bot-appid" type="text" placeholder="例如 cli_a6xxxxxxxx"></label>
                   <label>App Secret (脱敏保存)<input id="tp-bot-secret" type="password" placeholder="留空保持已保存密钥"></label>
                   <label class="span-2">群回调 / Webhook 地址<input id="tp-bot-webhook" type="url" autocomplete="off" aria-describedby="tp-bot-webhook-help" placeholder="https://…"><small id="tp-bot-webhook-help">清空已配置的地址并保存，即停止向该地址推送；不修改则保留。</small></label>
+                  <label class="tp-chk-row"><input id="tp-bot-secret-clear" type="checkbox">保存时移除已保存的 App Secret</label>
                   <label>绑定对话模型<select id="tp-bot-model">
                     <option value="deepseek">深度求索 DeepSeek</option>
                     <option value="custom">自定义模型 (OpenAI 兼容)</option>
@@ -2982,6 +2976,7 @@ axios@1.7.7</textarea></label>
                   <label>SMTP 端口<input id="tp-smtp-port" type="number" min="1" max="65535" value="465"></label>
                   <label>认证账号 (Username)<input id="tp-smtp-user" type="text" placeholder="例如 alert@company.com"></label>
                   <label>认证密码 / 授权码 (脱敏保存)<input id="tp-smtp-pass" type="password" placeholder="同一服务器、端口、账号及 TLS 设置留空保留密码；变更请重新输入"></label>
+                  <label class="tp-chk-row"><input id="tp-smtp-pass-clear" type="checkbox">保存时移除已保存的 SMTP 密码</label>
                   <label>发件人邮箱 (From)<input id="tp-smtp-from" type="email" placeholder="例如 alert@company.com"></label>
                   <label>收件人邮箱 (多个逗号分隔)<input id="tp-smtp-to" type="text" placeholder="ops@company.com, dev@company.com"></label>
                   <label class="tp-chk-row sp-switch-row"><input id="tp-smtp-tls" type="checkbox" class="sp-ios-switch" checked><span>启用 SSL / STARTTLS</span></label>
@@ -3021,13 +3016,16 @@ axios@1.7.7</textarea></label>
       <p class="tp-modal-subtext">输入您的平台用户名与密码以进入工作台。</p>
       <label class="tp-field-block">
         <span>用户名</span>
-        <input id="tp-fs-username" type="text" placeholder="admin" autocomplete="username">
+        <input id="tp-fs-username" name="username" type="text" placeholder="输入平台用户名" autocomplete="username">
       </label>
       <label class="tp-field-block">
         <span>密码</span>
-        <input id="tp-fs-password" type="password" placeholder="*******" autocomplete="current-password">
+        <input id="tp-fs-password" name="password" type="password" placeholder="*******" autocomplete="current-password">
       </label>
-      <p id="tp-fs-status" class="inline-status" role="status"></p>
+      <label class="tp-remember-choice"><input id="tp-fs-remember" type="checkbox" checked> 在此设备记住登录 7 天</label>
+              <small>公用设备请取消勾选；此选项不会保存密码。</small>
+              <p id="tp-fs-status" class="inline-status" role="status"></p>
+      <button id="tp-fs-retry" type="button" class="secondary-button" hidden>重试已有会话</button>
       <button id="tp-fs-submit" type="button" class="primary-button tp-dark-btn tp-full-btn">登录</button>
       <button id="tp-fs-bridge-admin" type="button" class="text-button tp-full-btn">使用系统托管管理员身份进入 →</button>
     </div>
@@ -3689,6 +3687,7 @@ axios@1.7.7</textarea></label>
         <div>
           <h3 id="tp-log-drawer-title">🖥 任务运行终端日志</h3>
           <p id="tp-log-drawer-meta" class="tp-log-drawer-sub">正在加载最新执行记录…</p>
+          <p class="tp-log-drawer-sub">任务时间按主控时区显示；下方日志保留程序原文，不转换正文里的时间戳。</p>
         </div>
         <div class="row-actions">
           <input id="tp-log-filter-q" type="search" placeholder="搜索日志关键字…" aria-label="日志关键词搜索">

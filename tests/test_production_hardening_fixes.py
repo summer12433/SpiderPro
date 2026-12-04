@@ -296,7 +296,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
         svc.list_runs = lambda limit=80: [
             {"run_id": "11111111-1111-4111-8111-111111111111", "worker_id": "master-node-01", "project_version_id": "shared@" + ("a" * 64), "state": "SUCCEEDED"},
         ]
-        svc._resolve_runs_ownership = lambda runs: ({}, {"11111111-1111-4111-8111-111111111111": "tpl-task-a"})
+        svc._task_card_run_candidates = lambda entries: {"task-a": {"last": svc.list_runs()[0]}}
         svc._latest_entity_map = lambda et: {
             "task-a": {"action": "UPSERT", "payload": {"template_id": "tpl-task-a", "worker_id": "master-node-01", "project_id": "shared", "env_id": "master-node-01-py310", "trigger_kind": "IMMEDIATE"}},
             "task-b": {"action": "UPSERT", "payload": {"template_id": "tpl-task-b", "worker_id": "master-node-01", "project_id": "shared", "env_id": "master-node-01-py310", "trigger_kind": "CRON"}},
@@ -1389,7 +1389,7 @@ class ProductionHardeningFixesTest(unittest.TestCase):
             if et == "task"
             else {}
         )
-        svc._resolve_runs_ownership = lambda runs: ({}, {})
+        svc._task_card_run_candidates = lambda entries: {}
         res = svc.list_taskpyro_tasks()
         self.assertEqual(len(res["tasks"]), 1)
         self.assertEqual(res["tasks"][0]["backfill_command"], "python run.py --no-fresh")

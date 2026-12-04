@@ -2,6 +2,19 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.22] - 2026-12-04
+
+### Monitoring and task execution
+- The overview now polls real run cohorts, with 24 hourly buckets, 30 calendar days in Asia/Shanghai, keyboard-accessible values, and explicit stale or unavailable data. Show all nodes and responsive per-node and per-project throughput distributions.
+- Separate current and historical runs by their durable task ownership. Show process state separately from collection health; cancellations and zero-sample runs no longer imply failure or a fabricated success rate. Bound automatic backfill to eligible, recent incomplete runs.
+- Preserve buffered log tails on worker timeouts and pass the worker timezone to child processes unless the task explicitly overrides it. Update the Worker binary separately to receive these changes.
+
+### Settings, metrics and installation
+- Explicit clearing now persists across reloads for supported secrets and project fields. Blank SMTP test recipients do not restore older recipients; stored SMTP/AI credentials are not reused for a new endpoint.
+- Add optional, revocable seven-day browser sessions without storing passwords. Metrics queries are read-only. Authorized metric deletion uses an expiring signed preview and confirmation; it changes dashboard visibility, not raw stream records or durable acknowledgements.
+- Improve external Worker bootstrap and Quickstart installation validation. Add regression coverage for clean installs, scoped dashboards, native PostgreSQL, scheduler timing and Worker output handling.
+- **Upgrade:** apply migration `0048_metric_projection_deletions.sql` and deploy the matching management API, UI and public proxy. The Worker timezone and timeout fixes require updated Worker binaries.
+
 ## [v1.0.21] - 2026-12-03
 
 Task-card scrolling, notification configuration and trustworthy management-version reporting, plus fixes across the frontend, API, Go Worker and SDK.

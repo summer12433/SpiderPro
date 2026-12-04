@@ -128,8 +128,12 @@ class InMemoryTaskPyroUsersService(ManagementService):
             elif "FROM crawler.platform_session_revocations WHERE token_sha256=%s" in s:
                 self._one = {"1": 1} if params[0] in self.svc.revoked_tokens else None
             elif s.startswith("INSERT INTO crawler.platform_session_revocations("):
-                self.svc.revoked_tokens.add(params[1])
-            elif "FROM crawler.platform_user_sessions WHERE token_sha256=%s" in s:
+                if "SELECT gen_random_uuid()" in s:
+                    self.svc.revoked_tokens.update(row["token_sha256"] for row in self.svc.sessions
+                                                   if row["username"] == params[1] and row["expires_at"] > now)
+                else:
+                    self.svc.revoked_tokens.add(params[1])
+            elif "FROM crawler.platform_user_sessions s JOIN LATERAL" in s:
                 tsha = params[0]
                 found = next((x for x in self.svc.sessions if x["token_sha256"] == tsha and x["expires_at"] > now), None)
                 self._one = {"username": found["username"]} if found else None
@@ -286,7 +290,7 @@ class TaskPyroUsersAPITests(unittest.TestCase):
         self.service = InMemoryTaskPyroUsersService()
         self.admin_token = "a" * 40
         cred = Credential("root-admin", "operator", hashlib.sha256(self.admin_token.encode()).hexdigest())
-        self.client = TestClient(create_app(self.service, (cred,)))
+        self.client = TestClient(create_app(self.service, (cred,)), base_url="https://testserver")
         self.admin_headers = {"Authorization": f"Bearer {self.admin_token}"}
 
     def test_crud_pbkdf2_login_and_page_rbac_enforcement(self):
@@ -396,7 +400,12 @@ class TaskPyroUsersAPITests(unittest.TestCase):
             json={"current_password": "synthetic-pass-123", "new_password": "new-strong-pass-789"},
         )
         self.assertEqual(chg.status_code, 200)
-        lo = self.client.post("/api/v1/users/logout", headers=user_headers, json={})
+        self.assertEqual(self.client.get("/api/v1/me", headers=user_headers).status_code, 401)
+        fresh = self.client.post("/api/v1/users/login", json={"username":"zhangsan","password":"new-strong-pass-789",
+                                                               "cookie_only":True,"remember_me":True})
+        self.assertEqual(fresh.status_code, 200)
+        self.assertNotIn("access_token", fresh.json())
+        lo = self.client.post("/api/v1/users/logout", json={})
         self.assertEqual(lo.status_code, 200)
         self.assertIn("tp_session=logged_out", lo.headers.get("set-cookie", ""))
         self.assertEqual(self.client.get("/api/v1/me", headers=user_headers).status_code, 401)

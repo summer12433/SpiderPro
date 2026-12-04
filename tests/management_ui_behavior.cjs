@@ -680,6 +680,30 @@ test("metrics page loads aggregated summary, tables, and filters by project and 
   assert.equal(s.nodes.get("metrics-runs").tBodies[0].children.length, 1);
 });
 
+test("all four metric tables require preview/count confirmation for row or selected deletion and protect running data", async () => {
+  const keys = {project:"alpha",worker:"node",hour:"2026-12-03T10:00:00Z",run:"00000000-0000-4000-8000-000000000001"};
+  const rows = {by_project:[{project_id:keys.project}],by_worker:[{worker_id:keys.worker}],hourly_series:[{hour_bucket:keys.hour}],
+    recent_runs:[{run_id:keys.run,project_id:"alpha",state:"SUCCEEDED"},{run_id:"active",project_id:"alpha",state:"RUNNING"}],summary:{},telemetry:{}};
+  const calls=[];
+  const s=setup((url,opt)=>{
+    if(url.includes("/deletions/")) { const o=JSON.parse(opt.body); calls.push([url.split("/").at(-1),o]);return url.endsWith("preview") ? {count:124,snapshot_sha256:"f".repeat(64)} : {deleted_count:124}; }
+    return rows;
+  });
+  s.nodes.get("metrics-project").value="alpha"; await s.run("loadMetrics()");
+  s.run("globalThis.__metricAsk=[]; globalThis.__metricAllow=false; spConfirm=async(m)=>{__metricAsk.push(m);return __metricAllow;};");
+  for(const [id,kind] of [["metrics-projects","project"],["metrics-workers","worker"],["metrics-hourly","hour"],["metrics-runs","run"]]) {
+    const table = s.nodes.get(id), first=table.tBodies[0].children[0];
+    s.run("__metricAllow=false");const n=calls.length; await first.children.at(-1).children[0].click();
+    assert.equal(calls.length,n+1);assert.equal(calls[n][0],"preview");assert.equal(calls[n][1].kind,kind);
+    assert.match(s.run("__metricAsk.at(-1)"),/124/);
+    const box = first.children[0].children[0];box.checked=true;box.events.change[0]();const btn=s.nodes.get(id+"-delete");
+    assert.equal(btn.disabled,false);s.run("__metricAllow=true");await btn.onclick();
+    const [op,body]=calls.at(-1);assert.equal(op,"confirm");assert.deepEqual(body.keys,[keys[kind]]);assert.equal(body.project_id,"alpha");assert.equal(body.expected_count,124);assert.equal(btn.disabled,true);
+  }
+  const active=s.nodes.get("metrics-runs").tBodies[0].children[1];assert.equal(active.children[0].children[0].disabled,true);
+  s.run('role="viewer";');await s.run("loadMetrics()");assert.equal(s.nodes.get("metrics-runs").tBodies[0].children[0].children.at(-1).children[0].disabled,true);
+});
+
 test("alerts page creates rule, evaluates FIRING event, acknowledges alert, and blocks viewer", async () => {
   const ruleObj = {
     rule_id: "backlog-guard", name: "LEASED Backlog Guard", condition_kind: "LEASED_BACKLOG",
@@ -1433,9 +1457,9 @@ test("native SVG telemetry charts and workflow DAG visual pipeline render end-to
 
   await s.run("loadMetrics()");
   assert.equal(s.nodes.get("metrics-trend-chart").children[0].tagName, "svg");
-  assert.equal(s.nodes.get("metrics-worker-chart").children[0].tagName, "svg");
-  assert.match(s.nodes.get("metrics-worker-chart").textContent, /各节点采集数据条数占比.*master-node-01/);
-  assert.match(s.nodes.get("metrics-worker-chart").textContent, /各项目采集数据条数占比.*live-site-spider/);
+  assert.equal(s.nodes.get("metrics-worker-chart").children[0].tagName, "select");
+  assert.match(s.nodes.get("metrics-worker-chart").textContent, /节点 · 采集条数.*master-node-01/);
+  assert.match(s.nodes.get("metrics-worker-chart").textContent, /项目 · 采集条数.*live-site-spider/);
 
   await s.run("loadWorkflows()");
   assert.equal(s.nodes.get("workflow-dag-canvas").children.length, 1);
@@ -2210,6 +2234,37 @@ test("distribution node cards distinguish portable_probe from mTLS online and ed
   assert.match(toastDump, /已暂停/);
 });
 
+test("drawer resumes after an empty live tail and a dropped page; split UTF-8, CRLF and terminal backlog stay byte-faithful", async () => {
+  const run = "00000000-0000-4000-8000-000000000a71", att = "00000000-0000-4000-8000-000000000a72";
+  let state = "RUNNING", available = 0, dropAfter = null;
+  const data = Buffer.from(Array.from({length: 33}, (_, i) => `${i}:牛😀\r\n`).join("") + "partial", "utf8");
+  const s = setup((url) => {
+    if (url.endsWith("/runs/" + run)) return {run_id: run, attempt_id: att, state};
+    if (!url.includes("/logs?")) return {};
+    const params = new URL(url, "http://fixture.invalid").searchParams;
+    if (params.get("stream") === "STDERR") return {records: [], has_more: false};
+    const n = Number(params.get("limit")), prev = Number(params.get("after"));
+    const start = params.get("tail") ? Math.max(0, available-n) : prev+1;
+    if (dropAfter !== null && prev === dropAfter) { dropAfter = null; return {errorStatus:503,code:"RETRY"}; }
+    const end = Math.min(available, start+n);
+    const records = Array.from({length:Math.max(0,end-start)}, (_, j) => ({seq:start+j, data_base64:data.subarray(start+j,start+j+1).toString("base64")}));
+    return {records, first_seq:records.at(0)?.seq ?? null, next_after:records.at(-1)?.seq ?? prev,
+      has_earlier:start>0, has_more:end<available};
+  });
+  await s.run(`openTpLogDrawer("${run}","timer")`);
+  available = 3; // "0:" and only one byte of the first ideograph.
+  await s.run("refreshTpLogDrawer({incremental:true})");
+  assert.equal(s.run("tpDrawerState.after"), 2);
+  assert.equal(s.run("tpDrawerState.logLines.join('\\n')"), "0:");
+  available = data.length; state = "SUCCEEDED"; dropAfter = 18;
+  await s.run("refreshTpLogDrawer({incremental:true})");
+  assert.equal(s.run("tpDrawerState.after"), 2, "failed multi-page fetch must not advance the committed cursor");
+  for (let i=0; i<6 && s.nodes.get("tp-log-auto-poll").checked; i++) await s.run("refreshTpLogDrawer({incremental:true})");
+  assert.equal(s.run("tpDrawerState.after"), data.length-1);
+  assert.equal(s.run("tpDrawerState.logLines.join('\\n')"), data.toString().replace(/\r\n/g,"\n"));
+  assert.equal(s.nodes.get("tp-log-auto-poll").checked, false);
+});
+
 test("long-running live log drawer drains final chunks after completion, survives transient errors, and detail page opens running tail", async () => {
   const runId = "00000000-0000-4000-8000-000000000909";
   const attId = "00000000-0000-4000-8000-000000000910";
@@ -2713,4 +2768,118 @@ test("Pro IDE rejects create and rename collisions with loaded, lazy and read-on
   await s.run('selectTpProIdeFile("taken.py")');
   assert.equal(s.run('tpProIdeState.files.get("unused.py")'), "edited draft");
   assert.equal(s.run('tpProIdeState.deletedPaths.has("source.py")'), true);
+});
+
+
+test("settings clear intent persists for AI, SMTP and bot secrets, preserving other panes and same-destination edits", async () => {
+  const model = { provider: "custom", configured: true, model_name: "saved-model", base_url: "https://model.invalid/v1" };
+  const email = { smtp_host: "mail.invalid", smtp_port: 465, smtp_user: "owner", to_emails: "ops@example.invalid", smtp_password_masked: "••••••••", enabled: false };
+  const bots = [{ platform:"wecom", app_secret_masked:"••••••••", enabled:false }, {platform:"feishu", app_secret_masked:"••••••••", enabled:false}];
+  const sent = [];
+  const s = setup((url, opts) => {
+    const body = opts?.method === "POST" ? JSON.parse(opts.body) : null;
+    if (body) sent.push(body);
+    if (url.endsWith("/ai/settings")) {
+      if (body?.action === "DELETE") Object.assign(model, {configured:false, model_name:"", base_url:""});
+      else if (body) Object.assign(model, {model_name:body.model_name, base_url:body.base_url});
+      return {providers:[{...model}], bots: bots.map((b) => ({...b}))};
+    }
+    if (url.endsWith("/ai/bots") && body) {
+      if (body.app_secret === "__CLEAR__") bots.find((b) => b.platform === body.platform).app_secret_masked = "";
+      return {providers:[{...model}], bots:bots.map((b) => ({...b}))};
+    }
+    if (url.endsWith("/settings/email/test")) return {delivered:false, reachable:true};
+    if (url.endsWith("/settings/email")) {
+      if (body?.clear_password) email.smtp_password_masked = "";
+      return {...email};
+    }
+    return {};
+  });
+  const n = (id) => s.nodes.get(id);
+  n("tp-alt-health-thresh").value = ""; await n("tp-alt-save-policy-btn").click();
+  assert.equal(sent.find(b => b.action === "SAVE_POLICY").failure_health_threshold_pct, 95);
+  n("tp-alt-health-thresh").value = "0"; await n("tp-alt-save-policy-btn").click();
+  assert.equal(sent.filter(b => b.action === "SAVE_POLICY").at(-1).failure_health_threshold_pct, 0);
+  await s.run('(async () => { tpAiSettingsCache = await request("/api/v1/ai/settings"); tpAiSettingsCache.smtp = await request("/api/v1/settings/email"); })()');
+  n("tp-aicfg-provider").value = "custom"; n("tp-aicfg-key").value = "unsaved-fixture";
+  for (const fn of n("tp-aicfg-provider").events.change || []) fn({});
+  assert.equal(n("tp-aicfg-key").value, ""); assert.equal(n("tp-aicfg-model").value, "saved-model");
+  n("tp-aicfg-model").value = "new-name"; await n("tp-aicfg-save-btn").click();
+  assert.equal(sent.at(-1).api_key, ""); assert.equal(sent.at(-1).model_name, "new-name");
+  await n("tp-aicfg-del-btn").click(); assert.equal(sent.at(-1).action, "DELETE");
+  assert.equal(n("tp-aicfg-baseurl").value, ""); assert.equal(n("tp-aicfg-model").value, "");
+  const count = sent.length; await n("tp-aicfg-save-btn").click(); assert.equal(sent.length, count);
+  await n("tp-bot-tab-smtp").click(); assert.equal(n("tp-smtp-host").value, email.smtp_host);
+  const toggle = (id) => { n(id).checked = true; for (const fn of n(id).events.change || []) fn({}); };
+  await n("tp-smtp-save-btn").click(); assert.equal(sent.at(-1).clear_password,false);
+  toggle("tp-smtp-pass-clear"); assert.equal(n("tp-smtp-pass").disabled, true);
+  n("tp-smtp-to").value = ""; await n("tp-smtp-test-btn").click();
+  assert.equal(sent.at(-1).clear_password, true); assert.equal(sent.at(-1).to_emails, "");
+  await n("tp-smtp-save-btn").click(); assert.equal(sent.at(-1).clear_password,true);
+  assert.equal(n("tp-smtp-pass-clear").disabled, true); assert.equal(n("tp-smtp-pass-clear").checked, false);
+  await n("tp-bot-tab-wecom").click(); toggle("tp-bot-secret-clear");
+  await n("tp-bot-tab-feishu").click(); await n("tp-bot-save-btn").click(); assert.equal(sent.at(-1).app_secret, "");
+  await n("tp-bot-tab-wecom").click(); toggle("tp-bot-secret-clear"); await n("tp-bot-save-btn").click();
+  assert.equal(sent.at(-1).app_secret, "__CLEAR__"); assert.equal(n("tp-bot-secret-clear").disabled, true);
+  await n("tp-bot-tab-feishu").click(); assert.equal(n("tp-bot-secret-clear").disabled, false);
+});
+
+
+test("task card separates execution, collection and scheduling across cancellation, empty samples and stale run identities", () => {
+  const s = setup(); const ts = new Date().toISOString();
+  const base = { id:"audit-task", active:true, has_error:false, is_running:false };
+  const view = (state, telemetry, task={}, run={}) => s.run('buildTpTaskCardView('+JSON.stringify({...base,...task,last_run:{run_id:"last",created_at:ts,state,telemetry,...run}})+')');
+  const pills = (v) => v.statPills.map(p => p.text).join(" | ");
+  const good = {requests_succeeded:35, requests_failed:0, empty_results:0, technical_failures:0, request_health_rate_pct:100};
+  const failed = view("FAILED",good,{has_error:true},{exit_code:7});
+  assert.match(failed.badgeText,/执行失败/); assert.match(failed.badgeCls,/red/); assert.match(failed.badgeTitle,/退出码 7/);
+  assert.match(pills(failed),/请求健康 100%/); assert.doesNotMatch(failed.badgeText+" "+pills(failed),/局部空结果/);
+  const cancelled = view("CANCELLED",good,{has_error:true});
+  assert.match(cancelled.badgeText,/已取消/); assert.match(cancelled.badgeCls,/gray/); assert.doesNotMatch(cancelled.badgeTitle,/退出码/);
+  for (const state of ["TIMED_OUT","LOST"]) { const v=view(state,good);assert.match(v.badgeCls,/red/);assert.match(v.badgeText,/超时|失联/); }
+  const minor = view("SUCCEEDED",{...good,requests_failed:1,technical_failures:1,report_ok:true,request_health_rate_pct:97});
+  assert.match(minor.badgeText,/执行成功/); assert.match(minor.badgeText,/局部异常/);assert.match(minor.badgeCls,/amber/);
+  const repBad=view("SUCCEEDED",{report_ok:false,requests_succeeded:0,requests_failed:0,request_health_rate_pct:100});
+  assert.match(repBad.badgeText,/执行成功/);assert.match(repBad.badgeText,/采集报告异常/);assert.doesNotMatch(pills(repBad),/100%/);
+  const zero=view("FAILED",{requests_succeeded:0,requests_failed:0,request_health_rate_pct:100});
+  assert.match(zero.badgeText,/执行失败/);assert.match(zero.idleSubText,/无可用采集统计/);assert.doesNotMatch(pills(zero),/100%/);
+  const earlier=new Date(Date.now()-49*3600e3).toISOString();
+  const old=view("FAILED",good,{has_error:false},{created_at:earlier});
+  assert.match(old.badgeText,/上次执行失败/);assert.match(old.badgeTitle,/调度活跃/);assert.equal(old.hasTelBox,false);
+  const conflicted=view("SUCCEEDED",good,{is_running:true,active_run_id:"current"});
+  assert.match(conflicted.badgeText,/运行中/);assert.equal(conflicted.hasTelBox,false);assert.match(conflicted.idleSubText,/等待.*采集/);
+  assert.equal(conflicted.it.logRunId,"current");
+  const active=view("FAILED",good,{is_running:true,active_run_id:"current",active_run:{run_id:"current",state:"RUNNING",created_at:ts,telemetry:{requests_succeeded:2}}});
+  assert.equal(active.it.lastRun.run_id,"current"); assert.match(pills(active),/成功 2/); assert.doesNotMatch(pills(active),/成功 35/);
+  const liveLegacy=view("RUNNING",{requests_succeeded:4},{is_running:true,active_run_id:"last"});assert.match(pills(liveLegacy),/成功 4/);
+  assert.match(view("LEASED",null,{is_running:true,active_run_id:"last"}).badgeText,/等待开始/);
+  const unsplit=view("SUCCEEDED",{requests_succeeded:5,requests_failed:2}); assert.match(unsplit.badgeText,/局部异常/);
+  const onlyEmpty=view("SUCCEEDED",{requests_succeeded:3,requests_failed:2,empty_results:2,technical_failures:0});
+  assert.doesNotMatch(onlyEmpty.badgeText,/执行失败|局部异常/); assert.match(onlyEmpty.badgeTitle,/局部空结果 2/);
+  const staleIdentity=view("RUNNING",{run_id:"older",...good},{is_running:true,active_run_id:"last"}); assert.equal(staleIdentity.hasTelBox,false);
+  const staleAttempt=view("RUNNING",{attempt_id:"older",...good},{is_running:true,active_run_id:"last"},{attempt_id:"fresh"}); assert.equal(staleAttempt.hasTelBox,false);
+  const paused=view("FAILED",null,{active:false});assert.match(paused.badgeText,/执行失败/);assert.match(paused.badgeTitle,/调度已暂停/);
+});
+
+
+test("operational dashboard uses dated PG buckets including today, explicit freshness, all nodes and uncropped throughput shares", () => {
+  const s=setup();const now=new Date(), today="2026-12-03", counts=(v)=>({total:v,succeeded:v,failed:0,cancelled:0,active:0,pending:0});
+  const hours=Array.from({length:24},(_,i)=>({...counts(i===23?3:0),start_at:new Date(+now-(24-i)*36e5).toISOString(),end_at:new Date(+now-(23-i)*36e5).toISOString()}));
+  const days=Array.from({length:30},(_,i)=>({...counts(i===29?3:0),day:new Date(Date.UTC(2026,11,3-29+i)).toISOString().slice(0,10)}));
+  const snapshot={sampled_at:now.toISOString(),time_zone:"Asia/Shanghai",today,days,hours,trailing_24h:counts(3)};
+  s.run(`Object.assign(dashOps,{data:${JSON.stringify(snapshot)},epoch:authEpoch,actor:currentActorId,accepted:Date.now(),failed:false});renderDashActivity();`);
+  const heat=s.nodes.get("sp-bento-heatmap"); assert.equal(heat.children.length,30);const last=heat.children.at(-1);
+  assert.equal(last["aria-current"],"date");assert.match(last["aria-label"],/2026-12-03 今天.*Asia\/Shanghai.*3 次/);
+  for(const fn of last.events.focus||[]) fn({});assert.match(s.nodes.get("sp-heat-detail").textContent,/成功 3/);
+  assert.equal(s.nodes.get("sp-pulse-series").children.length,24);assert.equal(s.nodes.get("tp-sysov-24h-runs").textContent,"3");
+  s.run('dashOps.failed=true;renderDashActivity();');assert.match(s.nodes.get("sp-pulse-freshness").textContent,/过期.*刷新失败/);
+  s.run('dashOps.data=null;renderDashActivity()');assert.equal(heat.children.length,0);assert.equal(s.nodes.get("sp-pulse-series").children.length,0);assert.equal(s.nodes.get("tp-sysov-24h-runs").textContent,"—");
+  const workers=Array.from({length:7},(_,i)=>({worker_id:"w"+i,online:i!==6,telemetry:i?{cpu_percent:i,mem_percent:i+4}:{}}));
+  s.run(`renderSpatialBentoPanels(${JSON.stringify(workers)},[],0,null)`);assert.equal(s.nodes.get("sp-bento-nodes-rings").children.length,7);assert.match(s.nodes.get("sp-node-ring-count").textContent,/7 个节点 · 在线 6/);
+  assert.match(s.nodes.get("sp-bento-nodes-rings").children[0].textContent,/CPU —/);
+  const summary={by_worker:workers.map((w,i)=>({...w,items_succeeded:1,bytes_crawled:100+i})),by_project:[{project_id:"p",items_succeeded:7,bytes_crawled:721}]};
+  s.run(`renderDashThroughput($("metrics-worker-chart"),${JSON.stringify(summary)})`);
+  const stage=s.nodes.get("metrics-worker-chart");const ws=stage.children[1].children[0].children[1];assert.equal(ws.children.length,7);assert.match(ws.children[0]["aria-label"],/1 条 \/ 7 条.*14\.3%/);
+  stage.children[0].value="bytes_crawled";for(const fn of stage.children[0].events.change||[]) fn({});
+  assert.match(stage.textContent,/采集字节/);assert.match(stage.children[1].children[1].children[1].children[0].title,/721 B \/ 721 B/);
 });

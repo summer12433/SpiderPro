@@ -277,7 +277,9 @@ func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskM
 		}
 		return k
 	}
-	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "LC_ALL"} {
+	// Preserve the worker's configured timezone just like its locale. Containers
+	// may set TZ while /etc/localtime remains UTC. An explicit task.Env TZ wins below.
+	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "LC_ALL", "TZ"} {
 		if value, ok := os.LookupEnv(key); ok {
 			env[canonical(key)] = value
 		}
@@ -327,7 +329,11 @@ func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskM
 	} else {
 		r, runErr = workerexec.Run(ctx, req)
 	}
-	if coalescer != nil && runErr == nil {
+	// A task's own deadline kills/reaps its process, not the live session.
+	// Flush bytes already accepted by the coalescer before allowing its
+	// timeout terminal through. Never resume delivery after authority loss.
+	reapedTaskTimeout := ctx.Err() == nil && r.TimedOut && !r.FinishedAt.IsZero() && errors.Is(runErr, workerexec.ErrTimeout)
+	if coalescer != nil && (runErr == nil || reapedTaskTimeout) {
 		if flushErr := coalescer.flushAll(ctx); flushErr != nil {
 			runErr = workerexec.ErrOutputCallback
 		}

@@ -284,6 +284,12 @@
       "name": "auto_lease_and_worker_lifecycle",
       "file": "0047_auto_lease_and_worker_lifecycle.sql",
       "sha256": "8c769e51f0c0d874491992f908d734e7d54e57b5cf56c64a91c11f9057c09157"
+    },
+    {
+      "version": 48,
+      "name": "metric_projection_deletions",
+      "file": "0048_metric_projection_deletions.sql",
+      "sha256": "55dc157d7b7e96ad16eae406f96ad02a8c223d66bab27c82a234578804f85f85"
     }
   ]
 }

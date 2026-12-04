@@ -22,12 +22,13 @@ bash install-master.sh
 
 ## Configuration (`.env`)
 
-`install-master.sh` automatically creates a `chmod 600` `.env` file on first run with cryptographically random `POSTGRES_PASSWORD` and `REDIS_PASSWORD`. You can edit `.env` and re-run `docker compose up -d`:
+`install-master.sh` automatically creates a `chmod 600` `.env` file on first run with cryptographically random `POSTGRES_PASSWORD` and `REDIS_PASSWORD`. Keep this file on the Master only; the installer checks ownership and restricts existing `.env` permissions. Compose parses the file (it is not a shell script). `SPIDERPRO_PUBLIC_HOST`, `SPIDERPRO_UI_PORT` and `SPIDERPRO_EDGE_PORT` may also be set before the first install. You can edit `.env` and re-run `docker compose up -d`:
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SPIDERPRO_PUBLIC_HOST` | Auto-detected primary IPv4 | IP or domain included in the self-signed UI TLS SAN and Worker bootstrap links |
 | `SPIDERPRO_UI_PORT` | `18446` | External HTTPS port for `/spiderpro` Web UI |
+| `SPIDERPRO_PUBLIC_URL` / `SPIDERPRO_MASTER_TLS_ENDPOINT` | Unset | Optional NAT overrides for the Worker probe URL (`https://ui.example:port`) and the separate Worker TLS `host:port`; use externally routable addresses, and include the UI hostname in `SPIDERPRO_PUBLIC_HOST` (or use a trusted HTTPS reverse proxy). |
 | `SPIDERPRO_EDGE_PORT` | `18443` | External mTLS port for Worker `edge-router` (set `443` on dedicated hosts) |
 | `SPIDERPRO_REQUIRE_AUTH` | `1` | `1` = mandatory interactive user login (RBAC); `0` = operator bridge token |
 | `SPIDERPRO_ALLOWED_HOSTS` | `*` | `*` allows any valid `Host` header (IP/domain/reverse-proxy), or specify a comma-separated allowlist |
@@ -36,10 +37,15 @@ bash install-master.sh
 
 ## Connecting Workers
 
-After signing in at `https://<HOST>:18446/spiderpro`:
-1. Navigate to **分布式节点 (Distributed Nodes)** → **+ 添加节点 (Add Node)**.
-2. Choose **Docker 跨平台容器** (or native Linux/Windows worker) and download the bootstrap package.
-3. Extract and start the Worker on your worker host (`docker compose up -d --build`).
+Sign in as administrator at `https://<HOST>:18446/spiderpro` and open **Nodes → Add node**. Generate the bundle on this Master (API: `POST /api/v1/workers/join-tokens`). Source-only GitHub releases **do not ship download-ready Worker binaries**: the Quickstart image compiles Linux amd64/arm64 agents and both Windows amd64 executables, signs credentials locally, and then supplies the complete ZIP in the UI. Use one unique `worker_id` and private extraction directory per Worker.
+
+| Bundle | On the target host |
+| --- | --- |
+| Docker (`worker-docker-<id>.zip`) | Use Docker Engine or Docker Desktop **Linux containers**. Keep the entire extracted directory; run `docker compose up -d --build` there. TLS files are mounted at run time and should never enter an image or registry. |
+| Native Linux (`worker-linux-green-<id>.zip`) | Linux amd64/arm64 with Bash and Python 3.9+, a private writable directory (no root required). Extract there **as the same OS user that will run the Agent**; run `bash start_worker.sh`. For a container, extract the archive inside a private writable volume as that container user (or match host UID), not a bind mount unpacked under another UID. `chmod 0700` alone does not change directory ownership. Stop with `bash stop_worker.sh` in that same directory. |
+| Native Windows (`worker-windows-green-<id>.zip`) | Windows x64, PowerShell and Python 3.9+. Extract into a dedicated NTFS directory, run `start-worker.bat`; for headed jobs use an existing signed-in interactive session. No automatic sign-in or session creation. |
+
+Workers need outbound connections to the **UI HTTPS** endpoint for the probe and **separate mTLS Edge** endpoint for Go tasks/artifacts, not direct PG/Redis access. From a Worker `localhost` is the Worker itself. For NAT, use the public DNS/IP reachable from the Worker and include that hostname in the UI certificate SAN. Default worker service SNI is `worker.crawler.internal` (based on your trust domain), independent of the network address. Confirm the node has `online=true`, `mtls_online=true`, `task_capable=true` in `GET /api/v1/workers/overview`; probe online alone does not prove that tasks can run. Keep generated ZIPs private (join token and client private key).
 
 ## Operations
 

@@ -63,6 +63,8 @@ def _collect_local_hosts() -> set[str]:
 
 
 POST_PATHS = (
+    re.compile(r'/api/v1/metrics/deletions/preview'),
+    re.compile(r'/api/v1/metrics/deletions/confirm'),
     re.compile(r'/api/v1/projects/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/versions'),
     re.compile(r'/api/v1/projects/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/versions/[a-f0-9]{64}/deployments'),
     re.compile(r'/api/v1/deployments/[0-9a-f-]{36}/revoke'),

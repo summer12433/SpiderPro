@@ -54,6 +54,8 @@ CHECKPOINT_KINDS = {"BACKUP_MANIFEST", "RECOVERY_DRILL", "CAPACITY_AUDIT"}
 RELEASE_COMPONENTS = {"worker-agent", "interactive-runner", "management-https", "gateway-daemon", "edge-router"}
 RELEASE_STAGES = {"ACTIVE", "STAGED", "ROLLED_BACK"}
 TASKPYRO_ROLES = {"admin", "user", "readonly"}
+SESSION_SHORT_SECONDS = 12 * 3600
+SESSION_REMEMBER_SECONDS = 7 * 86400
 TASKPYRO_USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}")
 DEFAULT_ADMIN_USERNAME = "admin"
 DEFAULT_ADMIN_INITIAL_PASSWORD = "admin123"
@@ -4243,7 +4245,48 @@ class ManagementService:
                             cache.popitem(last=False)
         return result
 
-    def get_metrics(self, limit: int = 50, *, project_id: str | None = None, worker_id: str | None = None):
+    def dashboard_activity(self, *, project_scope: tuple[str, ...] | None = None) -> dict:
+        """Run creation cohorts (current outcome), never inferred from the paginated run list."""
+        zone = timezone(timedelta(hours=8))
+        with self.transaction() as cur:
+            cur.execute("SELECT statement_timestamp() AS sampled_at")
+            sampled = cur.fetchone()["sampled_at"]
+            local_now = sampled.astimezone(zone)
+            today = local_now.date()
+            first = today - timedelta(days=29)
+            start = local_now.replace(year=first.year, month=first.month, day=first.day, hour=0, minute=0, second=0, microsecond=0)
+            cutoff = sampled - timedelta(hours=24)
+            # Relative one-hour windows exactly cover the trailing 24h; group older rows
+            # directly by day/state. Bind the scope inside SQL, before any aggregation.
+            scopes = list(project_scope) if project_scope is not None else None
+            cur.execute("""SELECT (created_at AT TIME ZONE 'Asia/Shanghai')::date AS day, state,
+                    CASE WHEN created_at >= %s THEN LEAST(23, floor(extract(epoch FROM (created_at - %s)) / 3600)::int) END AS slot,
+                    count(*) AS n
+                FROM crawler.runs WHERE created_at >= %s AND created_at < %s
+                  AND split_part(project_version_id, '@', 1) <> 'sp-node-env-probe'
+                  AND (%s::text[] IS NULL OR split_part(project_version_id, '@', 1) = ANY(%s::text[]))
+                GROUP BY 1,2,3""", (cutoff, cutoff, start, sampled, scopes, scopes))
+            rows = cur.fetchall()
+        def bucket(**keys):
+            return dict(**keys, total=0, succeeded=0, failed=0, cancelled=0, active=0, pending=0)
+        days = [bucket(day=(first + timedelta(days=i)).isoformat()) for i in range(30)]
+        hours = [bucket(start_at=(cutoff + timedelta(hours=i)).isoformat(),
+                        end_at=(cutoff + timedelta(hours=i+1)).isoformat()) for i in range(24)]
+        totals = bucket()
+        for row in rows:
+            state, n = row["state"], int(row["n"])
+            category = ("succeeded" if state == "SUCCEEDED" else "failed" if state in {"FAILED", "TIMED_OUT", "LOST"}
+                        else "cancelled" if state == "CANCELLED" else "active" if state in {"LEASED", "RUNNING"} else "pending")
+            targets = [days[(row["day"] - first).days]]
+            if row["slot"] is not None:
+                targets.extend((hours[int(row["slot"])], totals))
+            for target in targets:
+                target["total"] += n
+                target[category] += n
+        return {"sampled_at": sampled.isoformat(), "time_zone": "Asia/Shanghai", "today": today.isoformat(),
+                "days": days, "hours": hours, "trailing_24h": totals}
+
+    def get_metrics(self, limit: int = 50, *, project_id: str | None = None, worker_id: str | None = None, allowed_projects=None):
         from .projects import PROJECT_ID
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ManagementError("MANAGEMENT_METRICS_QUERY_INVALID")
@@ -4251,44 +4294,8 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_METRICS_QUERY_INVALID")
         if worker_id is not None and (not isinstance(worker_id, str) or not WORKER.fullmatch(worker_id)):
             raise ManagementError("MANAGEMENT_METRICS_QUERY_INVALID")
-        if self.projects is not None:
-            now_sweep = time.monotonic()
-            last_sweep = float(getattr(self, "_last_live_stream_sweep_ts", 0.0) or 0.0)
-            if (now_sweep - last_sweep) >= 30.0:
-                self._last_live_stream_sweep_ts = now_sweep
-                try:
-                    live_tpls = []
-                    live_env_keys = tuple(
-                        k.strip() for k in os.environ.get("SPIDERPRO_LIVE_STREAM_ENV_KEYS", "CRAWLER_LIVE_STREAM").split(",")
-                        if k.strip()
-                    ) or ("CRAWLER_LIVE_STREAM",)
-                    with self.transaction() as cur:
-                        cur.execute(self._TEMPLATE_CATALOG_SELECT + " ORDER BY t.created_at DESC LIMIT 50")
-                        for row in cur.fetchall():
-                            fmt = self._format_catalog_template(row)
-                            ev = fmt.get("env_vars") or {}
-                            if fmt.get("enabled") and any(ev.get(k) == "1" for k in live_env_keys):
-                                pid = str(fmt.get("project_version_id") or "").split("@", 1)[0]
-                                if project_id in (None, pid):
-                                    cur.execute(
-                                        "SELECT 1 FROM crawler.runs WHERE split_part(project_version_id, '@', 1) = %s "
-                                        "AND state IN ('PENDING', 'QUEUED', 'LEASED', 'RUNNING') LIMIT 1",
-                                        (pid,),
-                                    )
-                                    if cur.fetchone() is None:
-                                        live_tpls.append((fmt["template_id"], fmt["worker_id"]))
-                    for tid, wid in live_tpls[:2]:
-                        try:
-                            self.create_run(
-                                "ops-operator",
-                                tid,
-                                wid,
-                                f"auto-live-{tid[:24]}-{int(datetime.now(timezone.utc).timestamp()) // 15}",
-                            )
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+        # This is a read endpoint: a viewer/refresh must never enqueue a run.
+        # Continuous jobs belong to an explicit operator dispatch or scheduler.
         with self.transaction() as cur:
             cur.execute("""SELECT w.worker_id, w.status,
                     coalesce(p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false) AS online
@@ -4303,8 +4310,10 @@ class ManagementService:
                 WHERE split_part(r.project_version_id, '@', 1) <> 'sp-node-env-probe'
                   AND (%s::text IS NULL OR split_part(r.project_version_id, '@', 1) = %s)
                   AND (%s::text IS NULL OR a.worker_id = %s)
+                  AND (%s::text[] IS NULL OR split_part(r.project_version_id,'@',1)=ANY(%s::text[]))
+                  AND NOT EXISTS(SELECT 1 FROM crawler.metric_deleted_runs d WHERE d.run_id=r.run_id)
                 ORDER BY r.created_at DESC
-                LIMIT %s""", (project_id, project_id, worker_id, worker_id, limit))
+                LIMIT %s""", (project_id, project_id, worker_id, worker_id, allowed_projects, allowed_projects, limit))
             runs = [
                 r for r in cur.fetchall()
                 if not str(r.get("project_version_id") or "").startswith("sp-node-env-probe@")
@@ -4652,7 +4661,7 @@ class ManagementService:
                 for proj, sp_map in spider_windows.items()
             },
             "by_project": sorted(by_proj.values(), key=lambda x: (-x["total_runs"], x["project_id"])),
-            "by_worker": sorted(by_wrk.values(), key=lambda x: x["worker_id"]),
+            "by_worker": sorted((w for w in by_wrk.values() if w["total_runs"]), key=lambda x: x["worker_id"]),
             "hourly_series": sorted(by_hour.values(), key=lambda x: x["hour_bucket"], reverse=True)[:24],
             "recent_runs": recent_runs,
         }
@@ -6618,30 +6627,35 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ManagementError("MANAGEMENT_SCHEDULE_QUERY_INVALID")
-        now = datetime.now(timezone.utc)
-        with self.transaction() as cur:
-            cur.execute(
-                self._SCHEDULE_SELECT
-                + " WHERE coalesce(st_ev.enabled, s.initial_enabled) = true"
-                + " ORDER BY s.created_at ASC, s.schedule_id LIMIT 500"
-            )
-            rows = [self._format_schedule(r) for r in cur.fetchall()]
-        due_schedules = [
-            s for s in rows
-            if s["enabled"] and s["next_run_at"] is not None and s["next_run_at"] <= now
-        ][:limit]
         due_backoff = getattr(self, "_due_error_backoff", None)
         if not isinstance(due_backoff, dict):
             due_backoff = {}
             self._due_error_backoff = due_backoff
         now_mono = time.monotonic()
+        cooling = [sid for sid, until in due_backoff.copy().items() if until > now_mono]
+        # Filter on the effective schedule revision *before* limiting. Old
+        # not-yet-due/finished schedules and cooling workers must not starve
+        # later schedules. trigger_schedule rechecks due time under a PG lock.
+        with self.transaction() as cur:
+            cur.execute(self._SCHEDULE_SELECT + """
+                CROSS JOIN LATERAL (SELECT CASE
+                    WHEN tr.triggered_at IS NOT NULL AND (st_ev.occurred_at IS NULL OR tr.triggered_at >= st_ev.occurred_at)
+                      THEN tr.next_run_at WHEN st_ev.occurred_at IS NOT NULL THEN st_ev.next_run_at
+                    ELSE s.initial_next_run_at END AS at) due
+                WHERE coalesce(st_ev.enabled, s.initial_enabled) AND due.at <= statement_timestamp()
+                  AND NOT (s.trigger_kind='ONCE' AND coalesce(cnt.triggered_count,0)>0)
+                  AND NOT (s.schedule_id=ANY(%s::text[]))
+                ORDER BY due.at, s.schedule_id LIMIT %s""", (cooling, limit))
+            due_schedules = [self._format_schedule(r) for r in cur.fetchall()]
         results = []
         for s in due_schedules:
             sid = s["schedule_id"]
             if due_backoff.get(sid, 0.0) > now_mono:
                 results.append({"schedule_id": sid, "outcome": "SKIPPED_BACKOFF", "code": "TRANSIENT_BACKOFF"})
                 continue
-            sub_key = f"due:{key[:40]}:{sid}"[:128]
+            # A durable key for the actual due slot, not the patrol's polling
+            # bucket or a truncated schedule ID shared by different schedules.
+            sub_key = "due:" + digest((sid + ":" + s["next_run_at"].isoformat()).encode())
             try:
                 trig = self.trigger_schedule(actor, sid, sub_key, source="DUE")
                 due_backoff.pop(sid, None)
@@ -10431,6 +10445,7 @@ if __name__ == "__main__":
             "allowed_projects": norm_projs, "allowed_environments": norm_envs,
         }, sort_keys=True, ensure_ascii=False).encode("utf-8"))
         with self.transaction() as cur:
+            self._lock_user_sessions(cur, clean_user)
             cur.execute("""SELECT revision_id, username, display_name, tp_role, action,
                     allowed_paths, allowed_projects, allowed_environments, actor_id, recorded_at, request_sha256
                 FROM crawler.platform_user_revisions
@@ -10462,6 +10477,8 @@ if __name__ == "__main__":
                  json.dumps(norm_paths), json.dumps(norm_projs), json.dumps(norm_envs),
                  actor, key_hash, req_hash))
             updated = cur.fetchone()
+            if password and password.strip():
+                self._revoke_user_sessions(cur, clean_user, actor)
             cur.execute("""INSERT INTO crawler.platform_governance_audit(event_id, actor_id, domain, action, resource_id)
                 VALUES (%s, %s, 'access', 'user.updated', %s)""",
                 (uuid4(), actor, clean_user))
@@ -10480,6 +10497,7 @@ if __name__ == "__main__":
         key_hash = digest(key.encode())
         req_hash = digest(f"delete-user:{clean_user}".encode("utf-8"))
         with self.transaction() as cur:
+            self._lock_user_sessions(cur, clean_user)
             cur.execute("""SELECT request_sha256 FROM crawler.platform_user_revisions
                 WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
             existing_idem = cur.fetchone()
@@ -10502,6 +10520,7 @@ if __name__ == "__main__":
                 (uuid4(), clean_user, latest["display_name"], latest["tp_role"],
                  latest["password_salt_hex"], latest["password_pbkdf2_sha256"],
                  actor, key_hash, req_hash))
+            self._revoke_user_sessions(cur, clean_user, actor)
             cur.execute("""INSERT INTO crawler.platform_governance_audit(event_id, actor_id, domain, action, resource_id)
                 VALUES (%s, %s, 'access', 'user.deleted', %s)""",
                 (uuid4(), actor, clean_user))
@@ -10550,7 +10569,19 @@ if __name__ == "__main__":
         except Exception:
             return False
 
-    def login_platform_user(self, username: str, password: str, ttl_seconds: int = 43200) -> dict:
+    @staticmethod
+    def _lock_user_sessions(cur, username: str) -> None:
+        # Serialize issuance with password rotation/deletion. No secrets or TTLs in the lock key.
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 53))", ("user-session:" + username,))
+
+    @staticmethod
+    def _revoke_user_sessions(cur, username: str, actor: str) -> None:
+        cur.execute("""INSERT INTO crawler.platform_session_revocations(revocation_id, token_sha256, actor_id)
+            SELECT gen_random_uuid(), s.token_sha256, %s FROM crawler.platform_user_sessions s
+            WHERE s.username=%s AND s.expires_at > clock_timestamp()
+            ON CONFLICT (token_sha256) DO NOTHING""", (actor, username))
+
+    def login_platform_user(self, username: str, password: str, ttl_seconds: int = SESSION_SHORT_SECONDS) -> dict:
         clean_user = (username or "").strip()
         if not TASKPYRO_USERNAME_RE.fullmatch(clean_user) or not isinstance(password, str) or not (1 <= len(password) <= 128):
             raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
@@ -10564,6 +10595,7 @@ if __name__ == "__main__":
         if latest is None and clean_user == DEFAULT_ADMIN_USERNAME:
             self.ensure_default_admin_user()
         with self.transaction() as cur:
+            self._lock_user_sessions(cur, clean_user)
             cur.execute("""SELECT revision_id, username, display_name, tp_role, action,
                     password_salt_hex, password_pbkdf2_sha256,
                     allowed_paths, allowed_projects, allowed_environments, actor_id, recorded_at
@@ -10579,7 +10611,7 @@ if __name__ == "__main__":
             tok_sha = digest(raw_token.encode("ascii"))
             cur.execute("""INSERT INTO crawler.platform_user_sessions(session_id, username, token_sha256, expires_at)
                 VALUES (%s, %s, %s, clock_timestamp() + make_interval(secs => %s))""",
-                (uuid4(), clean_user, tok_sha, max(300, min(86400, int(ttl_seconds)))))
+                (uuid4(), clean_user, tok_sha, max(300, min(SESSION_REMEMBER_SECONDS, int(ttl_seconds)))))
         user_obj = self._format_platform_user(latest)
         return {
             "access_token": raw_token,
@@ -10594,8 +10626,18 @@ if __name__ == "__main__":
             cur.execute("SELECT 1 FROM crawler.platform_session_revocations WHERE token_sha256=%s LIMIT 1", (token_sha256,))
             if cur.fetchone():
                 return None
-            cur.execute("""SELECT username FROM crawler.platform_user_sessions
-                WHERE token_sha256=%s AND expires_at > clock_timestamp() LIMIT 1""", (token_sha256,))
+            # Check older sessions as well: a password reset or deletion before this upgrade
+            # may not have written a revocation. The account at issuance and all later revisions
+            # must remain in the same credential generation (metadata-only edits are allowed).
+            cur.execute("""SELECT s.username FROM crawler.platform_user_sessions s
+                JOIN LATERAL (SELECT revision_id,action,password_salt_hex,password_pbkdf2_sha256
+                    FROM crawler.platform_user_revisions WHERE username=s.username AND recorded_at<=s.created_at
+                    ORDER BY recorded_at DESC,revision_id DESC LIMIT 1) issued ON issued.action='UPSERT'
+                WHERE s.token_sha256=%s AND s.expires_at>clock_timestamp()
+                AND NOT EXISTS (SELECT 1 FROM crawler.platform_user_revisions h
+                    WHERE h.username=s.username AND h.recorded_at>s.created_at
+                      AND (h.action='DELETE' OR h.password_salt_hex<>issued.password_salt_hex
+                           OR h.password_pbkdf2_sha256<>issued.password_pbkdf2_sha256)) LIMIT 1""", (token_sha256,))
             ses = cur.fetchone()
             if not ses:
                 return None
@@ -10628,6 +10670,7 @@ if __name__ == "__main__":
         key_hash = digest(key.encode())
         req_hash = digest(f"change-pwd:{username}:{new_hash[:16]}".encode("utf-8"))
         with self.transaction() as cur:
+            self._lock_user_sessions(cur, username)
             cur.execute("""SELECT request_sha256 FROM crawler.platform_user_revisions
                 WHERE actor_id=%s AND idempotency_key_sha256=%s""", (username, key_hash))
             existing_idem = cur.fetchone()
@@ -10642,6 +10685,7 @@ if __name__ == "__main__":
             latest = cur.fetchone()
             if (not latest or latest["action"] != "UPSERT") and username in {"ops-operator", "quickstart-operator"}:
                 username = "admin"
+                self._lock_user_sessions(cur, username)
                 req_hash = digest(f"change-pwd:{username}:{new_hash[:16]}".encode("utf-8"))
                 cur.execute("""SELECT display_name, tp_role, action, password_salt_hex, password_pbkdf2_sha256,
                         allowed_paths, allowed_projects, allowed_environments
@@ -10664,6 +10708,7 @@ if __name__ == "__main__":
                 ) VALUES (%s,%s,%s,%s,'UPSERT',%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s,%s)""",
                 (uuid4(), username, latest["display_name"], latest["tp_role"],
                  new_salt, new_hash, paths_j, projs_j, envs_j, username, key_hash, req_hash))
+            self._revoke_user_sessions(cur, username, username)
             cur.execute("""INSERT INTO crawler.platform_governance_audit(event_id, actor_id, domain, action, resource_id)
                 VALUES (%s, %s, 'access', 'user.password_changed', %s)""",
                 (uuid4(), username, username))
@@ -10677,7 +10722,7 @@ if __name__ == "__main__":
         secret = bool(row["is_secret"])
         return {
             "name": row["var_name"],
-            "value": "••••••••" if secret else row["var_value"],
+            "value": "••••••••" if secret and row["var_value"] else row["var_value"],
             "is_secret": secret,
             "description": row["description"],
             "updated_by": row["actor_id"],
@@ -12168,7 +12213,6 @@ if __name__ == "__main__":
         npm_url = next((m["url"] for m in mirrors["npm"] if m["is_default"]), "https://registry.npmmirror.com")
         master_http = _detect_master_http_url(request_host, request_proto)
         master_tls_ep = _detect_master_tls_endpoint(request_host)
-        master_adv_host = _detect_master_advertise_host()
         public_ui_ca = _read_master_public_ca_pem()
         daemon_py = self._render_portable_worker_daemon(clean_wid, onboard_id, cert_sha, raw_token, master_http, pypi_url, npm_url)
 
@@ -12246,6 +12290,8 @@ if __name__ == "__main__":
             "      - .env\n"
             "    volumes:\n"
             "      - worker_data:/data\n"
+            + ("      - ./tls:/app/tls:ro\n" if mtls_primary["cert_pem"] and mtls_primary["key_pem"] else "")
+            + ("      - ./master_ui_ca.pem:/app/master_ui_ca.pem:ro\n" if public_ui_ca else "") +
             "\n"
             "volumes:\n"
             "  worker_data:\n"
@@ -12262,6 +12308,8 @@ if __name__ == "__main__":
             + ("MASTER_CA_CERT=/app/master_ui_ca.pem\n" if public_ui_ca else "")
         )
         with zipfile.ZipFile(docker_buf, "w", compression=zipfile.ZIP_DEFLATED) as dzf:
+            # BuildKit/remote builders must never receive the join token or private TLS files.
+            dzf.writestr(".dockerignore", "*\n!Dockerfile\n!start_worker.sh\n!worker_daemon.py\n!sp_discover.py\n!etc/\n!etc/worker.json\n!bin/\n!bin/worker-agent*\n!sdk/\n!sdk/spiderpro_telemetry.py\n")
             dzf.writestr("Dockerfile", dockerfile_txt)
             dzf.writestr("docker-compose.yml", compose_txt)
             dzf.writestr(".env", docker_env_txt)
@@ -12348,11 +12396,12 @@ if __name__ == "__main__":
             "$runnerExe = Join-Path $dir 'bin\\interactive-runner.exe'\n"
             "$cfgPath = Join-Path $dir 'etc\\worker.json'\n"
             "$runnerCfgPath = Join-Path $dir 'etc\\runner.json'\n"
+            f"$workerPipe = '\\\\.\\pipe\\crawler-node-{hashlib.sha256(clean_wid.encode('utf-8')).hexdigest()[:24]}'\n"
             "$enableInteractive = $false\n"
             "# 3. 仅在交互桌面会话 (Session > 0) 且存在 interactive-runner.exe 时生成合法 etc\\runner.json 并做 --check-config\n"
             "if ((Test-Path $runnerExe) -and ($sessionId -gt 0)) {\n"
             "  $runnerObj = [ordered]@{\n"
-            "    pipe_name = '\\\\.\\pipe\\crawler-platform-runner'\n"
+            "    pipe_name = $workerPipe\n"
             "    runner_id = 'runner-' + $env:COMPUTERNAME.ToLower()\n"
             "    allowed_session_ids = [uint32[]]@([uint32]$sessionId)\n"
             "    allowed_user_sids = [string[]]@($curSid)\n"
@@ -12388,7 +12437,7 @@ if __name__ == "__main__":
             "  if ($node) { [void]$exes.Add($node.Replace('/', '\\')) }\n"
             "  $cfg.runtime_executables = [string[]]$exes.ToArray([string])\n"
             "  if ($enableInteractive) {\n"
-            "    $cfg | Add-Member -NotePropertyName interactive_pipe -NotePropertyValue '\\\\.\\pipe\\crawler-platform-runner' -Force\n"
+            "    $cfg | Add-Member -NotePropertyName interactive_pipe -NotePropertyValue $workerPipe -Force\n"
             "    $cfg | Add-Member -NotePropertyName interactive_runner_sid -NotePropertyValue $curSid -Force\n"
             "  } else {\n"
             "    if ($cfg.PSObject.Properties['interactive_pipe']) { $cfg.PSObject.Properties.Remove('interactive_pipe') }\n"
@@ -12559,6 +12608,13 @@ if __name__ == "__main__":
             "set -euo pipefail\n"
             "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
             "cd \"$DIR\"\n"
+            "# An extracted/bind-mounted bundle belongs to the effective runner, not the account which downloaded it.\n"
+            "for item in . etc etc/worker.json tls tls/worker-key.pem state projects runs envs data data/staging; do\n"
+            "  target=\"$DIR/$item\"\n"
+            "  if [[ -L \"$target\" || ( -e \"$target\" && ! -O \"$target\" ) ]]; then\n"
+            "    echo \"WORKER_BUNDLE_OWNERSHIP_INVALID: $item; extract into a private directory as this Worker user before starting\" >&2; exit 2\n"
+            "  fi\n"
+            "done\n"
             "mkdir -p \"$DIR/bin\" \"$DIR/etc\" \"$DIR/tls\" \"$DIR/state\" \"$DIR/projects\" \"$DIR/runs\" \"$DIR/envs\" \"$DIR/data/staging\" \"$DIR/logs\" \"$DIR/sdk\"\n"
             "chmod 0700 \"$DIR\" \"$DIR/etc\" \"$DIR/tls\" \"$DIR/state\" \"$DIR/projects\" \"$DIR/runs\" \"$DIR/data\" \"$DIR/data/staging\"\n"
             "chmod 0600 \"$DIR/tls/worker-key.pem\" 2>/dev/null || true\n"
@@ -12605,7 +12661,7 @@ if __name__ == "__main__":
             "except Exception:\n"
             "    pass\n"
             "PY\n"
-            "bash \"$DIR/stop_worker.sh\" >/dev/null 2>&1 || true\n"
+            "bash \"$DIR/stop_worker.sh\" >/dev/null\n"
             "AGENT_BIN=\"$DIR/bin/worker-agent\"\n"
             "case \"$(uname -m)\" in aarch64|arm64) if [ -f \"$DIR/bin/worker-agent-arm64\" ]; then AGENT_BIN=\"$DIR/bin/worker-agent-arm64\"; fi ;; esac\n"
             "[ -f \"$AGENT_BIN\" ] && chmod 0755 \"$AGENT_BIN\" || true\n"
@@ -12647,22 +12703,32 @@ if __name__ == "__main__":
         )
         linux_stop_sh = (
             "#!/usr/bin/env bash\n"
+            "set -eu\n"
             "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
-            "for pf in \"$DIR/state/worker-agent.pid\" \"$DIR/state/worker-daemon.pid\"; do\n"
-            "  if [ -f \"$pf\" ]; then\n"
-            "    pid=\"$(cat \"$pf\" 2>/dev/null || true)\"\n"
-            "    if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then\n"
-            "      kill \"$pid\" 2>/dev/null || true\n"
-            "      for _ in $(seq 1 30); do\n"
-            "        kill -0 \"$pid\" 2>/dev/null || break\n"
-            "        sleep 0.5\n"
-            "      done\n"
-            "      kill -9 \"$pid\" 2>/dev/null || true\n"
-            "    fi\n"
-            "    rm -f \"$pf\"\n"
+            "# A pidfile may outlive its process. Signal only this installation's exact argv.\n"
+            "owns_pid() {\n"
+            "  local pid=\"$1\" kind=\"$2\"\n"
+            "  [[ \"$pid\" =~ ^[1-9][0-9]*$ ]] && [[ \"$pid\" != 1 ]] || return 1\n"
+            "  local -a argv=()\n"
+            "  { mapfile -d '' -t argv < \"/proc/$pid/cmdline\"; } 2>/dev/null || return 1\n"
+            "  if [[ \"$kind\" = agent ]]; then\n"
+            "    [[ \"${#argv[@]}\" = 3 && ( \"${argv[0]}\" = \"$DIR/bin/worker-agent\" || \"${argv[0]}\" = \"$DIR/bin/worker-agent-arm64\" ) && \"${argv[1]}\" = --config && \"${argv[2]}\" = \"$DIR/etc/worker.json\" ]]\n"
+            "  else\n"
+            "    [[ \"${#argv[@]}\" = 3 && \"${argv[1]}\" = -u && \"${argv[2]}\" = \"$DIR/worker_daemon.py\" ]]\n"
             "  fi\n"
+            "}\n"
+            "for kind in agent daemon; do\n"
+            "  pf=\"$DIR/state/worker-$kind.pid\"\n"
+            "  [[ -f \"$pf\" ]] || continue\n"
+            "  pid=\"$(cat \"$pf\")\"\n"
+            "  if owns_pid \"$pid\" \"$kind\"; then\n"
+            "    kill -TERM \"$pid\" 2>/dev/null || true\n"
+            "    for _ in $(seq 1 30); do owns_pid \"$pid\" \"$kind\" || break; sleep 0.5; done\n"
+            "    if owns_pid \"$pid\" \"$kind\"; then kill -KILL \"$pid\" 2>/dev/null || true; fi\n"
+            "  fi\n"
+            "  rm -f -- \"$pf\"\n"
             "done\n"
-            "echo '[OK] Stopped SpiderPro Linux worker processes'\n"
+            "printf '%s\\n' '[OK] Stopped SpiderPro Linux worker processes'\n"
         )
         with zipfile.ZipFile(linux_buf, "w", compression=zipfile.ZIP_DEFLATED) as lzf:
             lzf.writestr(".env", linux_env_txt)
@@ -12771,7 +12837,8 @@ if __name__ == "__main__":
             f"WORKER_ID = os.environ.get('WORKER_ID', {worker_id!r})\n"
             f"ONBOARDING_ID = os.environ.get('ONBOARDING_ID', {onboarding_id!r})\n"
             f"CERT_SHA256 = {cert_sha!r}\n"
-            f"JOIN_TOKEN = os.environ.get('JOIN_TOKEN', {join_token!r})\n"
+            "JOIN_TOKEN = os.environ.get('JOIN_TOKEN', '')\n"
+            "if not JOIN_TOKEN: raise RuntimeError('Worker bootstrap .env / JOIN_TOKEN missing')\n"
             f"MASTER_URL = os.environ.get('MASTER_URL', {master_http!r}).rstrip('/')\n"
             f"PIP_INDEX_URL = os.environ.get('PIP_INDEX_URL', {pypi_url!r})\n"
             f"NPM_CONFIG_REGISTRY = os.environ.get('NPM_CONFIG_REGISTRY', {npm_url!r})\n\n"
@@ -12920,7 +12987,7 @@ if __name__ == "__main__":
             "        'disk_total_gb': round(du.total / (1024**3), 2),\n"
             "    }\n"
             "    res = _post_json(f'/api/v1/workers/{WORKER_ID}/join', payload, timeout=15)\n"
-            "    print('[SpiderPro Worker] Joined Master:', json.dumps(res, ensure_ascii=False), flush=True)\n\n"
+            "    print('[SpiderPro Worker] Joined Master:', WORKER_ID, flush=True)\n\n"
             "def _execute_probe_task(task):\n"
             "    import sp_discover\n"
             "    resolve_worker_dirs()\n"
@@ -13636,7 +13703,7 @@ if __name__ == "__main__":
                 "repo_url": gc.get("repo_url") or "",
                 "branch": gc.get("branch") or "main",
                 "workdir": pl_data.get("workdir") or gc.get("workdir") or "/",
-                "description": pl_data.get("description") or gc.get("description") or f"分布式采集项目 {pid}",
+                "description": str(pl_data.get("description") or "") if "description" in pl_data else str(gc.get("description") or ""),
                 "tags": list(pl_data.get("tags") if pl_data.get("tags") is not None else (gc.get("tags_json") or ["crawler"])),
                 "worker_id": pl_data.get("worker_id") or (w_list[0] if w_list else ""),
                 "worker_ids": w_list,
@@ -14283,6 +14350,18 @@ if __name__ == "__main__":
             pass
         return {"providers": list(providers.values()), "bots": list(bots.values())}
 
+    @staticmethod
+    def _resolve_saved_ai_key(previous: dict | None, base_url: str, supplied: str) -> str:
+        candidate = (supplied or "").strip()
+        if candidate and candidate != "••••••••":
+            return candidate[:512]
+        if not previous or previous.get("action") != "UPSERT" or not previous.get("api_key_secret"):
+            return ""
+        # Treat the entire base path as the trust boundary (one host can serve multiple tenants).
+        if str(previous.get("base_url") or "").strip().rstrip("/") != base_url.strip().rstrip("/"):
+            raise ManagementError("MANAGEMENT_AI_KEY_REQUIRED", 400, "模型服务地址已变更，请重新输入 API Key。")
+        return str(previous["api_key_secret"])[:512]
+
     def save_ai_provider_config(
         self, actor: str, provider: str, model_name: str, base_url: str,
         api_key_secret: str, thinking_mode: bool = False, action: str = "UPSERT", *, key: str,
@@ -14294,15 +14373,8 @@ if __name__ == "__main__":
             clean_model = (model_name or "").strip()[:128]
             if action == "UPSERT" and (not clean_url.startswith(("http://", "https://")) or not clean_model):
                 raise ManagementError("MANAGEMENT_AI_CONFIG_INVALID")
-            prev_cust_key = ""
-            try:
-                prev_cust = self._latest_entity_map("notification_config").get("ai_custom_provider:custom")
-                if prev_cust and prev_cust.get("action") == "UPSERT":
-                    prev_cust_key = str((prev_cust.get("payload") or {}).get("api_key_secret") or "")
-            except Exception:
-                prev_cust_key = ""
-            in_ck = (api_key_secret or "").strip()
-            eff_ck = "" if action == "DELETE" else (prev_cust_key if (not in_ck or in_ck == "••••••••") else in_ck[:512])
+            eff_ck = "" if action == "DELETE" else self._resolve_saved_ai_key(
+                self._get_ai_provider_secret_cfg(provider), clean_url, api_key_secret)
             self.record_entity_lifecycle(
                 actor, "notification_config", "ai_custom_provider:custom", action,
                 {} if action == "DELETE" else {
@@ -14317,20 +14389,17 @@ if __name__ == "__main__":
         key_hash = digest(key.encode())
         req_hash = digest(f"ai-cfg:{provider}:{model_name}:{action}".encode("utf-8"))
         with self.transaction() as cur:
-            prev_ai_key = ""
+            clean_url = (base_url or "https://api.deepseek.com").strip()[:512]
+            eff_ak = ""
             if action == "UPSERT":
-                cur.execute("""SELECT api_key_secret FROM crawler.platform_ai_configs
-                    WHERE provider=%s AND action='UPSERT' ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (provider,))
-                prev_ai_row = cur.fetchone()
-                if prev_ai_row:
-                    prev_ai_key = str(prev_ai_row["api_key_secret"] or "")
-            in_ak = (api_key_secret or "").strip()
-            eff_ak = "" if action == "DELETE" else (prev_ai_key if (not in_ak or in_ak == "••••••••") else in_ak[:512])
+                cur.execute("""SELECT api_key_secret, base_url, action FROM crawler.platform_ai_configs
+                    WHERE provider=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (provider,))
+                eff_ak = self._resolve_saved_ai_key(cur.fetchone(), clean_url, api_key_secret)
             cur.execute("""INSERT INTO crawler.platform_ai_configs(
                     revision_id, provider, model_name, base_url, api_key_secret, thinking_mode, is_active,
                     action, actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)""",
-                (uuid4(), provider, (model_name or "deepseek-chat")[:128], (base_url or "https://api.deepseek.com")[:512],
+                (uuid4(), provider, (model_name or "deepseek-chat")[:128], clean_url,
                  eff_ak, bool(thinking_mode), action, actor, key_hash, req_hash))
         return self.get_ai_and_bot_settings()
 
@@ -14395,12 +14464,11 @@ if __name__ == "__main__":
     def fetch_ai_models(self, provider: str = "custom", base_url: str = "", api_key: str = "") -> dict:
         import urllib.request
         clean_url = (base_url or "").strip().rstrip("/")
-        eff_key = (api_key or "").strip()
-        if not eff_key or not clean_url:
-            saved = self._get_ai_provider_secret_cfg(provider)
-            if saved and saved.get("action") == "UPSERT":
-                eff_key = eff_key or str(saved.get("api_key_secret") or "")
-                clean_url = clean_url or str(saved.get("base_url") or "").rstrip("/")
+        supplied = (api_key or "").strip()
+        saved = self._get_ai_provider_secret_cfg(provider) if not clean_url or supplied in ("", "••••••••") else None
+        if not clean_url and saved and saved.get("action") == "UPSERT":
+            clean_url = str(saved.get("base_url") or "").strip().rstrip("/")
+        eff_key = self._resolve_saved_ai_key(saved, clean_url, supplied)
         if not clean_url.startswith(("http://", "https://")) or not eff_key:
             raise ManagementError("MANAGEMENT_AI_MODEL_NOT_CONFIGURED", 400)
         candidates = [clean_url + "/models"]
@@ -14559,7 +14627,7 @@ if __name__ == "__main__":
 
     def save_smtp_email_config(
         self, actor: str, enabled: bool, smtp_host: str, smtp_port: int,
-        smtp_user: str, smtp_password: str, from_email: str, to_emails: str, use_tls: bool = True, *, key: str,
+        smtp_user: str, smtp_password: str, from_email: str, to_emails: str, use_tls: bool = True, *, key: str, clear_password: bool = False,
     ) -> dict:
         key_hash = digest(key.encode())
         req_hash = digest(f"smtp:{enabled}:{smtp_host}:{smtp_port}:{from_email}".encode("utf-8"))
@@ -14569,7 +14637,7 @@ if __name__ == "__main__":
             prev = cur.fetchone()
             destination = {"smtp_host": (smtp_host or "").strip()[:256], "smtp_port": max(1, min(65535, int(smtp_port))),
                            "smtp_user": (smtp_user or "").strip()[:256], "use_tls": bool(use_tls)}
-            eff_pwd = self.resolve_smtp_password(prev, destination, smtp_password)
+            eff_pwd = "" if clear_password else self.resolve_smtp_password(prev, destination, smtp_password)
             cur.execute("""INSERT INTO crawler.platform_smtp_configs(
                     revision_id, enabled, smtp_host, smtp_port, smtp_user, smtp_password,
                     from_email, to_emails, use_tls, actor_id, idempotency_key_sha256, request_sha256
@@ -14830,12 +14898,112 @@ if __name__ == "__main__":
             pass
         return run_to_sched, run_to_tpl
 
+    def _task_card_run_candidates(self, entries: list[dict]) -> dict[str, dict]:
+        """Read exact durable task/template/schedule bindings, not names, worker/project guesses or global top-N.
+
+        Resolve small ownership tables first; their actual keys are then bind parameters for the
+        bulk run query. Feeding low-cardinality GROUP BY estimates directly into the revisions join
+        can make PostgreSQL rescan all manual bindings once per task on the 2.5s polling path.
+        """
+        if not entries:
+            return {}
+        seed = [{"tid": e["tid"], "sid": sorted(e["owned_sids"]),
+                 "tpl": [x for x in (e["tpl_id"], e["tp"].get("backfill_template_id")) if x]}
+                for e in entries]
+        with self.transaction() as cur:
+            cur.execute("""WITH cards AS MATERIALIZED (
+                SELECT * FROM jsonb_to_recordset(%s::jsonb) AS x(tid text, sid text[], tpl text[])
+            ), last_delete AS (
+                SELECT entity_id AS tid, max(recorded_at) AS deleted_at FROM crawler.platform_entity_revisions
+                WHERE entity_type='task' AND action='DELETE' GROUP BY entity_id
+            ), claims AS (
+                SELECT tid, unnest(sid) AS key, 's' AS kind FROM cards
+                UNION ALL SELECT tid, unnest(tpl), 't' FROM cards
+                UNION ALL SELECT h.entity_id, old.key, old.kind FROM crawler.platform_entity_revisions h
+                LEFT JOIN last_delete d ON d.tid=h.entity_id
+                CROSS JOIN LATERAL (VALUES ('s',h.payload_json->>'active_schedule_id'),
+                  ('t',h.payload_json->>'template_id'),('t',h.payload_json->>'backfill_template_id')) old(kind,key)
+                WHERE h.entity_type='task' AND h.action='UPSERT' AND (d.deleted_at IS NULL OR h.recorded_at > d.deleted_at)
+            ), unique_keys AS (
+                SELECT kind,key,min(tid) AS tid FROM claims WHERE key<>'' GROUP BY kind,key HAVING count(DISTINCT tid)=1
+            ) SELECT u.kind,u.key,u.tid,d.deleted_at FROM unique_keys u JOIN cards c ON u.tid=c.tid
+              LEFT JOIN last_delete d ON d.tid=u.tid""", (json.dumps(seed),))
+            sched, tpl, barriers = {}, {}, {}
+            for row in cur.fetchall():
+                (sched if row["kind"] == "s" else tpl)[row["key"]] = row["tid"]
+                if row["deleted_at"] is not None:
+                    barriers[row["tid"]] = row["deleted_at"].isoformat()
+            if not sched and not tpl:
+                return {}
+            cur.execute("""WITH trigger_owner AS MATERIALIZED (
+                SELECT tr.run_id, CASE WHEN min(tr.schedule_id)=max(tr.schedule_id)
+                       THEN (%s::jsonb)->>min(tr.schedule_id) END AS tid
+                FROM crawler.schedule_triggers tr WHERE tr.run_id IS NOT NULL GROUP BY tr.run_id
+            ), manual AS MATERIALIZED (
+                SELECT DISTINCT ON (entity_id) entity_id,action,payload_json->>'template_id' AS tpl
+                FROM crawler.platform_entity_revisions
+                WHERE entity_type='notification_config' AND entity_id LIKE 'runtpl:%%'
+                ORDER BY entity_id,recorded_at DESC,revision_id DESC
+            ), manual_owner AS MATERIALIZED (
+                SELECT CASE WHEN substr(entity_id,8) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                            THEN substr(entity_id,8)::uuid END AS run_id,(%s::jsonb)->>tpl AS tid
+                FROM manual WHERE action='UPSERT' AND tpl=ANY(%s::text[])
+            ), bound AS MATERIALIZED (
+                SELECT run_id,tid FROM trigger_owner WHERE tid IS NOT NULL
+                UNION ALL SELECT m.run_id,m.tid FROM manual_owner m LEFT JOIN trigger_owner t ON t.run_id=m.run_id
+                    WHERE t.run_id IS NULL AND m.run_id IS NOT NULL
+            ), ranked AS (
+                SELECT b.tid,r.run_id,r.state,row_number() OVER w AS latest_rank,
+                       count(*) FILTER(WHERE r.state IN ('LEASED','RUNNING')) OVER w AS live_rank
+                FROM bound b JOIN crawler.runs r ON r.run_id=b.run_id
+                WHERE r.created_at > coalesce(((%s::jsonb)->>b.tid)::timestamptz,'-infinity'::timestamptz)
+                AND split_part(r.project_version_id,'@',1) <> 'sp-node-env-probe'
+                WINDOW w AS (PARTITION BY b.tid ORDER BY r.created_at DESC,r.run_id DESC ROWS UNBOUNDED PRECEDING)
+            ) SELECT w.tid,w.latest_rank,w.live_rank,r.run_id,r.project_version_id,r.state,r.created_at,r.finished_at,
+                     a.attempt_id,a.worker_id,a.started_at,a.exit_code,a.failure_kind
+              FROM ranked w JOIN crawler.runs r ON r.run_id=w.run_id LEFT JOIN crawler.run_attempts a ON a.attempt_id=r.active_attempt_id
+              WHERE w.latest_rank=1 OR (w.live_rank=1 AND w.state IN ('LEASED','RUNNING'))""",
+                (json.dumps(sched),json.dumps(tpl),list(tpl),json.dumps(barriers)))
+            result: dict[str, dict] = {}
+            for raw in cur.fetchall():
+                row = dict(raw)
+                bucket = result.setdefault(str(row.pop("tid")), {})
+                latest, live = row.pop("latest_rank"), row.pop("live_rank")
+                if latest == 1:
+                    bucket["last"] = row
+                if live == 1 and row["state"] in {"LEASED", "RUNNING"}:
+                    bucket["active"] = row
+        return result
+
+    @staticmethod
+    def _task_card_run_is_recent(run: dict, now: datetime) -> bool:
+        if not run:
+            return False
+        if run.get("state") in {"LEASED", "RUNNING"}:
+            return True
+        ts = run.get("finished_at") or run.get("started_at") or run.get("created_at")
+        if isinstance(ts, str):
+            try:
+                ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except ValueError:
+                return False
+        if not isinstance(ts, datetime):
+            return False
+        stamp = ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+        return -300 <= (now - stamp).total_seconds() <= 86400
+
     def list_taskpyro_tasks(self) -> dict:
         schedules = self.list_schedules(100).get("schedules", [])
         sched_by_id = {s["schedule_id"]: s for s in schedules}
-        runs = self.list_runs(80)
-        run_to_sched, run_to_tpl = self._resolve_runs_ownership(runs)
         task_meta = self._latest_entity_map("task")
+        # The public schedules list is capped. An edited/paused task may reference an older
+        # schedule; never substitute another schedule's enabled status when the real row is missing.
+        missing_sids = {str((tm.get("payload") or {}).get("active_schedule_id") or "")
+                        for tm in task_meta.values() if tm.get("action") != "DELETE"} - set(sched_by_id) - {""}
+        if missing_sids:
+            with self.transaction() as cur:
+                cur.execute(self._SCHEDULE_SELECT + " WHERE s.schedule_id = ANY(%s)", (sorted(missing_sids),))
+                sched_by_id.update((row["schedule_id"], self._format_schedule(row)) for row in cur.fetchall())
         runtimes: list[dict] | None = None
         retired_sids: set[str] = set()
         mapped_active_sids: dict[str, str] = {}
@@ -14847,12 +15015,6 @@ if __name__ == "__main__":
             asid = str(pl.get("active_schedule_id") or "").strip()
             if asid and asid != tid:
                 mapped_active_sids[asid] = tid
-
-        # Count how many visible tasks share each (worker_id, project_id) pair so
-        # legacy unattributed runs never cross-contaminate sibling tasks.
-        pair_task_counts: dict[tuple[str, str], int] = {}
-        def _count_pair(w_id: str, p_id: str):
-            pair_task_counts[(w_id, p_id)] = pair_task_counts.get((w_id, p_id), 0) + 1
 
         raw_entries: list[dict] = []
         seen_ids = set()
@@ -14866,10 +15028,12 @@ if __name__ == "__main__":
             seen_ids.add(sid)
             tp = (tm or {}).get("payload") or {}
             active_sid = str(tp.get("active_schedule_id") or sid)
-            eff_sched = sched_by_id.get(active_sid, s)
+            eff_sched = sched_by_id.get(active_sid)
+            if eff_sched is None:
+                seen_ids.discard(sid)  # Render the metadata below as an unresolved schedule, not the retired definition.
+                continue
             proj_id = tp.get("project_id") or (str(eff_sched.get("project_version_id") or "").split("@")[0] or "-")
             wid = tp.get("worker_id") or eff_sched["worker_id"]
-            _count_pair(wid, proj_id)
             owned_sids = {sid, active_sid, *[str(x) for x in (tp.get("retired_schedule_ids") or []) if x]}
             tpl_id = tp.get("template_id") or eff_sched["template_id"]
             raw_entries.append({
@@ -14884,7 +15048,6 @@ if __name__ == "__main__":
             eff_sched2 = sched_by_id.get(active_sid2) if active_sid2 else None
             wid = tp.get("worker_id") or self._default_worker_id()
             proj_id = tp.get("project_id") or "default-project"
-            _count_pair(wid, proj_id)
             owned_sids2 = {tid, *[x for x in (active_sid2, *(tp.get("retired_schedule_ids") or [])) if x]}
             tpl_id2 = tp.get("template_id") or f"tpl-{tid}"
             raw_entries.append({
@@ -14892,52 +15055,17 @@ if __name__ == "__main__":
                 "tp": tp, "proj_id": proj_id, "wid": wid, "tpl_id": tpl_id2, "owned_sids": owned_sids2,
             })
 
-        def _match_task_run(r: dict, entry: dict) -> bool:
-            rid = str(r.get("run_id") or "")
-            if not rid:
-                return False
-            owner_sid = run_to_sched.get(rid)
-            if owner_sid:
-                return owner_sid in entry["owned_sids"]
-            owner_tpl = run_to_tpl.get(rid)
-            if owner_tpl:
-                tid_cur = entry["tid"]
-                return owner_tpl == entry["tpl_id"] or owner_tpl == f"tpl-{tid_cur}" or owner_tpl.startswith(f"tpl-{tid_cur[:42]}-")
-            # Fallback for legacy unattributed runs ONLY when this is the sole task on (worker_id, project_id)
-            if pair_task_counts.get((entry["wid"], entry["proj_id"]), 0) <= 1:
-                return r.get("worker_id") == entry["wid"] and str(r.get("project_version_id") or "").startswith(entry["proj_id"] + "@")
-            return False
-
+        owned = self._task_card_run_candidates(raw_entries)
         now_utc = datetime.now(timezone.utc)
-        today_cst = (now_utc + timedelta(hours=8)).date()
-
-        def _is_run_today_or_live(r: dict | None) -> bool:
-            if not r:
-                return False
-            if str(r.get("state") or "").upper() in {"LEASED", "RUNNING"}:
-                return True
-            ts = r.get("finished_at") or r.get("started_at") or r.get("created_at")
-            if not ts:
-                return False
-            if isinstance(ts, str):
-                try:
-                    ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                except ValueError:
-                    return False
-            if isinstance(ts, datetime):
-                dt_utc = ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-                if (dt_utc + timedelta(hours=8)).date() == today_cst:
-                    return True
-                age_sec = (now_utc - dt_utc).total_seconds()
-                return -300 <= age_sec <= 24 * 3600
-            return False
+        def _is_run_today_or_live(run):
+            return self._task_card_run_is_recent(run, now_utc)
 
         out = []
         matched_pairs: list[tuple[dict, dict | None, dict | None]] = []
         run_ids_for_tel: list = []
         for entry in raw_entries:
-            last_run = next((r for r in runs if _match_task_run(r, entry)), None)
-            active_run = next((r for r in runs if r.get("state") in {"LEASED", "RUNNING"} and _match_task_run(r, entry)), None)
+            by_kind = owned.get(entry["tid"], {})
+            last_run, active_run = by_kind.get("last"), by_kind.get("active")
             matched_pairs.append((entry, last_run, active_run))
             for target_r in (active_run, last_run):
                 if target_r and target_r.get("run_id") and _is_run_today_or_live(target_r) and target_r["run_id"] not in run_ids_for_tel:
@@ -14958,19 +15086,16 @@ if __name__ == "__main__":
             proj_id = entry["proj_id"]
             wid = entry["wid"]
             tpl_id = entry["tpl_id"]
-            tel_target = active_run or (last_run if _is_run_today_or_live(last_run) else None)
-            if last_run:
-                last_run = dict(last_run)
-                last_run.pop("telemetry", None)
-                if tel_target is not None:
-                    lr_tel = tel_by_run.get(str(tel_target.get("run_id") or ""))
-                    if lr_tel:
-                        last_run["telemetry"] = lr_tel
-            elif active_run:
-                last_run = dict(active_run)
-                lr_tel = tel_by_run.get(str(active_run.get("run_id") or ""))
-                if lr_tel:
-                    last_run["telemetry"] = lr_tel
+            def with_own_telemetry(run):
+                if not run:
+                    return None
+                row = dict(run)
+                row.pop("telemetry", None)
+                telemetry = tel_by_run.get(str(row["run_id"])) if _is_run_today_or_live(row) else None
+                if telemetry:
+                    row["telemetry"] = telemetry
+                return row
+            last_run, active_run = with_own_telemetry(last_run), with_own_telemetry(active_run)
             today_has_error = bool(
                 not active_run and last_run and _is_run_today_or_live(last_run)
                 and last_run.get("state") in {"FAILED", "TIMED_OUT", "LOST"}
@@ -15019,10 +15144,11 @@ if __name__ == "__main__":
                     "sched_rule": rule_txt,
                     "next_run": eff_sched.get("next_run_at") or "",
                     "last_run": last_run,
+                    "active_run": active_run,
                     "active_run_id": active_run["run_id"] if active_run else "",
                     "is_running": bool(active_run),
                     "has_error": today_has_error,
-                    "active": eff_sched.get("state") == "ACTIVE" or eff_sched.get("enabled") is not False,
+                    "active": bool(eff_sched.get("enabled")),
                 })
             else:
                 trig2 = tp.get("trigger_kind") or (eff_sched["trigger_kind"] if eff_sched else "IMMEDIATE")
@@ -15060,10 +15186,11 @@ if __name__ == "__main__":
                     "sched_rule": rule_txt2,
                     "next_run": (eff_sched.get("next_run_at") or "") if eff_sched else "",
                     "last_run": last_run,
+                    "active_run": active_run,
                     "active_run_id": active_run["run_id"] if active_run else "",
                     "is_running": bool(active_run),
                     "has_error": today_has_error,
-                    "active": (eff_sched.get("state") == "ACTIVE" or eff_sched.get("enabled") is not False) if eff_sched else True,
+                    "active": bool(eff_sched.get("enabled")) if eff_sched else trig2 == "IMMEDIATE",
                 })
         out.sort(key=lambda x: (not x["active"], x["id"]))
         return {"tasks": out}
@@ -15439,7 +15566,7 @@ if __name__ == "__main__":
     # and full package deployments. It identifies the *running management build*, not
     # whichever whole-package VERSION file an older installer left on disk. Release
     # tests require this value to match the source archive's VERSION before shipment.
-    MANAGEMENT_BUILD_VERSION = "v1.0.21"
+    MANAGEMENT_BUILD_VERSION = "v1.0.22"
 
     @staticmethod
     def _installed_bundle_version() -> str | None:
@@ -16693,6 +16820,16 @@ if __name__ == "__main__":
         return len(new_events)
 
     def _patrol_auto_backfill_partial_failures(self, actor: str, key: str) -> list[dict]:
+        def timestamp(value):
+            if isinstance(value, str):
+                try:
+                    value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                except ValueError:
+                    return None
+            if not isinstance(value, datetime):
+                return None
+            return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
         task_meta = self._latest_entity_map("task")
         candidates: list[dict] = []
         for tid, ent in task_meta.items():
@@ -16703,15 +16840,10 @@ if __name__ == "__main__":
             pri_tpl = str(pl.get("template_id") or "").strip()
             wid = str(pl.get("worker_id") or "").strip()
             if bf_tpl and pri_tpl and wid:
-                cfg_at_dt = None
                 raw_at = str(pl.get("backfill_configured_at") or "").strip()
-                if raw_at:
-                    try:
-                        cfg_at_dt = datetime.fromisoformat(raw_at.replace("Z", "+00:00"))
-                        if cfg_at_dt.tzinfo is None:
-                            cfg_at_dt = cfg_at_dt.replace(tzinfo=timezone.utc)
-                    except Exception:
-                        cfg_at_dt = None
+                cfg_at_dt = timestamp(raw_at) if raw_at else None
+                if raw_at and cfg_at_dt is None:
+                    continue  # An invalid cutoff must not enable replay of unknown history.
                 owned_sids = {
                     s for s in [
                         str(pl.get("active_schedule_id") or "").strip(),
@@ -16777,19 +16909,15 @@ if __name__ == "__main__":
                 l_state = str(latest.get("state") or "").upper()
                 if rid in handled_set or l_state not in {"FAILED", "TIMED_OUT"}:
                     continue
-                created_at = latest.get("created_at")
-                if isinstance(created_at, str):
-                    try:
-                        created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-                    except Exception:
-                        created_at = None
-                if created_at is not None:
-                    if created_at.tzinfo is None:
-                        created_at = created_at.replace(tzinfo=timezone.utc)
-                    if created_at < cutoff_dt:
-                        continue
-                    if item["configured_at"] is not None and created_at < item["configured_at"]:
-                        continue
+                created_at = timestamp(latest.get("created_at"))
+                end_raw = latest.get("finished_at")
+                ended_at = timestamp(end_raw) if end_raw is not None else created_at
+                # A 24-hour job can have failed just now: age the terminal EVENT, not the start.
+                # Still do not replay a job started before the backfill policy existed.
+                if (created_at is None or ended_at is None or ended_at < created_at
+                        or ended_at < cutoff_dt or ended_at > now_dt + timedelta(minutes=5)
+                        or (item["configured_at"] is not None and created_at < item["configured_at"])):
+                    continue
                 if l_state == "FAILED":
                     cond_ok, cond_note = self._workflow_step_condition_met(cur, latest["run_id"], latest["state"], "ON_PARTIAL_TECH_FAIL")
                 else:

@@ -38,8 +38,20 @@ detect_host_ip() {
   echo "${ip:-127.0.0.1}"
 }
 
+if [[ -L .env || ( -e .env && ! -f .env ) ]]; then
+  echo "ERROR: .env must be a regular private file (no symlinks)." >&2
+  exit 1
+fi
 if [ ! -f .env ]; then
-  HOST_IP="$(detect_host_ip)"
+  HOST_IP="${SPIDERPRO_PUBLIC_HOST:-$(detect_host_ip)}"
+  if ! [[ "$HOST_IP" =~ ^[A-Za-z0-9_.:-]+(,[A-Za-z0-9_.:-]+)*$ ]]; then
+    echo 'ERROR: invalid SPIDERPRO_PUBLIC_HOST (expected comma-separated DNS/IP names).' >&2; exit 1
+  fi
+  UI_SET="${SPIDERPRO_UI_PORT:-18446}"; EDGE_SET="${SPIDERPRO_EDGE_PORT:-18443}"
+  for port in "$UI_SET" "$EDGE_SET"; do
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { echo 'ERROR: invalid published port' >&2; exit 1; }
+  done
+  [[ "$UI_SET" != "$EDGE_SET" ]] || { echo 'ERROR: UI and Worker edge require distinct ports' >&2; exit 1; }
   PG_PW="$(gen_secret)"
   REDIS_PW="$(gen_secret)"
   umask 077
@@ -51,8 +63,8 @@ POSTGRES_PASSWORD=${PG_PW}
 REDIS_PASSWORD=${REDIS_PW}
 
 SPIDERPRO_PUBLIC_HOST=${HOST_IP}
-SPIDERPRO_UI_PORT=18446
-SPIDERPRO_EDGE_PORT=18443
+SPIDERPRO_UI_PORT=${SPIDERPRO_UI_PORT:-18446}
+SPIDERPRO_EDGE_PORT=${SPIDERPRO_EDGE_PORT:-18443}
 SPIDERPRO_REQUIRE_AUTH=1
 SPIDERPRO_ALLOWED_HOSTS=*
 SPIDERPRO_DEFAULT_ADMIN_PASSWORD=admin123
@@ -67,34 +79,52 @@ EOF
   chmod 600 .env
   echo "[spiderpro] Generated private .env (chmod 600) with SPIDERPRO_PUBLIC_HOST=${HOST_IP}"
 else
-  echo "[spiderpro] Reusing existing .env"
+  if [[ ! -O .env ]] || ! chmod 600 .env; then
+    echo "ERROR: existing .env must belong to the installer and be private." >&2
+    exit 1
+  fi
+  echo "[spiderpro] Reusing private .env"
 fi
 
-set -a
-# shellcheck disable=SC1091
-source .env
-set +a
-
-UI_PORT="${SPIDERPRO_UI_PORT:-18446}"
-EDGE_PORT="${SPIDERPRO_EDGE_PORT:-18443}"
-DISPLAY_HOST="${SPIDERPRO_PUBLIC_HOST:-127.0.0.1}"
+# Let Compose parse .env itself; do not source an edited file as shell code.
+# Only harmless human-display values are read here. Actual host ports come from Docker.
+DISPLAY_HOST="${SPIDERPRO_PUBLIC_HOST:-$(sed -n 's/^SPIDERPRO_PUBLIC_HOST=//p' .env | tail -n 1)}"
+DISPLAY_HOST="${DISPLAY_HOST%%,*}"
+if ! [[ "$DISPLAY_HOST" =~ ^[a-zA-Z0-9_.:-]+$ ]]; then DISPLAY_HOST=127.0.0.1; fi
+if [[ "$DISPLAY_HOST" == *:* ]]; then DISPLAY_HOST="[$DISPLAY_HOST]"; fi
 
 echo "[spiderpro] Building and starting PostgreSQL 17, Redis 7, and SpiderPro Master..."
 docker compose up -d --build
-
-echo "[spiderpro] Waiting for HTTPS health check on https://127.0.0.1:${UI_PORT}/healthz ..."
+CID="$(docker compose ps -q master)"
+if ! [[ "$CID" =~ ^[0-9a-fA-F]{12,64}$ ]]; then
+  echo "ERROR: no unique running Master container in this Compose project." >&2
+  exit 1
+fi
+mapped_port() {
+  local result p
+  result="$(docker compose port master "$1")" || return 1
+  result="${result%%$'\n'*}"
+  p="${result##*:}"
+  [[ "$p" =~ ^[0-9]{1,5}$ ]] && ((10#$p >= 1 && 10#$p <= 65535)) || return 1
+  printf '%s' "$p"
+}
+UI_PORT="$(mapped_port 18446)" && EDGE_PORT="$(mapped_port 18443)" || { echo 'ERROR: Master ports not published' >&2; exit 1; }
+echo "[spiderpro] Waiting for this Master container and its mapped HTTPS port ${UI_PORT}..."
 READY=0
+CHECK_DIR="$(mktemp -d)"; chmod 700 "$CHECK_DIR"
+trap 'rm -f -- "$CHECK_DIR/ca.crt"; rmdir -- "$CHECK_DIR"' EXIT
 for _ in $(seq 1 60); do
-  if curl -skf "https://127.0.0.1:${UI_PORT}/healthz" >/dev/null 2>&1; then
-    READY=1
-    break
+  # Both gates matter: another process on an old/default port must never satisfy this check.
+  if [[ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$CID" 2>/dev/null)" == healthy ]] &&
+     [[ "$(docker compose ps -q master)" == "$CID" ]] &&
+     docker exec "$CID" cat /data/secrets/pki/ca.crt > "$CHECK_DIR/ca.crt" 2>/dev/null &&
+     curl --noproxy '*' --cacert "$CHECK_DIR/ca.crt" --silent --fail --max-time 3 "https://127.0.0.1:${UI_PORT}/healthz" >/dev/null 2>&1; then
+    READY=1; break
   fi
   sleep 2
 done
-
-if [ "$READY" -ne 1 ]; then
-  echo "ERROR: SpiderPro Master did not become healthy within 120s. Recent logs:" >&2
-  docker compose logs --tail=80 master >&2
+if [[ "$READY" != 1 ]]; then
+  echo 'ERROR: this Master container or its verified HTTPS listener is not ready. Inspect docker compose ps and private Master logs on the host.' >&2
   exit 1
 fi
 
@@ -105,8 +135,8 @@ cat <<EOF
 ------------------------------------------------------------------------
  Web UI (HTTPS) : https://${DISPLAY_HOST}:${UI_PORT}/spiderpro
  Worker mTLS    : ${DISPLAY_HOST}:${EDGE_PORT}
- Initial Login  : admin / ${SPIDERPRO_DEFAULT_ADMIN_PASSWORD:-admin123}
-                  (Please change password in Profile after first login)
+ Initial Login  : admin (initial password in the private .env file on first install)
+                  Change it in Profile after first login; it is not printed here.
 ------------------------------------------------------------------------
  Useful commands (run inside ${SCRIPT_DIR}):
    docker compose ps

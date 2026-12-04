@@ -22,7 +22,8 @@ SpiderPro 将 Web UI 的网络安全与认证边界下沉到最前端入口 `pub
   - 浏览器访问 `/spiderpro` 仅展示全屏登录门禁，未登录访问任意 `/api/v1/*` 接口统一返回 `401 Unauthorized`；
   - 禁用自动桥接恢复接口 `POST /api/v1/users/bridge-resume`（固定返回 `403`）；
   - 登录接口内置 **5 次连续失败速率限制**，防止暴力猜解；
-  - 登录成功后签发 **`HttpOnly; SameSite=Lax; Secure`** 会话 Cookie（浏览器 JS 不可窃取），F5 刷新无感续持，点击 **注销**（`POST /api/v1/users/logout`）立即服务端失效，复用旧 Cookie 即刻返回 `401`。
+  - HTTPS 登录默认勾选 **在此设备记住登录 7 天**：自本次认证起固定 7×24 小时，刷新、同一浏览器配置重新打开，或管理端重启/同库升级，不需要重复输入。公用设备取消勾选，此时只发浏览器会话 Cookie，服务器最多保留 12 小时（使用浏览器「恢复上次会话」时需主动退出）。
+  - 浏览器仅接收随机 `HttpOnly; SameSite=Lax; Secure` Cookie；服务端按哈希、过期及撤销记录验证。不会用密码或身份令牌写入 localStorage，浏览器密码管理器的自动填充独立于此设置。退出只撤销本次会话；改密、管理员重置密码或删除/停用账号，已有会话立即失效。清理站点 Cookie、切换域名或无痕窗口也需重新登录。
 - **Host / Origin 与跨站防护**：严格校验单 `Host` 头与 `Origin` / `Sec-Fetch-Site: cross-site`，杜绝 DNS Rebinding 与 CSRF 攻击。
 
 ---
