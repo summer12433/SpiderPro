@@ -1914,6 +1914,7 @@ class ManagementService:
         self._last_live_stream_sweep_ts: float = 0.0
         self._telemetry_cache: OrderedDict[tuple[str, tuple[str, ...]], tuple] = OrderedDict()
         self._telemetry_cache_lock = threading.Lock()
+        self._telemetry_miss_lock = threading.Lock()
         self._telemetry_cache_max = 256
         self._portable_heartbeats: OrderedDict[str, dict] = OrderedDict()
         self._portable_hb_db_last: OrderedDict[str, float] = OrderedDict()
@@ -4110,7 +4111,7 @@ class ManagementService:
         stream_clause = "('STDOUT', 'STDERR', 'EVENT')" if include_stderr else "('STDOUT', 'EVENT')"
         stream_key = ("STDOUT", "STDERR", "EVENT") if include_stderr else ("STDOUT", "EVENT")
         cur.execute(
-            f"SELECT run_id, stream, COUNT(*) AS rec_cnt, COALESCE(MAX(seq), -1) AS max_seq "
+            f"SELECT run_id, stream, COUNT(*) AS rec_cnt, COALESCE(MIN(seq), 0) AS min_seq, COALESCE(MAX(seq), -1) AS max_seq "
             f"FROM crawler.stream_records WHERE run_id = ANY(%s) AND stream IN {stream_clause} "
             f"GROUP BY run_id, stream",
             (unique_ids,),
@@ -4178,20 +4179,21 @@ class ManagementService:
             return result
 
         # Production path: per-(run_id, stream) signatures enable O(delta) incremental parsing.
-        sig_maps: dict[str, dict[str, tuple[int, int]]] = {}
+        sig_maps: dict[str, dict[str, tuple[int, int, int]]] = {}
         rid_by_key: dict[str, object] = {}
         for srow in sig_rows:
             rid = srow["run_id"]
             rk = str(rid)
             st = str(srow["stream"])
             cnt = int(srow.get("rec_cnt") or 0)
+            min_s = int(srow.get("min_seq") if srow.get("min_seq") is not None else 0)
             mseq = int(srow.get("max_seq") if srow.get("max_seq") is not None else -1)
-            sig_maps.setdefault(rk, {})[st] = (cnt, mseq)
+            sig_maps.setdefault(rk, {})[st] = (cnt, min_s, mseq)
             rid_by_key[rk] = rid
 
         result = {}
         full_miss_ids: list = []
-        delta_candidates: list[tuple[object, str, tuple, dict[str, tuple[int, int]], _RunTelemetryAccumulator, list[tuple[str, int, int]]]] = []
+        delta_candidates: list[tuple[object, str, tuple, dict[str, tuple[int, int, int]], _RunTelemetryAccumulator, list[tuple[str, int, int]]]] = []
 
         for rk, new_map in sig_maps.items():
             sig_key = tuple(sorted(new_map.items()))
@@ -4208,17 +4210,23 @@ class ManagementService:
                         hit_tel = self._clone_telemetry(cached[-1])
                     elif cached is not None and len(cached) == 3 and isinstance(cached[1], _RunTelemetryAccumulator):
                         old_map = dict(cached[0])
-                        # Incremental fast-path only when every stream is strictly contiguous (single attempt,
-                        # rec_cnt == max_seq + 1) and monotonically growing.
-                        contiguous_ok = all(cnt == mseq + 1 for cnt, mseq in new_map.values()) and all(
-                            cnt == mseq + 1 for cnt, mseq in old_map.values()
+                        # Incremental fast-path for contiguous single-attempt streams (supports both 0-based and 1-based seq).
+                        def _is_contig(tup):
+                            if len(tup) == 3:
+                                c, mn, mx = tup
+                                return c == (mx - mn + 1)
+                            c, mx = tup
+                            return c == (mx + 1)
+                        contiguous_ok = all(_is_contig(v) for v in new_map.values()) and all(
+                            _is_contig(v) for v in old_map.values()
                         )
                         if contiguous_ok and set(old_map.keys()).issubset(new_map.keys()):
                             streams_to_fetch: list[tuple[str, int, int]] = []
                             monotonic = True
-                            for st, (new_cnt, new_max) in new_map.items():
-                                old_cnt, old_max = old_map.get(st, (0, -1))
-                                if new_cnt < old_cnt or new_max < old_max:
+                            for st, (new_cnt, new_min, new_max) in new_map.items():
+                                old_val = old_map.get(st, (0, new_min, -1))
+                                old_cnt, old_min, old_max = old_val if len(old_val) == 3 else (old_val[0], 0, old_val[1])
+                                if new_cnt < old_cnt or new_max < old_max or (old_cnt > 0 and new_min != old_min):
                                     monotonic = False
                                     break
                                 if new_cnt > old_cnt:
@@ -4262,29 +4270,64 @@ class ManagementService:
                         cache.popitem(last=False)
 
         if full_miss_ids:
-            cur.execute(
-                f"SELECT run_id, stream, seq, data FROM crawler.stream_records "
-                f"WHERE run_id = ANY(%s) AND stream IN {stream_clause} "
-                f"ORDER BY run_id, stream, seq",
-                (full_miss_ids,),
-            )
-            recs_map: dict[str, list[dict]] = {}
-            for rec in cur.fetchall():
-                recs_map.setdefault(str(rec["run_id"]), []).append(rec)
-            for rid in full_miss_ids:
-                rk = str(rid)
-                acc = _RunTelemetryAccumulator()
-                acc.feed_records(recs_map.get(rk, []))
-                parsed = acc.snapshot()
-                result[rk] = self._clone_telemetry(parsed)
-                if cache is not None and lock is not None and rk in sig_maps:
-                    ck = (rk, stream_key)
-                    sig_key = tuple(sorted(sig_maps[rk].items()))
-                    with lock:
-                        cache[ck] = (sig_key, acc, parsed)
-                        cache.move_to_end(ck)
-                        while len(cache) > max_entries:
-                            cache.popitem(last=False)
+            miss_lock = getattr(self, "_telemetry_miss_lock", None)
+            if miss_lock is None:
+                miss_lock = threading.Lock()
+                self._telemetry_miss_lock = miss_lock
+            with miss_lock:
+                # Re-check cache in case another concurrent request already parsed these runs.
+                still_missing: list = []
+                for rid in full_miss_ids:
+                    rk = str(rid)
+                    sig_key = tuple(sorted(sig_maps[rk].items())) if rk in sig_maps else None
+                    rehit = None
+                    if cache is not None and lock is not None and sig_key is not None:
+                        ck = (rk, stream_key)
+                        with lock:
+                            cached = cache.get(ck)
+                            if cached is not None and cached[0] == sig_key:
+                                cache.move_to_end(ck)
+                                rehit = self._clone_telemetry(cached[-1])
+                    if rehit is not None:
+                        result[rk] = rehit
+                    else:
+                        still_missing.append(rid)
+                if still_missing:
+                    cur.execute(
+                        f"SELECT run_id, stream, seq, data FROM crawler.stream_records "
+                        f"WHERE run_id = ANY(%s) AND stream IN {stream_clause} "
+                        f"ORDER BY run_id, stream, seq",
+                        (still_missing,),
+                    )
+                    accs: dict[str, _RunTelemetryAccumulator] = {str(rid): _RunTelemetryAccumulator() for rid in still_missing}
+                    fetchmany_fn = getattr(cur, "fetchmany", None)
+                    if callable(fetchmany_fn):
+                        while True:
+                            batch = fetchmany_fn(2048)
+                            if not batch:
+                                break
+                            for rec in batch:
+                                acc = accs.get(str(rec["run_id"]))
+                                if acc is not None:
+                                    acc.feed_records([rec])
+                    else:
+                        for rec in cur.fetchall():
+                            acc = accs.get(str(rec["run_id"]))
+                            if acc is not None:
+                                acc.feed_records([rec])
+                    for rid in still_missing:
+                        rk = str(rid)
+                        acc = accs[rk]
+                        parsed = acc.snapshot()
+                        result[rk] = self._clone_telemetry(parsed)
+                        if cache is not None and lock is not None and rk in sig_maps:
+                            ck = (rk, stream_key)
+                            sig_key = tuple(sorted(sig_maps[rk].items()))
+                            with lock:
+                                cache[ck] = (sig_key, acc, parsed)
+                                cache.move_to_end(ck)
+                                while len(cache) > max_entries:
+                                    cache.popitem(last=False)
         return result
 
     def dashboard_activity(self, *, project_scope: tuple[str, ...] | None = None) -> dict:
@@ -15678,7 +15721,7 @@ if __name__ == "__main__":
     # and full package deployments. It identifies the *running management build*, not
     # whichever whole-package VERSION file an older installer left on disk. Release
     # tests require this value to match the source archive's VERSION before shipment.
-    MANAGEMENT_BUILD_VERSION = "v1.0.26"
+    MANAGEMENT_BUILD_VERSION = "v1.0.27"
 
     @staticmethod
     def _installed_bundle_version() -> str | None:

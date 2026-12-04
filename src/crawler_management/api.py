@@ -1057,19 +1057,21 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         if not hasattr(service, "execute_unattended_patrol"):
             return
         warm_dist = getattr(service, "list_distributed_environments", None)
-        if callable(warm_dist):
-            def _warm_dist_bg():
-                try:
-                    warm_dist()
-                except Exception:
-                    pass
-            threading.Thread(target=_warm_dist_bg, name="sp-dist-warm", daemon=True).start()
         with patrol_lock:
             existing = patrol_state["thread"]
             if existing is not None and existing.is_alive():
                 return
             stop_ev = threading.Event()
             delay = patrol_initial_delay if initial_delay is None else initial_delay
+            if callable(warm_dist):
+                def _warm_dist_bg():
+                    if stop_ev.wait(45.0):
+                        return
+                    try:
+                        warm_dist()
+                    except Exception:
+                        pass
+                threading.Thread(target=_warm_dist_bg, name="sp-dist-warm", daemon=True).start()
 
             def _patrol_worker():
                 if delay > 0 and stop_ev.wait(delay):

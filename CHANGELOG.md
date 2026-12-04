@@ -2,6 +2,13 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.27] - 2026-12-04
+
+### Cold-boot metrics telemetry stampede & startup warmup hardening
+- Defer the background `list_distributed_environments()` cache warmup thread in `api.py` (`_warm_dist_bg`) by `45s` guarded by `stop_ev.wait(45.0)` so `management-https` cold-start checks never contend with `pip`/`npm` environment probes.
+- Harden `_get_runs_telemetry_cached()` in `service.py`: serialize cold-miss parsing behind `_telemetry_miss_lock` with cache re-check (preventing multi-browser cold-start CPU stampedes on `/api/v1/metrics`), stream cold-miss `stream_records` in `2048`-row batches instead of buffering all log bytes in RAM, and support both 0-based and 1-based contiguous sequences (`min_seq`) in the O(delta) incremental cache fast-path.
+- **Upgrade:** management-only update (Schema remains at `0048`; Worker binaries and host `bin/public-ui-proxy.py` remain unchanged).
+
 ## [v1.0.26] - 2026-12-04
 
 ### Apple HIG full UI redesign, metrics trend full-width fix & non-overview fast reload
