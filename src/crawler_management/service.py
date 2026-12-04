@@ -1906,6 +1906,9 @@ class ManagementService:
         self.deployments = DeploymentLedger(self)
         self._cache_lock = threading.Lock()
         self._live_pkg_cache: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
+        self._live_pkg_inflight: set[str] = set()
+        self._run_log_bytes_cache: OrderedDict[str, int] = OrderedDict()
+        self._run_log_bytes_cache_max = 512
         self._run_tpl_cache: OrderedDict[str, str] = OrderedDict()
         self._local_master_wid_cache: OrderedDict[str, tuple[float, bool]] = OrderedDict()
         self._last_live_stream_sweep_ts: float = 0.0
@@ -7313,94 +7316,110 @@ class ManagementService:
         with self.transaction() as cur:
             cur.execute("""
                 SELECT * FROM (
-                    SELECT occurred_at, 'CORE'::text AS module, actor_kind, actor_id,
+                    (SELECT occurred_at, 'CORE'::text AS module, actor_kind, actor_id,
                            action, outcome, worker_id,
                            coalesce(run_id::text, dispatch_id::text, worker_id, '-') AS resource_id
                     FROM crawler.audit_events
                     WHERE action <> 'worker.identity.snapshot_refreshed'
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'RUNS'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT occurred_at, 'RUNS'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, NULL::text AS worker_id,
                            run_id::text AS resource_id
                     FROM crawler.management_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'SCHEDULES'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT occurred_at, 'SCHEDULES'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, NULL::text AS worker_id,
                            schedule_id AS resource_id
                     FROM crawler.schedule_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'ENVIRONMENTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT occurred_at, 'ENVIRONMENTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, worker_id,
                            profile_id AS resource_id
                     FROM crawler.environment_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'ALERTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT occurred_at, 'ALERTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, NULL::text AS worker_id,
                            coalesce(rule_id, alert_id::text, '-') AS resource_id
                     FROM crawler.alert_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'GOVERNANCE'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT occurred_at, 'GOVERNANCE'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, NULL::text AS worker_id,
                            resource_id
                     FROM crawler.platform_governance_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'SETTINGS'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT occurred_at, 'SETTINGS'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, NULL::text AS worker_id,
                            resource_id
                     FROM crawler.system_settings_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'OPERATIONS'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT occurred_at, 'OPERATIONS'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, NULL::text AS worker_id,
                            resource_id
                     FROM crawler.operations_hub_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'AUTOMATION'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT occurred_at, 'AUTOMATION'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, NULL::text AS worker_id,
                            resource_id
                     FROM crawler.automation_workflow_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT provisioned_at, 'ENVIRONMENTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT provisioned_at, 'ENVIRONMENTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            ('runtime.provision.' || lower(provision_kind)) AS action,
                            'accepted'::text AS outcome, worker_id, profile_id AS resource_id
                     FROM crawler.runtime_provision_runs
+                    ORDER BY provisioned_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT rotated_at, 'GOVERNANCE'::text AS module, 'operator'::text AS actor_kind, actor_id,
+                    (SELECT rotated_at, 'GOVERNANCE'::text AS module, 'operator'::text AS actor_kind, actor_id,
                            'credential.rotated'::text AS action, 'accepted'::text AS outcome,
                            NULL::text AS worker_id, (subject_actor_id || ':' || tenant_scope) AS resource_id
                     FROM crawler.credential_rotations
+                    ORDER BY rotated_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT processed_at, 'GOVERNANCE'::text AS module,
+                    (SELECT processed_at, 'GOVERNANCE'::text AS module,
                            'operator'::text AS actor_kind, actor_id,
                            ('notification.retry.' || lower(gateway_status)) AS action,
                            'accepted'::text AS outcome, NULL::text AS worker_id, channel_id AS resource_id
                     FROM crawler.notification_retry_jobs
+                    ORDER BY processed_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT occurred_at, 'ENVIRONMENTS'::text AS module,
+                    (SELECT occurred_at, 'ENVIRONMENTS'::text AS module,
                            'operator'::text AS actor_kind, actor_id,
                            action, 'accepted'::text AS outcome, worker_id,
                            coalesce(option_id::text, report_id::text, worker_id) AS resource_id
                     FROM crawler.runtime_install_audit
+                    ORDER BY occurred_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT executed_at, 'ENVIRONMENTS'::text AS module,
+                    (SELECT executed_at, 'ENVIRONMENTS'::text AS module,
                            'operator'::text AS actor_kind, actor_id,
                            ('runtime.env.' || lower(action_kind)) AS action,
                            'accepted'::text AS outcome, worker_id,
                            (env_name || '@' || target_env_path) AS resource_id
                     FROM crawler.runtime_env_lifecycle_runs
+                    ORDER BY executed_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT configured_at, 'AUTOMATION'::text AS module,
+                    (SELECT configured_at, 'AUTOMATION'::text AS module,
                            'operator'::text AS actor_kind, actor_id,
                            (CASE WHEN enabled THEN 'unattended.patrol.enabled' ELSE 'unattended.patrol.disabled' END) AS action,
                            'accepted'::text AS outcome, NULL::text AS worker_id,
                            ('interval=' || interval_seconds::text || 's') AS resource_id
                     FROM crawler.unattended_patrol_configs
+                    ORDER BY configured_at DESC LIMIT 400)
                     UNION ALL
-                    SELECT patrolled_at, 'AUTOMATION'::text AS module,
+                    (SELECT patrolled_at, 'AUTOMATION'::text AS module,
                            'operator'::text AS actor_kind, actor_id,
                            ('unattended.patrol.' || lower(trigger_mode)) AS action,
                            'accepted'::text AS outcome, NULL::text AS worker_id,
                            ('due=' || due_triggered_count::text || ',wf=' || workflows_advanced_count::text || ',al=' || alerts_evaluated_count::text) AS resource_id
                     FROM crawler.unattended_patrol_runs
+                    ORDER BY patrolled_at DESC LIMIT 400)
                 ) u
                 ORDER BY occurred_at DESC
                 LIMIT 400
@@ -10860,13 +10879,30 @@ if __name__ == "__main__":
         m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._+-]{0,63})", raw)
         return m.group(1) if m else "latest"
 
-    def _probe_live_pip_packages(self, profile_id: str, rt: dict, *, node_ent_map: dict | None = None) -> list[dict]:
+    def _schedule_live_pkg_refresh(self, cache_key: str, worker_fn) -> None:
+        """Refresh expired live package cache in the background at most once per key."""
+        inflight = getattr(self, "_live_pkg_inflight", None)
+        if inflight is None:
+            return
+        with self._get_cache_lock():
+            if cache_key in inflight:
+                return
+            inflight.add(cache_key)
+
+        def _bg():
+            try:
+                found = worker_fn()
+                self._cache_set("_live_pkg_cache", cache_key, (time.monotonic(), found), self._LIVE_PKG_CACHE_MAX)
+            except Exception:
+                pass
+            finally:
+                with self._get_cache_lock():
+                    inflight.discard(cache_key)
+
+        threading.Thread(target=_bg, name="sp-live-pkg-swr", daemon=True).start()
+
+    def _run_live_pip_probe(self, rt: dict, *, node_ent_map: dict | None = None) -> list[dict]:
         import subprocess
-        now_ts = time.monotonic()
-        cache_key = "pip:" + profile_id
-        cached = self._cache_get("_live_pkg_cache", cache_key)
-        if cached and (now_ts - cached[0]) < 180.0:
-            return list(cached[1])
         found: list[dict] = []
         wid = str(rt.get("worker_id") or "")
         py_path = str(rt.get("python_path") or "").strip()
@@ -10939,16 +10975,22 @@ if __name__ == "__main__":
                         break
             except Exception:
                 found = []
+        return found
+
+    def _probe_live_pip_packages(self, profile_id: str, rt: dict, *, node_ent_map: dict | None = None) -> list[dict]:
+        now_ts = time.monotonic()
+        cache_key = "pip:" + profile_id
+        cached = self._cache_get("_live_pkg_cache", cache_key)
+        if cached:
+            if (now_ts - cached[0]) >= 180.0:
+                self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_pip_probe(rt))
+            return list(cached[1])
+        found = self._run_live_pip_probe(rt, node_ent_map=node_ent_map)
         self._cache_set("_live_pkg_cache", cache_key, (now_ts, found), self._LIVE_PKG_CACHE_MAX)
         return list(found)
 
-    def _probe_live_npm_packages(self, profile_id: str, rt: dict) -> list[dict]:
+    def _run_live_npm_probe(self, rt: dict) -> list[dict]:
         import subprocess
-        now_ts = time.monotonic()
-        cache_key = "npm:" + profile_id
-        cached = self._cache_get("_live_pkg_cache", cache_key)
-        if cached and (now_ts - cached[0]) < 180.0:
-            return list(cached[1])
         found: list[dict] = []
         wid = str(rt.get("worker_id") or "")
         nd_path = str(rt.get("node_path") or "").strip()
@@ -10977,6 +11019,17 @@ if __name__ == "__main__":
                             })
                 except Exception:
                     found = []
+        return found
+
+    def _probe_live_npm_packages(self, profile_id: str, rt: dict) -> list[dict]:
+        now_ts = time.monotonic()
+        cache_key = "npm:" + profile_id
+        cached = self._cache_get("_live_pkg_cache", cache_key)
+        if cached:
+            if (now_ts - cached[0]) >= 180.0:
+                self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_npm_probe(rt))
+            return list(cached[1])
+        found = self._run_live_npm_probe(rt)
         self._cache_set("_live_pkg_cache", cache_key, (now_ts, found), self._LIVE_PKG_CACHE_MAX)
         return list(found)
 
@@ -14209,11 +14262,26 @@ if __name__ == "__main__":
             cur.execute("""SELECT target_task, max(purged_before) AS cutoff FROM crawler.platform_log_cleanups
                 WHERE target_task<>'' OR retention_days=0 GROUP BY target_task""")
             cutoffs = {r["target_task"]: r["cutoff"] for r in cur.fetchall()}
+            terminal_states = {"SUCCEEDED", "FAILED", "TIMED_OUT", "LOST", "CANCELLED"}
             run_ids = [str(r["run_id"]) for r in runs if r.get("run_id")]
-            if run_ids:
+            uncached_ids: list[str] = []
+            terminal_set = {str(r["run_id"]) for r in runs if r.get("run_id") and r.get("state") in terminal_states}
+            for rid in run_ids:
+                cached_b = self._cache_get("_run_log_bytes_cache", rid)
+                if cached_b is not None and rid in terminal_set:
+                    run_bytes_map[rid] = int(cached_b)
+                else:
+                    uncached_ids.append(rid)
+            if uncached_ids:
                 cur.execute("""SELECT run_id::text AS rid, SUM(octet_length(data))::bigint AS total_bytes
-                    FROM crawler.stream_records WHERE run_id = ANY(%s::uuid[]) GROUP BY run_id""", (run_ids,))
-                run_bytes_map = {br["rid"]: br["total_bytes"] for br in cur.fetchall()}
+                    FROM crawler.stream_records WHERE run_id = ANY(%s::uuid[]) GROUP BY run_id""", (uncached_ids,))
+                fetched_map = {br["rid"]: int(br["total_bytes"] or 0) for br in cur.fetchall()}
+                max_rb = int(getattr(self, "_run_log_bytes_cache_max", 512) or 512)
+                for rid in uncached_ids:
+                    total_b = fetched_map.get(rid, 0)
+                    run_bytes_map[rid] = total_b
+                    if rid in terminal_set:
+                        self._cache_set("_run_log_bytes_cache", rid, total_b, max_rb)
         windows = [int(policy["retention_days"])] if policy["auto_clean_enabled"] else []
         if days is not None:  # Optional caller filter, separate from the saved policy.
             windows.append(max(1, min(3650, int(days))))
@@ -15610,7 +15678,7 @@ if __name__ == "__main__":
     # and full package deployments. It identifies the *running management build*, not
     # whichever whole-package VERSION file an older installer left on disk. Release
     # tests require this value to match the source archive's VERSION before shipment.
-    MANAGEMENT_BUILD_VERSION = "v1.0.25"
+    MANAGEMENT_BUILD_VERSION = "v1.0.26"
 
     @staticmethod
     def _installed_bundle_version() -> str | None:

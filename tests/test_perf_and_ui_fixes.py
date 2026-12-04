@@ -384,6 +384,23 @@ class CssAndHtmlUiInvariantTests(unittest.TestCase):
         self.assertNotIn("三台节点", app_js)
         self.assertNotIn("三节点", app_js)
 
+        # v1.0.26 Apple HIG layout & non-overview fast-reload invariants
+        self.assertRegex(index_html, r'id="sp-boot-splash"[^>]*\bhidden\b')
+        self.assertIn("applyInitialHashRouteVisualOnly", app_js)
+        self.assertIn("sp-metrics-trend-svg", app_js)
+        self.assertRegex(redesign, r"\.sp-metrics-bento-84,\s*#sp-dash-metrics-mount\s+\.sp-metrics-bento-84\s*\{[^}]*grid-template-columns\s*:\s*minmax\(0,\s*1fr\)\s*!important")
+        self.assertRegex(redesign, r"#sp-dash-metrics-mount\s+\.equal-grid\s*\{[^}]*grid-template-columns\s*:\s*minmax\(0,\s*1fr\)\s*!important")
+        self.assertRegex(redesign, r"#app-shell:not\(\.light-theme\)\s+\.panel\s+h4,\s*#app-shell:not\(\.light-theme\)\s+\.detail-box\s+h4\s*\{[^}]*color\s*:\s*#f5f5f7\s*!important")
+        self.assertRegex(redesign, r"#app-shell\s+label\.tp-chk-row\s*\{[^}]*display\s*:\s*inline-flex\s*!important")
+        self.assertRegex(redesign, r"@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*#app-shell#app-shell#app-shell\s+\*")
+
+    def test_favicon_returns_204_without_auth(self):
+        svc = mock.MagicMock()
+        cred = mgmt_api.Credential("ops", "operator", hashlib.sha256(b"unit-test-token-favicon-0123456789abcdef").hexdigest())
+        client = TestClient(mgmt_api.create_app(svc, (cred,)))
+        res = client.get("/favicon.ico")
+        self.assertEqual(res.status_code, 204)
+
 
 class ProjectsAndTasksPerfTests(unittest.TestCase):
     def _sample_schedules(self) -> list[dict]:

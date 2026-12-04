@@ -1056,6 +1056,14 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                 logger.warning("DEFAULT_ADMIN_BOOTSTRAP_FAILED", exc_info=True)
         if not hasattr(service, "execute_unattended_patrol"):
             return
+        warm_dist = getattr(service, "list_distributed_environments", None)
+        if callable(warm_dist):
+            def _warm_dist_bg():
+                try:
+                    warm_dist()
+                except Exception:
+                    pass
+            threading.Thread(target=_warm_dist_bg, name="sp-dist-warm", daemon=True).start()
         with patrol_lock:
             existing = patrol_state["thread"]
             if existing is not None and existing.is_alive():
@@ -3046,6 +3054,10 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     @app.get("/spiderpro", include_in_schema=False)
     def ui_index(request: Request):
         return _serve_spiderpro_asset(request, "index.html", "text/html")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def ui_favicon():
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @app.get("/spiderpro/app.js", include_in_schema=False)
     def ui_js(request: Request):

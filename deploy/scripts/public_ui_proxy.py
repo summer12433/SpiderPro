@@ -402,6 +402,8 @@ class Handler(BaseHTTPRequestHandler):
             values = self.headers.get_all(name) or []
             if len(values) > 1: return self.send_error_code(400)
             if values: headers[name] = values[0]
+        if 'gzip' in (self.headers.get('Accept-Encoding') or '').lower() and read != '/spiderpro':
+            headers['Accept-Encoding'] = 'gzip'
         cookie_raw = '; '.join(self.headers.get_all('Cookie') or [])
         cookie_match = re.search(r'(?:^|;\s*)tp_session=([A-Za-z0-9_-]{3,160})(?:;|$)', cookie_raw)
         cookie_tp_ses = cookie_match.group(1) if cookie_match else ''

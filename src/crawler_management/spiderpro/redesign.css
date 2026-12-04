@@ -4307,46 +4307,54 @@ tr:hover td { background: #f9fafb !important; }
  * ========================================================================= */
 :root,
 #app-shell.light-theme {
-  --sp-canvas: #edf2fb;
-  --sp-glass: rgba(255, 255, 255, 0.88);
-  --sp-glass-strong: rgba(255, 255, 255, 0.94);
-  --sp-glass-sub: rgba(255, 255, 255, 0.62);
-  --sp-rim: rgba(255, 255, 255, 0.92);
-  --sp-border: rgba(15, 23, 42, 0.08);
-  --sp-border-strong: rgba(15, 23, 42, 0.14);
-  --sp-text: #0f172a;
-  --sp-text-2: #334155;
-  --sp-muted: #64748b;
-  --sp-accent: #3b82f6;
-  --sp-accent-2: #6366f1;
-  --sp-accent-grad: linear-gradient(135deg, #3b82f6 0%, #6366f1 100%);
-  --sp-shadow: 0 12px 34px -10px rgba(30, 58, 138, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.94);
+  --sp-canvas: #f5f5f7;
+  --sp-surface: #ffffff;
+  --sp-surface-sub: #f9fafb;
+  --sp-glass: rgba(255, 255, 255, 0.78);
+  --sp-glass-strong: rgba(255, 255, 255, 0.92);
+  --sp-glass-sub: rgba(15, 23, 42, 0.032);
+  --sp-rim: rgba(255, 255, 255, 0.94);
+  --sp-border: rgba(0, 0, 0, 0.075);
+  --sp-border-strong: rgba(0, 0, 0, 0.14);
+  --sp-text: #1d1d1f;
+  --sp-text-2: #424245;
+  --sp-muted: #6e6e73;
+  --sp-accent: #0066cc;
+  --sp-accent-2: #0055b3;
+  --sp-accent-grad: linear-gradient(180deg, #0a74e0 0%, #0066cc 100%);
+  --sp-focus-ring: #0071e3;
+  --sp-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px -10px rgba(0, 0, 0, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.90);
   --sp-dock-shadow: 0 14px 36px -6px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96);
 }
 
 #app-shell:not(.light-theme) {
-  --sp-canvas: #050507;
-  --sp-glass: rgba(15, 16, 20, 0.94);
-  --sp-glass-strong: rgba(20, 22, 28, 0.96);
-  --sp-glass-sub: rgba(255, 255, 255, 0.035);
+  --sp-canvas: #090b10;
+  --sp-surface: #14171f;
+  --sp-surface-sub: #1c202a;
+  --sp-glass: rgba(20, 23, 31, 0.80);
+  --sp-glass-strong: rgba(26, 30, 40, 0.92);
+  --sp-glass-sub: rgba(255, 255, 255, 0.042);
   --sp-rim: rgba(255, 255, 255, 0.10);
-  --sp-border: rgba(255, 255, 255, 0.09);
+  --sp-border: rgba(255, 255, 255, 0.085);
   --sp-border-strong: rgba(255, 255, 255, 0.16);
-  --sp-text: #f4f4f5;
-  --sp-text-2: #d4d4d8;
+  --sp-text: #f5f5f7;
+  --sp-text-2: #d1d5db;
   --sp-muted: #9ca3af;
-  --sp-accent: #2dd4bf;
-  --sp-accent-2: #6366f1;
-  --sp-accent-grad: linear-gradient(135deg, #2dd4bf 0%, #3b82f6 100%);
-  --sp-shadow: 0 16px 40px -12px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --sp-dock-shadow: 0 18px 44px -6px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --sp-accent: #0066cc;
+  --sp-accent-2: #0a74e0;
+  --sp-accent-grad: linear-gradient(180deg, #0a74e0 0%, #0066cc 100%);
+  --sp-focus-ring: #38bdf8;
+  --sp-shadow: 0 2px 6px rgba(0, 0, 0, 0.36), 0 14px 32px -12px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --sp-dock-shadow: 0 18px 44px -6px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.10);
 }
 
-/* Atmospheric Silk-Aurora (Light) & Deep-Space Nebula (Dark) Canvas */
+/* Atmospheric Apple Canvas (restrained ambient wash in Light; obsidian depth in Dark) */
 html, body {
   min-height: 100%;
   background: var(--sp-canvas) !important;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 #app-shell {
   position: relative;
@@ -4365,20 +4373,18 @@ html, body {
 }
 #app-shell.light-theme::before {
   background:
-    radial-gradient(ellipse 60% 48% at 12% 10%, rgba(125, 211, 252, 0.34), transparent 62%),
-    radial-gradient(ellipse 55% 50% at 88% 12%, rgba(196, 181, 253, 0.30), transparent 64%),
-    radial-gradient(ellipse 52% 44% at 48% 92%, rgba(110, 231, 183, 0.24), transparent 62%),
-    linear-gradient(180deg, #eff4fc 0%, #e9eef9 100%);
+    radial-gradient(ellipse 64% 40% at 14% 0%, rgba(0, 102, 204, 0.065), transparent 62%),
+    radial-gradient(ellipse 56% 42% at 88% 4%, rgba(99, 102, 241, 0.05), transparent 64%),
+    #f5f5f7;
 }
 #app-shell:not(.light-theme) {
-  background: #050507 !important;
+  background: #090b10 !important;
   color: var(--sp-text) !important;
 }
 #app-shell:not(.light-theme)::before {
   background:
-    radial-gradient(ellipse 56% 32% at 50% 0%, rgba(45, 212, 191, 0.13), rgba(99, 102, 241, 0.09) 46%, transparent 78%),
-    radial-gradient(ellipse 40% 35% at 86% 24%, rgba(99, 102, 241, 0.08), transparent 70%),
-    #050507;
+    radial-gradient(ellipse 58% 30% at 50% 0%, rgba(10, 116, 224, 0.11), rgba(99, 102, 241, 0.05) 48%, transparent 78%),
+    #090b10;
 }
 
 .tp-svg-ico {
@@ -4851,7 +4857,7 @@ body.nav-collapsed .workspace {
   color: var(--sp-accent);
 }
 
-/* 4. Universal Liquid Glass / Obsidian Carbon Islands */
+/* 4. Content Layer Cards (Clean Apple Elevated Surfaces — No Blur on Content Cards) */
 .panel,
 .tp-card,
 .stat-card,
@@ -4861,11 +4867,11 @@ body.nav-collapsed .workspace {
 .tp-wf-clean-card,
 .tp-clean-alert-box,
 .worker-row-card {
-  background: var(--sp-glass) !important;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  border: 1px solid var(--sp-rim) !important;
-  border-radius: 22px !important;
+  background: var(--sp-surface) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid var(--sp-border) !important;
+  border-radius: 18px !important;
   box-shadow: var(--sp-shadow) !important;
 }
 #app-shell:not(.light-theme) .panel,
@@ -4877,8 +4883,9 @@ body.nav-collapsed .workspace {
 #app-shell:not(.light-theme) .tp-wf-clean-card,
 #app-shell:not(.light-theme) .tp-clean-alert-box,
 #app-shell:not(.light-theme) .worker-row-card {
+  background: var(--sp-surface) !important;
   border-color: var(--sp-border) !important;
-  border-radius: 20px !important;
+  border-radius: 18px !important;
   color: var(--sp-text) !important;
 }
 
@@ -4886,44 +4893,86 @@ body.nav-collapsed .workspace {
   margin-bottom: 16px !important;
 }
 .page-heading h2 {
-  font-size: 22px !important;
+  font-size: 24px !important;
   font-weight: 700 !important;
   letter-spacing: -0.025em !important;
+  line-height: 1.25 !important;
   color: var(--sp-text) !important;
 }
 .page-heading .subcopy,
 .page-heading p {
   color: var(--sp-muted) !important;
+  font-size: 13.5px !important;
 }
 .tp-dash-icon { display: none !important; }
 
-/* Luminous Buttons & Crisp Inputs */
+/* Apple HIG Buttons & Inputs */
 .primary-button,
 .tp-dark-btn {
   background: var(--sp-accent-grad) !important;
-  border: 0 !important;
+  border: 1px solid rgba(0, 0, 0, 0.08) !important;
   color: #ffffff !important;
   border-radius: 999px !important;
   font-weight: 600 !important;
-  box-shadow: 0 6px 18px -4px rgba(59, 130, 246, 0.42) !important;
+  min-height: 34px !important;
+  box-shadow: 0 2px 8px rgba(0, 102, 204, 0.24) !important;
+  transition: transform 0.14s ease, filter 0.14s ease, box-shadow 0.14s ease !important;
+}
+.primary-button:hover:not(:disabled),
+.tp-dark-btn:hover:not(:disabled) {
+  filter: brightness(1.06);
+  box-shadow: 0 4px 14px rgba(0, 102, 204, 0.30) !important;
+}
+.primary-button:active:not(:disabled),
+.tp-dark-btn:active:not(:disabled),
+.secondary-button:active:not(:disabled),
+.danger-button:active:not(:disabled) {
+  transform: scale(0.985);
 }
 #app-shell:not(.light-theme) .primary-button,
 #app-shell:not(.light-theme) .tp-dark-btn {
-  color: #050507 !important;
-  font-weight: 700 !important;
-  box-shadow: 0 6px 20px -4px rgba(45, 212, 191, 0.40) !important;
+  color: #ffffff !important;
+  font-weight: 600 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  box-shadow: 0 2px 10px rgba(0, 102, 204, 0.35) !important;
 }
 .secondary-button,
 .tp-toolbar-reset-btn {
-  background: var(--sp-glass-strong) !important;
+  background: var(--sp-surface) !important;
   border: 1px solid var(--sp-border-strong) !important;
   color: var(--sp-text) !important;
-  border-radius: 11px !important;
+  border-radius: 10px !important;
   font-weight: 500 !important;
+  min-height: 32px !important;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease !important;
+}
+#app-shell:not(.light-theme) .secondary-button,
+#app-shell:not(.light-theme) .tp-toolbar-reset-btn {
+  background: var(--sp-surface-sub) !important;
 }
 .secondary-button:hover:not(:disabled),
 .tp-toolbar-reset-btn:hover:not(:disabled) {
   border-color: var(--sp-accent) !important;
+}
+.sp-tinted-action-btn {
+  background: rgba(0, 102, 204, 0.10) !important;
+  border: 1px solid rgba(0, 102, 204, 0.22) !important;
+  color: #0055b3 !important;
+  border-radius: 999px !important;
+  font-weight: 600 !important;
+}
+.sp-tinted-action-btn:hover:not(:disabled) {
+  background: rgba(0, 102, 204, 0.16) !important;
+  border-color: rgba(0, 102, 204, 0.36) !important;
+}
+#app-shell:not(.light-theme) .sp-tinted-action-btn {
+  background: rgba(56, 189, 248, 0.13) !important;
+  border-color: rgba(56, 189, 248, 0.28) !important;
+  color: #7dd3fc !important;
+}
+#app-shell:not(.light-theme) .sp-tinted-action-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.20) !important;
+  border-color: rgba(56, 189, 248, 0.44) !important;
 }
 input[type="text"],
 input[type="search"],
@@ -8137,3 +8186,655 @@ main > .page {
 #sp-pulse-series > button.sp-hour-hit[data-empty="true"] > i{background:rgba(117,140,167,.38)}
 #sp-pulse-series > button.sp-hour-hit:not([data-empty="true"]):hover > i,#sp-pulse-series > button.sp-hour-hit:not([data-empty="true"]):focus-visible > i{background:#00a28d}
 .sp-pulse-axis{display:flex;justify-content:space-between;margin:-5px 0 5px;font-size:11px;color:var(--sp-muted,#64748b)}
+
+/* ============================================================================
+   Apple HIG Design System Refinements (Light & Dark, Accessibility, Responsive)
+   ============================================================================ */
+
+/* 1. Projects / Workflows Horizontal Cards: Prevent Action vs Meta Overlap */
+.tp-horiz-card {
+  grid-template-columns: minmax(220px, 1.35fr) minmax(240px, 0.95fr) auto !important;
+  gap: 18px !important;
+  padding: 16px 20px !important;
+}
+.tp-horiz-card > .tp-horiz-meta-cols {
+  width: 100% !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 8px 14px !important;
+}
+.tp-horiz-card > .row-actions {
+  width: auto !important;
+  flex: 0 0 auto !important;
+  flex-wrap: wrap !important;
+  justify-content: flex-end !important;
+  gap: 6px !important;
+  max-width: 390px;
+}
+@media (max-width: 1220px) {
+  .tp-horiz-card {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .tp-horiz-card > .row-actions {
+    max-width: none;
+    width: 100% !important;
+  }
+}
+
+/* 2. Dashboard Node Rings Grid: Fit 3 Nodes Side-by-Side Without Bottom Clip */
+.sp-nodes-rings-grid {
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)) !important;
+  gap: 8px !important;
+}
+.sp-ring-node-card {
+  padding: 9px 8px !important;
+  gap: 3px !important;
+  border-radius: 14px !important;
+  background: var(--sp-surface-sub) !important;
+}
+.sp-ring-svg {
+  width: 58px !important;
+  height: 58px !important;
+}
+.sp-ring-env-pill {
+  font-size: 11px !important;
+  padding: 2px 8px !important;
+}
+
+/* 3. Apple HIG Typography Floor (>= 11px on all visible UI labels) & Tabular Numerals */
+#app-shell .tp-pill,
+#app-shell .tp-path-chip,
+#app-shell .state-pill,
+#app-shell .pending-badge,
+#app-shell .tp-dist-cols-6 .tp-dist-status-pill,
+#app-shell .tp-dist-cols-6 .tp-dist-node-sub,
+#app-shell .tp-dist-cols-6 .tp-dist-bar-top,
+#app-shell .tp-dist-cols-6 .tp-dist-stats-foot .secondary-button,
+#app-shell .tp-dist-cols-6 .tp-dist-stats-foot .text-button {
+  font-size: 11.5px !important;
+}
+#app-shell .brand-copy small,
+#app-shell .worker-facts label,
+#app-shell .meta-table td:first-child,
+#app-shell .sp-pulse-axis,
+#app-shell .tp-horiz-meta-cols small,
+#app-shell .tp-crawl-progress-stats {
+  font-size: 11.5px !important;
+}
+#app-shell .tp-crawl-progress-box,
+#app-shell .tp-crawl-progress-box small,
+#app-shell .tp-horiz-card small,
+#app-shell .tp-task-item-card small,
+#app-shell .stat-card small,
+#app-shell .tp-kpi-card small,
+#app-shell .tp-kpi-island small {
+  font-size: 12px !important;
+}
+#app-shell .sp-kpi-val,
+#app-shell .tp-kpi-num,
+#app-shell .sp-orb-copy strong,
+#app-shell .sp-ver-hero-num,
+#app-shell .tp-horiz-meta-cols,
+#app-shell .table-wrap td,
+#app-shell .sp-ring-txt,
+#app-shell #sp-top-cluster-text,
+#app-shell #tp-pulse-num,
+#app-shell .tp-dist-bar-top {
+  font-variant-numeric: tabular-nums !important;
+}
+
+/* 4. Borderless Apple Inset-Grouped Tables, Clean Static Code Pills, and Click Targets */
+.table-wrap {
+  background: var(--sp-surface) !important;
+  border: 1px solid var(--sp-border) !important;
+  border-radius: 14px !important;
+}
+.table-wrap thead th {
+  background: var(--sp-surface-sub) !important;
+  color: var(--sp-muted) !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  padding: 10px 14px !important;
+}
+.table-wrap tbody td {
+  padding: 11px 14px !important;
+  font-size: 13px !important;
+  border-bottom: 1px solid var(--sp-border) !important;
+}
+.tp-th-sort {
+  min-height: 28px !important;
+  padding: 2px 6px !important;
+  border-radius: 6px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+}
+.tp-th-sort:hover {
+  background: var(--sp-glass-sub) !important;
+}
+.tp-env-exec-code {
+  border: 0 !important;
+  background: rgba(0, 0, 0, 0.045) !important;
+  color: var(--sp-text-2) !important;
+  padding: 4px 8px !important;
+  border-radius: 6px !important;
+  font-size: 12px !important;
+}
+#app-shell:not(.light-theme) .tp-env-exec-code {
+  border: 0 !important;
+  background: rgba(255, 255, 255, 0.07) !important;
+  color: #e5e7eb !important;
+}
+.tp-clean-alert-box {
+  padding: 10px 14px !important;
+  border-radius: 12px !important;
+  background: rgba(0, 102, 204, 0.055) !important;
+  border: 1px solid rgba(0, 102, 204, 0.16) !important;
+  box-shadow: none !important;
+}
+#app-shell:not(.light-theme) .tp-clean-alert-box {
+  background: rgba(56, 189, 248, 0.08) !important;
+  border-color: rgba(56, 189, 248, 0.22) !important;
+  box-shadow: none !important;
+}
+.page[data-view="alerts"].active {
+  gap: 10px 16px !important;
+}
+.page[data-view="alerts"] .page-heading {
+  margin-bottom: 2px !important;
+  padding-top: 2px !important;
+}
+.page[data-view="alerts"] .sp-inner-seg {
+  margin-bottom: 4px !important;
+}
+.page[data-view="alerts"] .sp-alert-orbs-4 {
+  gap: 12px !important;
+  margin-bottom: 2px !important;
+}
+.page[data-view="alerts"] .sp-alert-orb-card.tp-status-box {
+  padding: 10px 14px !important;
+  border-radius: 16px !important;
+  gap: 10px !important;
+}
+.page[data-view="alerts"] .sp-orb-copy strong {
+  font-size: 20px !important;
+}
+.page[data-view="alerts"] .sp-alerts-bento-66 > section,
+.page[data-view="alerts"] .sp-alerts-bento-66 > .panel {
+  padding: 14px 18px !important;
+  margin-bottom: 0 !important;
+}
+.page[data-view="alerts"] .tp-card-head {
+  margin-bottom: 10px !important;
+  gap: 10px !important;
+}
+.sp-switch-list {
+  gap: 4px !important;
+}
+.sp-switch-item {
+  padding: 6px 12px !important;
+  border-radius: 10px !important;
+  font-size: 12.5px !important;
+  background: var(--sp-surface-sub) !important;
+}
+.page[data-view="alerts"] .sp-inline-num-field input {
+  height: 26px !important;
+}
+main > .page {
+  padding-bottom: 114px !important;
+}
+.content {
+  padding-bottom: 114px !important;
+}
+
+/* 5. Floating Liquid Glass Chrome Layer (Backdrop Blur Exclusively Here) */
+#sp-island-bar.sp-island-bar,
+.sp-subnav-capsule,
+.sp-floating-dock,
+#sp-island-bar #tp-settings-subnav,
+.tp-user-popover.tp-user-popover-top,
+.tp-row-popover,
+.command-results-pop,
+.tp-wfc-floating-dock {
+  backdrop-filter: saturate(180%) blur(20px) !important;
+  -webkit-backdrop-filter: saturate(180%) blur(20px) !important;
+}
+#app-shell:not(.light-theme) #sp-island-bar .nav-list > .nav-item.active,
+#app-shell:not(.light-theme) .sp-subnav-pill.active,
+#app-shell:not(.light-theme) .tp-seg-tab.active {
+  background: #f5f5f7 !important;
+  color: #111827 !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28) !important;
+}
+#app-shell:not(.light-theme) #sp-island-bar .brand-mark,
+#app-shell:not(.light-theme) #sp-island-bar .tp-top-avatar,
+#app-shell:not(.light-theme) .sp-home-ai-go,
+#app-shell:not(.light-theme) .sp-prof-avatar-lg {
+  color: #ffffff !important;
+}
+#app-shell:not(.light-theme) input[type="checkbox"].sp-ios-switch:checked {
+  background: #0066cc !important;
+  box-shadow: 0 0 10px rgba(0, 102, 204, 0.38) !important;
+}
+
+/* 6. Universal Apple Keyboard Focus Rings, Reduced Motion, Reduced Transparency & High Contrast */
+#app-shell button:focus-visible,
+#app-shell a:focus-visible,
+#app-shell input:focus-visible,
+#app-shell select:focus-visible,
+#app-shell textarea:focus-visible,
+#app-shell [tabindex]:focus-visible {
+  outline: 2px solid var(--sp-focus-ring) !important;
+  outline-offset: 2px !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #app-shell#app-shell#app-shell *,
+  #app-shell#app-shell#app-shell *::before,
+  #app-shell#app-shell#app-shell *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  #app-shell#app-shell #sp-island-bar.sp-island-bar,
+  #app-shell#app-shell .sp-subnav-capsule,
+  #app-shell#app-shell .sp-floating-dock,
+  #app-shell#app-shell #sp-island-bar #tp-settings-subnav,
+  #app-shell#app-shell .tp-user-popover.tp-user-popover-top,
+  #app-shell#app-shell .tp-row-popover,
+  #app-shell#app-shell .command-results-pop,
+  #app-shell#app-shell .tp-wfc-floating-dock,
+  #app-shell#app-shell .tp-modal-backdrop,
+  #app-shell#app-shell .tp-modal-card {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--sp-surface) !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  #app-shell.light-theme {
+    --sp-border: rgba(0, 0, 0, 0.28);
+    --sp-border-strong: rgba(0, 0, 0, 0.45);
+    --sp-muted: #374151;
+    --sp-text-2: #111827;
+  }
+  #app-shell:not(.light-theme) {
+    --sp-border: rgba(255, 255, 255, 0.34);
+    --sp-border-strong: rgba(255, 255, 255, 0.55);
+    --sp-muted: #e5e7eb;
+    --sp-text-2: #f9fafb;
+  }
+}
+
+/* ============================================================================
+   7. Apple HIG v2 Visual Craft Elevation & Cross-View Layout Bug Fixes
+   ============================================================================ */
+
+/* 7.1 Metrics Tab: Full-Width Composite Trend & Summary Tables (Fixes 50% Half-Width Bug & Right-Edge Table Clip) */
+.sp-metrics-bento-84,
+#sp-dash-metrics-mount .sp-metrics-bento-84 {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  gap: 16px !important;
+  margin-bottom: 16px !important;
+  align-items: stretch !important;
+}
+.telemetry-banner-panel:has(#metrics-trend-chart),
+#metrics-trend-banner {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+  min-width: 0 !important;
+}
+#sp-dash-metrics-mount .equal-grid {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  gap: 16px !important;
+}
+#sp-dash-metrics-mount .telemetry-banner-panel .svg-chart-stage {
+  padding: 12px 14px 8px !important;
+  border-radius: 14px !important;
+  background: var(--sp-surface-sub) !important;
+  border: 1px solid var(--sp-border) !important;
+}
+#sp-dash-metrics-mount .telemetry-banner-panel svg.sp-metrics-trend-svg {
+  width: 100% !important;
+  height: auto !important;
+  max-height: 268px !important;
+  display: block;
+}
+#app-shell:not(.light-theme) .sp-metrics-trend-svg .sp-svg-vol-line {
+  stroke: #38bdf8 !important;
+}
+#app-shell:not(.light-theme) .sp-metrics-trend-svg .sp-svg-vol-dot {
+  fill: #38bdf8 !important;
+  stroke: #14171f !important;
+}
+#app-shell:not(.light-theme) .sp-metrics-trend-svg .sp-svg-rate-dot {
+  stroke: #14171f !important;
+}
+#app-shell:not(.light-theme) .sp-metrics-trend-svg text.svg-ink {
+  fill: #7dd3fc !important;
+}
+#app-shell:not(.light-theme) .sp-metrics-trend-svg text.svg-muted {
+  fill: #9ca3af !important;
+}
+
+/* 7.2 Metrics KPI Cards: Prevent Two-Line Value Wrapping & Harmonize Card Proportions */
+#sp-dash-metrics-mount .stat-grid.sp-metrics-kpi-5 .stat-card,
+.sp-metrics-kpi-5 .stat-card {
+  padding: 16px 18px !important;
+  border-radius: 18px !important;
+  gap: 8px !important;
+  justify-content: space-between;
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.18s ease, border-color 0.18s ease;
+}
+#sp-dash-metrics-mount .stat-grid.sp-metrics-kpi-5 .stat-card:hover,
+.sp-metrics-kpi-5 .stat-card:hover {
+  transform: translateY(-1px);
+  border-color: var(--sp-border-strong) !important;
+}
+#sp-dash-metrics-mount .stat-grid.sp-metrics-kpi-5 .stat-value,
+.sp-metrics-kpi-5 .stat-value {
+  font-size: clamp(19px, 1.48vw, 25px) !important;
+  line-height: 1.2 !important;
+  letter-spacing: -0.025em !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  font-variant-numeric: tabular-nums !important;
+}
+#sp-dash-metrics-mount .stat-grid.sp-metrics-kpi-5 small,
+.sp-metrics-kpi-5 .stat-card small {
+  font-size: 12px !important;
+  line-height: 1.45 !important;
+  color: var(--sp-muted) !important;
+}
+
+/* 7.3 Metrics Filter Ribbon & Apple Segmented Granularity Control */
+#sp-dash-metrics-mount .sp-filter-ribbon,
+.page[data-view="metrics"] .sp-filter-ribbon {
+  padding: 11px 16px !important;
+  border-radius: 16px !important;
+}
+#sp-dash-metrics-mount .sp-filter-ribbon .toolbar {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px 10px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+#sp-dash-metrics-mount .sp-filter-ribbon .toolbar input {
+  width: 158px !important;
+  height: 34px !important;
+  border-radius: 10px !important;
+}
+#sp-dash-metrics-mount .sp-filter-ribbon .toolbar select {
+  height: 34px !important;
+  border-radius: 10px !important;
+}
+#sp-dash-metrics-mount .sp-filter-ribbon .inline-status {
+  margin-left: auto !important;
+  font-size: 12px !important;
+  padding: 5px 11px !important;
+  border-radius: 999px !important;
+}
+#sp-dash-metrics-mount .granularity-group,
+.page[data-view="metrics"] .granularity-group {
+  padding: 3px !important;
+  border-radius: 999px !important;
+  background: rgba(15, 23, 42, 0.05) !important;
+  border: 1px solid var(--sp-border) !important;
+  gap: 2px !important;
+}
+#app-shell:not(.light-theme) #sp-dash-metrics-mount .granularity-group,
+#app-shell:not(.light-theme) .page[data-view="metrics"] .granularity-group {
+  background: rgba(255, 255, 255, 0.06) !important;
+}
+#sp-dash-metrics-mount .granularity-btn,
+.page[data-view="metrics"] .granularity-btn {
+  padding: 5px 12px !important;
+  border-radius: 999px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease !important;
+}
+#sp-dash-metrics-mount .granularity-btn.active,
+.page[data-view="metrics"] .granularity-btn.active,
+#app-shell:not(.light-theme) #sp-dash-metrics-mount .granularity-btn.active,
+#app-shell:not(.light-theme) .page[data-view="metrics"] .granularity-btn.active {
+  background: #0066cc !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 8px rgba(0, 102, 204, 0.30) !important;
+}
+
+/* 7.4 Fix Dark Mode White-on-White .panel h4 & Refine Throughput Distribution Bars */
+#app-shell.light-theme .panel h4,
+#app-shell.light-theme .detail-box h4 {
+  background: linear-gradient(90deg, rgba(0, 102, 204, 0.06) 0%, rgba(0, 102, 204, 0) 100%) !important;
+  border-left: 3px solid #0066cc !important;
+  color: #1d1d1f !important;
+  border-radius: 8px !important;
+  padding: 7px 12px !important;
+}
+#app-shell:not(.light-theme) .panel h4,
+#app-shell:not(.light-theme) .detail-box h4 {
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.14) 0%, rgba(56, 189, 248, 0) 100%) !important;
+  border-left: 3px solid #38bdf8 !important;
+  color: #f5f5f7 !important;
+  border-radius: 8px !important;
+  padding: 7px 12px !important;
+}
+.sp-throughput-row {
+  padding: 10px 13px !important;
+  border-radius: 12px !important;
+  background: var(--sp-surface-sub) !important;
+  border: 1px solid var(--sp-border) !important;
+  transition: transform 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.sp-throughput-row:hover {
+  transform: translateY(-1px);
+  border-color: var(--sp-border-strong) !important;
+}
+.sp-throughput-row i {
+  height: 7px !important;
+  border-radius: 999px !important;
+  background: rgba(148, 163, 184, 0.20) !important;
+}
+.sp-throughput-row b {
+  border-radius: 999px !important;
+  background: linear-gradient(90deg, #0071e3 0%, #38bdf8 100%) !important;
+}
+.sp-throughput-grid section:nth-child(2) .sp-throughput-row b {
+  background: linear-gradient(90deg, #5856d6 0%, #a855f7 100%) !important;
+}
+.sp-throughput-stage > select {
+  border-radius: 10px !important;
+  height: 36px !important;
+  max-width: 240px !important;
+}
+
+/* 7.5 Fix Bot Secret Checkbox Row & Audit Log Single Primary CTA */
+#app-shell label.tp-chk-row {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  padding: 6px 2px !important;
+  border: 0 !important;
+  background: transparent !important;
+  width: auto !important;
+  min-height: 32px !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  color: var(--sp-text-2) !important;
+  cursor: pointer !important;
+}
+#app-shell label.tp-chk-row input[type="checkbox"] {
+  width: 16px !important;
+  height: 16px !important;
+  margin: 0 !important;
+  flex: 0 0 16px !important;
+  accent-color: #0066cc;
+}
+#sp-sec-audit-mount .sp-audit-ribbon {
+  border: 0 !important;
+  background: transparent !important;
+  padding: 0 0 12px !important;
+  box-shadow: none !important;
+}
+#app-shell #sp-sec-audit-mount .primary-button {
+  background: rgba(0, 102, 204, 0.10) !important;
+  color: #0066cc !important;
+  border: 1px solid rgba(0, 102, 204, 0.24) !important;
+  box-shadow: none !important;
+}
+#app-shell #sp-sec-audit-mount .primary-button:hover {
+  background: rgba(0, 102, 204, 0.16) !important;
+  box-shadow: none !important;
+}
+#app-shell:not(.light-theme) #sp-sec-audit-mount .primary-button {
+  background: rgba(56, 189, 248, 0.13) !important;
+  color: #7dd3fc !important;
+  border-color: rgba(56, 189, 248, 0.28) !important;
+  box-shadow: none !important;
+}
+
+/* 7.6 Dashboard Bento Polish: Apple Blue Light Heatmap, Clean Dark AI Chips, macOS Terminal Chrome */
+#app-shell.light-theme .sp-hm-cell {
+  border: 0 !important;
+  border-radius: 6px !important;
+}
+#app-shell.light-theme .sp-hm-lv0 { background: #ebeff5 !important; color: #525866 !important; }
+#app-shell.light-theme .sp-hm-lv1 { background: #cfe3ff !important; color: #164b8c !important; }
+#app-shell.light-theme .sp-hm-lv2 { background: #7db4ff !important; color: #0a2d5e !important; }
+#app-shell.light-theme .sp-hm-lv3 { background: #2678e8 !important; color: #ffffff !important; }
+#app-shell.light-theme .sp-hm-lv4 { background: #0055cc !important; color: #ffffff !important; box-shadow: 0 2px 8px rgba(0, 85, 204, 0.24); }
+#app-shell:not(.light-theme) .sp-hm-cell {
+  border: 1px solid rgba(255, 255, 255, 0.04) !important;
+  border-radius: 6px !important;
+}
+#app-shell:not(.light-theme) .sp-hm-cell.is-today {
+  outline: 2px solid #38bdf8 !important;
+  outline-offset: 1px !important;
+}
+#app-shell.light-theme .sp-ai-primary-chip {
+  background: linear-gradient(135deg, rgba(0, 113, 227, 0.08) 0%, rgba(99, 102, 241, 0.07) 100%) !important;
+  border: 1px solid rgba(0, 113, 227, 0.18) !important;
+  color: #0055b3 !important;
+  box-shadow: 0 2px 10px rgba(0, 102, 204, 0.06) !important;
+}
+#app-shell.light-theme .sp-ai-sec-chip {
+  background: var(--sp-surface-sub) !important;
+  border: 1px solid var(--sp-border) !important;
+  color: var(--sp-text) !important;
+}
+#app-shell:not(.light-theme) .sp-ai-primary-chip {
+  background: linear-gradient(135deg, rgba(10, 132, 255, 0.16) 0%, rgba(99, 102, 241, 0.14) 100%) !important;
+  border: 1px solid rgba(56, 189, 248, 0.28) !important;
+  color: #e0f2fe !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28) !important;
+}
+#app-shell:not(.light-theme) .sp-ai-sec-chip {
+  background: rgba(255, 255, 255, 0.045) !important;
+  border: 1px solid rgba(255, 255, 255, 0.09) !important;
+  color: #e5e7eb !important;
+}
+#app-shell:not(.light-theme) .sp-ai-sec-chip:hover {
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-color: rgba(56, 189, 248, 0.35) !important;
+}
+.sp-home-ai-input-row {
+  border-color: var(--sp-border) !important;
+  background: var(--sp-surface-sub) !important;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.sp-home-ai-input-row:focus-within {
+  border-color: var(--sp-focus-ring) !important;
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.14) !important;
+}
+
+/* macOS Terminal Window Chrome on Quick Terminal Card */
+.sp-mini-term {
+  position: relative !important;
+  padding: 32px 14px 14px !important;
+  border-radius: 15px !important;
+  background: #0d1117 !important;
+  border: 1px solid rgba(255, 255, 255, 0.09) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 22px -10px rgba(0, 0, 0, 0.35) !important;
+}
+.sp-mini-term::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 24px;
+  border-radius: 14px 14px 0 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background:
+    radial-gradient(circle at 16px 12px, #ff5f57 4.2px, transparent 4.8px),
+    radial-gradient(circle at 31px 12px, #febc2e 4.2px, transparent 4.8px),
+    radial-gradient(circle at 46px 12px, #28c840 4.2px, transparent 4.8px),
+    rgba(255, 255, 255, 0.025);
+  pointer-events: none;
+}
+
+/* 7.7 Elevated Apple Surface Specular Polish & Tactile Button Press States */
+#app-shell .sp-island,
+#app-shell .panel,
+#app-shell .tp-card,
+#app-shell .stat-card {
+  border-radius: 20px !important;
+}
+#app-shell.light-theme #sp-island-bar.sp-island-bar,
+#app-shell.light-theme .sp-subnav-capsule,
+#app-shell.light-theme .sp-floating-dock {
+  background: rgba(255, 255, 255, 0.80) !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 12px 32px -8px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.92) !important;
+}
+#app-shell:not(.light-theme) #sp-island-bar.sp-island-bar,
+#app-shell:not(.light-theme) .sp-subnav-capsule,
+#app-shell:not(.light-theme) .sp-floating-dock {
+  background: rgba(20, 24, 34, 0.78) !important;
+  box-shadow: 0 14px 36px -8px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.11) !important;
+}
+#app-shell button:not(.sp-hour-hit):not(:disabled):active {
+  transform: scale(0.98);
+}
+#app-shell .primary-button,
+#app-shell .tp-dark-btn {
+  box-shadow: 0 1px 2px rgba(0, 102, 204, 0.20), 0 4px 12px -2px rgba(0, 102, 204, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.22) !important;
+  transition: transform 0.14s ease, filter 0.14s ease, box-shadow 0.16s ease !important;
+}
+#app-shell .primary-button:hover:not(:disabled),
+#app-shell .tp-dark-btn:hover:not(:disabled) {
+  filter: brightness(1.06);
+  box-shadow: 0 2px 4px rgba(0, 102, 204, 0.24), 0 8px 18px -4px rgba(0, 102, 204, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.28) !important;
+}
+#app-shell .tp-seg-tabs,
+#app-shell .sp-inner-seg {
+  padding: 4px !important;
+  border-radius: 999px !important;
+  background: rgba(15, 23, 42, 0.055) !important;
+  border: 1px solid var(--sp-border) !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04) !important;
+}
+#app-shell:not(.light-theme) .tp-seg-tabs,
+#app-shell:not(.light-theme) .sp-inner-seg {
+  background: rgba(255, 255, 255, 0.055) !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35) !important;
+}
+#app-shell.light-theme .tp-seg-tab.active,
+#app-shell.light-theme .sp-inner-seg button.active {
+  background: #ffffff !important;
+  color: #1d1d1f !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), 0 4px 10px -2px rgba(15, 23, 42, 0.08) !important;
+}

@@ -713,9 +713,11 @@ function showPage(name) {
   if (IS_REAL_BROWSER && role && typeof ensurePageLoaded === "function") {
     ensurePageLoaded(name).catch(() => null);
   }
-  if (name === "runs") renderRunsTenWindowsAndSpiderDrilldown();
-  if (name === "runs" && IS_REAL_BROWSER && role && typeof loadTpTasksList === "function") {
-    loadTpTasksList().catch(() => null);
+  if (name === "runs") {
+    renderRunsTenWindowsAndSpiderDrilldown();
+    if (IS_REAL_BROWSER && role && typeof loadTpTasksList === "function" && !tpTasksLivePollTimer) {
+      loadTpTasksList().catch(() => null);
+    }
   } else if (typeof stopTpTasksPoll === "function") {
     stopTpTasksPoll();
   }
@@ -723,10 +725,6 @@ function showPage(name) {
     if ($("tp-pro-wf-canvas-workspace")) $("tp-pro-wf-canvas-workspace").hidden = true;
     if ($("tp-wf-run-topo-panel")) $("tp-wf-run-topo-panel").hidden = true;
     if ($("tp-workflows-clean-list")) $("tp-workflows-clean-list").hidden = false;
-    if (typeof loadWorkflows === "function") loadWorkflows().catch(() => null);
-  }
-  if (name === "alerts" && IS_REAL_BROWSER && typeof loadTpCleanAlertsCenter === "function") {
-    loadTpCleanAlertsCenter().catch(() => null);
   }
   if (name === "logs") {
     syncInlineLogsView();
@@ -737,7 +735,7 @@ function showPage(name) {
     if (typeof showTpAiSubPane === "function") showTpAiSubPane("chat");
   }
   if (name === "settings" && IS_REAL_BROWSER && typeof showTpSettingsSubPane === "function") {
-    showTpSettingsSubPane(spActiveSettingsSub === "maintenance" ? "maintenance" : "envvar");
+    showTpSettingsSubPane(spActiveSettingsSub === "maintenance" ? "maintenance" : "envvar", { skipLoad: true });
   }
   if (IS_REAL_BROWSER) {
     if (typeof closeAllFloatingPopovers === "function") closeAllFloatingPopovers();
@@ -3991,8 +3989,48 @@ if (BRIDGE_AUTH_REQUIRED || BRIDGE_COOKIE_SESSION) {
   if ($("tp-login-restore-admin")) $("tp-login-restore-admin").hidden = true;
 }
 
+let spWorkersFetched = false;
+let spWorkersBgTimer = null;
+
+function syncTopClusterPill() {
+  const pillText = $("sp-top-cluster-text");
+  const pillBtn = $("sp-top-cluster-pill");
+  if (!pillText && !pillBtn) return;
+  const workers = Array.isArray(cache.workers) ? cache.workers : [];
+  if (!spWorkersFetched && !workers.length) {
+    if (pillText) pillText.textContent = "—/—";
+    if (pillBtn && pillBtn.classList) {
+      pillBtn.classList.remove("is-degraded", "is-offline");
+    }
+    return;
+  }
+  const onlineNodeCnt = workers.filter((w) => w && w.online).length;
+  if (pillText) pillText.textContent = onlineNodeCnt + "/" + workers.length;
+  if (pillBtn && pillBtn.classList) {
+    pillBtn.classList.toggle("is-degraded", workers.length > 0 && onlineNodeCnt < workers.length);
+    pillBtn.classList.toggle("is-offline", workers.length === 0 || onlineNodeCnt === 0);
+  }
+}
+
+function scheduleBackgroundWorkersSync() {
+  if (!IS_REAL_BROWSER || !role || spWorkersFetched || spWorkersBgTimer) return;
+  spWorkersBgTimer = setTimeout(() => {
+    spWorkersBgTimer = null;
+    if (!role || spWorkersFetched) return;
+    request("/api/v1/workers").then((body) => {
+      if (body && Array.isArray(body.workers)) {
+        if (!cache.workers.length) cache.workers = body.workers;
+        spWorkersFetched = true;
+        syncTopClusterPill();
+      }
+    }).catch(() => null);
+  }, 140);
+}
+
 function resetWorkspaceSessionState() {
   ++authEpoch; ++detailEpoch; ++versionEpoch; ++versionDetailEpoch;
+  spWorkersFetched = false;
+  if (spWorkersBgTimer) { clearTimeout(spWorkersBgTimer); spWorkersBgTimer = null; }
   inflightGetRequests.clear();
   pageLoadedAt.clear();
   pageLoadPromises.clear();
@@ -4074,20 +4112,22 @@ async function ensurePageLoaded(pageName, opts = {}) {
       return;
     }
     if (pageName === "runs") {
-      const tasks = [loadRuns().catch(() => null), loadTpTasksList().catch(() => null)];
-      if (!cache.schedules.length) tasks.push(loadSchedules({ skipExtras: true }).catch(() => null));
-      if (!cache.projects.length) tasks.push(loadProjects({ skipCards: true }).catch(() => null));
-      if (!cache.runtimes.length) tasks.push(loadEnvironments({ skipDist: true }).catch(() => null));
-      if (!cache.workers.length) tasks.push(loadWorkers().catch(() => null));
+      const tasks = [
+        typeof loadTpTasksList === "function" ? loadTpTasksList().catch(() => null) : null,
+        loadRuns().catch(() => null),
+      ].filter(Boolean);
+      if (!cache.schedules.length) loadSchedules({ skipExtras: true }).catch(() => null);
+      if (!cache.projects.length) loadProjects({ skipCards: true }).catch(() => null);
+      if (!cache.runtimes.length) loadEnvironments({ skipDist: true }).catch(() => null);
+      scheduleBackgroundWorkersSync();
       await Promise.all(tasks);
       return;
     }
     if (pageName === "projects") {
-      await Promise.all([
-        loadProjects({ skipCards: true }).catch(() => null),
-        typeof loadTpProjectCards === "function" ? loadTpProjectCards().catch(() => null) : null,
-        !cache.workers.length ? loadWorkers().catch(() => null) : null,
-      ]);
+      const pCards = typeof loadTpProjectCards === "function" ? loadTpProjectCards().catch(() => null) : null;
+      const pLegacy = loadProjects({ skipCards: true }).catch(() => null);
+      scheduleBackgroundWorkersSync();
+      await Promise.all(IS_REAL_BROWSER && pCards ? [pCards] : [pLegacy, pCards].filter(Boolean));
       return;
     }
     if (pageName === "workers") {
@@ -4095,33 +4135,51 @@ async function ensurePageLoaded(pageName, opts = {}) {
         loadWorkers().catch(() => null),
         typeof loadTpDistributedEnvs === "function" ? loadTpDistributedEnvs().catch(() => null) : null,
       ]);
+      spWorkersFetched = true;
+      syncTopClusterPill();
       return;
     }
     if (pageName === "environments") {
-      await Promise.all([
-        loadEnvironments({ skipDist: true }).catch(() => null),
-        typeof loadTpDistributedEnvs === "function" ? loadTpDistributedEnvs().catch(() => null) : null,
-        !cache.workers.length ? loadWorkers().catch(() => null) : null,
-      ]);
+      const pDist = typeof loadTpDistributedEnvs === "function" ? loadTpDistributedEnvs().catch(() => null) : null;
+      const pEnv = loadEnvironments({ skipDist: true }).catch(() => null);
+      scheduleBackgroundWorkersSync();
+      await Promise.all(IS_REAL_BROWSER && pDist ? [pDist] : [pEnv, pDist].filter(Boolean));
       return;
     }
     if (pageName === "alerts") {
-      await Promise.all([
-        loadAlerts({ skipClean: true }).catch(() => null),
-        typeof loadTpCleanAlertsCenter === "function" ? loadTpCleanAlertsCenter().catch(() => null) : null,
-      ]);
+      scheduleBackgroundWorkersSync();
+      const pClean = typeof loadTpCleanAlertsCenter === "function" ? loadTpCleanAlertsCenter().catch(() => null) : null;
+      const pLegacy = loadAlerts({ skipClean: true }).catch(() => null);
+      await (IS_REAL_BROWSER && pClean ? pClean : Promise.all([pLegacy, pClean].filter(Boolean)));
       return;
     }
     if (pageName === "access") {
-      await loadAccess().catch(() => null);
+      scheduleBackgroundWorkersSync();
+      const pUsers = typeof loadTaskPyroUsers === "function" ? loadTaskPyroUsers().catch(() => null) : null;
+      const pAcc = loadAccess().catch(() => null);
+      await (IS_REAL_BROWSER && pUsers ? pUsers : Promise.all([pAcc, pUsers].filter(Boolean)));
       return;
     }
     if (pageName === "settings") {
+      scheduleBackgroundWorkersSync();
+      if (IS_REAL_BROWSER) {
+        if (spActiveSettingsSub === "maintenance") {
+          await loadSpMaintenanceData();
+        } else if (typeof loadTpEnvVars === "function") {
+          await loadTpEnvVars().catch(() => null);
+        }
+        return;
+      }
       await loadSettings({ skipSubCalls: true }).catch(() => null);
       return;
     }
     if (pageName === "schedules") {
-      await loadSchedules().catch(() => null);
+      scheduleBackgroundWorkersSync();
+      if (IS_REAL_BROWSER && typeof loadWorkflows === "function") {
+        await Promise.all([loadWorkflows().catch(() => null), loadSchedules({ skipExtras: true }).catch(() => null)]);
+      } else {
+        await loadSchedules().catch(() => null);
+      }
       return;
     }
     if (pageName === "audit") {
@@ -4530,36 +4588,50 @@ function renderMetricsCharts(body) {
     if ($("metrics-trend-meta")) {
       $("metrics-trend-meta").textContent = (granNames[currentMetricsGranularity] || "1小时粒度") + " · 8 个连续时间切片";
     }
-    const svg = svgEl("svg", { viewBox: "0 0 920 205", class: "cyber-svg-chart", role: "presentation" });
+    const svg = svgEl("svg", { viewBox: "0 0 1100 246", class: "cyber-svg-chart sp-metrics-trend-svg", role: "presentation" });
     const defs = svgEl("defs");
     const areaGrad = svgEl("linearGradient", { id: "metricsAreaGrad", x1: "0%", y1: "0%", x2: "0%", y2: "100%" });
-    areaGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#0ea5e9", "stop-opacity": "0.40" }));
-    areaGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#2563eb", "stop-opacity": "0.03" }));
+    areaGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#0071e3", "stop-opacity": "0.28" }));
+    areaGrad.appendChild(svgEl("stop", { offset: "65%", "stop-color": "#0ea5e9", "stop-opacity": "0.08" }));
+    areaGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#0ea5e9", "stop-opacity": "0.0" }));
     defs.appendChild(areaGrad);
+    const barGrad = svgEl("linearGradient", { id: "metricsBarGrad", x1: "0%", y1: "0%", x2: "0%", y2: "100%" });
+    barGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#3b82f6", "stop-opacity": "0.34" }));
+    barGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#60a5fa", "stop-opacity": "0.10" }));
+    defs.appendChild(barGrad);
     svg.appendChild(defs);
 
-    for (const [y, label] of [[36, "100%"], [78, "66%"], [120, "33%"], [162, "0%"]]) {
-      svg.appendChild(svgEl("line", { x1: 48, y1: y, x2: 886, y2: y, stroke: "#334155", "stroke-opacity": "0.22", "stroke-dasharray": "4 4" }));
-      const yl = svgEl("text", { x: 8, y: y + 4, fill: "#64748b", "font-size": "10", "font-weight": "600" });
+    const baseLineY = 180;
+    const topLineY = 36;
+    for (const [y, label] of [[36, "100%"], [84, "66%"], [132, "33%"], [180, "0%"]]) {
+      svg.appendChild(svgEl("line", {
+        x1: 54, y1: y, x2: 1064, y2: y,
+        stroke: "#94a3b8", "stroke-opacity": y === baseLineY ? "0.34" : "0.20",
+        ...(y === baseLineY ? {} : { "stroke-dasharray": "3 4" }),
+      }));
+      const yl = svgEl("text", { x: 44, y: y + 4, "text-anchor": "end", fill: "#6e6e73", class: "svg-muted", "font-size": "11", "font-weight": "600" });
       yl.textContent = label;
       svg.appendChild(yl);
     }
     const maxVol = Math.max(1, ...rawSeries.map((h) => Number(h.items_succeeded || 0) || Number(h.requests_succeeded || 0)));
     const maxRuns = Math.max(1, ...rawSeries.map((h) => Number(h.total_runs || 0)));
-    const spanX = 800 / Math.max(rawSeries.length - 1, 1);
+    const spanX = 940 / Math.max(rawSeries.length - 1, 1);
     const volPts = [];
     const ratePts = [];
     rawSeries.forEach((h, i) => {
-      const x = Math.round(68 + (rawSeries.length === 1 ? 400 : i * spanX));
+      const x = Math.round(90 + (rawSeries.length === 1 ? 470 : i * spanX));
       const vol = Number(h.items_succeeded || 0) || Number(h.requests_succeeded || 0);
-      const vy = Math.round(162 - (vol / maxVol) * 118);
+      const vy = Math.round(baseLineY - (vol / maxVol) * (baseLineY - topLineY - 8));
       const tot = Math.max(1, Number(h.total_runs || 0));
       const rate = h.total_runs > 0 ? Math.min(1, Math.max(0, Number(h.succeeded_runs || 0) / tot)) : 0;
-      const ry = Math.round(162 - rate * 124);
-      const barH = Math.max(4, Math.round((Number(h.total_runs || 0) / maxRuns) * 95));
-      const bg = svgEl("g");
-      bg.appendChild(svgEl("rect", { x: x - 14, y: 30, width: 28, height: 140, fill: "transparent" }));
-      bg.appendChild(svgEl("rect", { x: x - 13, y: 162 - barH, width: 26, height: barH, rx: 5, fill: "#3b82f6", "fill-opacity": "0.26" }));
+      const ry = Math.round(baseLineY - rate * (baseLineY - topLineY));
+      const barH = h.total_runs > 0 ? Math.max(8, Math.round((Number(h.total_runs || 0) / maxRuns) * 108)) : 3;
+      const bg = svgEl("g", { class: "sp-trend-slice" });
+      bg.appendChild(svgEl("rect", { x: x - 28, y: 26, width: 56, height: 162, fill: "transparent" }));
+      bg.appendChild(svgEl("rect", {
+        x: x - 14, y: baseLineY - barH, width: 28, height: barH, rx: 6,
+        fill: h.total_runs > 0 ? "url(#metricsBarGrad)" : "rgba(148, 163, 184, 0.16)",
+      }));
       attachSvgTooltip(
         bg,
         "时间段 " + (h.label || h.hour_bucket || "-"),
@@ -4571,29 +4643,60 @@ function renderMetricsCharts(body) {
       volPts.push([x, vy, vol, h]);
       ratePts.push([x, ry, Math.round(rate * 100)]);
     });
+    const smoothPath = (pts) => {
+      if (pts.length < 2) return "";
+      let d = "M " + pts[0][0] + " " + pts[0][1];
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const p0 = pts[Math.max(0, i - 1)];
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        const p3 = pts[Math.min(pts.length - 1, i + 2)];
+        const clampY = (yVal) => Math.max(topLineY - 2, Math.min(baseLineY, Math.round(yVal * 10) / 10));
+        const cp1x = Math.round((p1[0] + (p2[0] - p0[0]) / 6) * 10) / 10;
+        const cp1y = clampY(p1[1] + (p2[1] - p0[1]) / 6);
+        const cp2x = Math.round((p2[0] - (p3[0] - p1[0]) / 6) * 10) / 10;
+        const cp2y = clampY(p2[1] - (p3[1] - p1[1]) / 6);
+        d += " C " + cp1x + " " + cp1y + ", " + cp2x + " " + cp2y + ", " + p2[0] + " " + p2[1];
+      }
+      return d;
+    };
     if (volPts.length > 1) {
-      const polyStr = [[volPts[0][0], 162], ...volPts.map((p) => [p[0], p[1]]), [volPts[volPts.length - 1][0], 162]].map((p) => p[0] + "," + p[1]).join(" ");
-      svg.appendChild(svgEl("polygon", { points: polyStr, fill: "url(#metricsAreaGrad)" }));
-      svg.appendChild(svgEl("polyline", { points: volPts.map((p) => p[0] + "," + p[1]).join(" "), fill: "none", stroke: "#0ea5e9", "stroke-width": "2.8", "stroke-linecap": "round" }));
-      svg.appendChild(svgEl("polyline", { points: ratePts.map((p) => p[0] + "," + p[1]).join(" "), fill: "none", stroke: "#10b981", "stroke-width": "2.4", "stroke-dasharray": "5 3" }));
+      const volLineD = smoothPath(volPts);
+      const areaD = volLineD + " L " + volPts[volPts.length - 1][0] + " " + baseLineY + " L " + volPts[0][0] + " " + baseLineY + " Z";
+      svg.appendChild(svgEl("path", { d: areaD, fill: "url(#metricsAreaGrad)" }));
+      svg.appendChild(svgEl("path", { d: volLineD, fill: "none", stroke: "#0071e3", class: "sp-svg-vol-line", "stroke-width": "2.8", "stroke-linecap": "round", "stroke-linejoin": "round" }));
+      svg.appendChild(svgEl("polyline", { points: ratePts.map((p) => p[0] + "," + p[1]).join(" "), fill: "none", stroke: "#10b981", "stroke-width": "2.2", "stroke-dasharray": "5 4", "stroke-linecap": "round", "stroke-linejoin": "round" }));
     }
     volPts.forEach(([x, vy, vol, h], idx) => {
-      const [rx, ry, pct] = ratePts[idx];
-      svg.appendChild(svgEl("circle", { cx: x, cy: vy, r: 4, fill: "#0ea5e9", stroke: "#ffffff", "stroke-width": "1.5" }));
-      svg.appendChild(svgEl("circle", { cx: rx, cy: ry, r: 3.5, fill: "#10b981" }));
+      const [rx, ry] = ratePts[idx];
+      svg.appendChild(svgEl("circle", { cx: x, cy: vy, r: vol > 0 ? 4.5 : 3.2, fill: "#0071e3", stroke: "#ffffff", "stroke-width": "1.8", class: "sp-svg-vol-dot" }));
+      svg.appendChild(svgEl("circle", { cx: rx, cy: ry, r: h.total_runs > 0 ? 3.8 : 2.8, fill: "#10b981", stroke: "#ffffff", "stroke-width": "1.4", class: "sp-svg-rate-dot" }));
       if (vol > 0 || h.total_runs > 0 || idx === volPts.length - 1) {
-        const vText = svgEl("text", { x, y: Math.min(146, Math.max(18, vy - 10)), "text-anchor": "middle", fill: "#0284c7", class: "svg-ink", "font-size": "9.5", "font-weight": "800" });
+        const labelX = Math.max(96, Math.min(1004, x));
+        const labelY = Math.min(162, Math.max(20, vy - 12));
+        const vText = svgEl("text", { x: labelX, y: labelY, "text-anchor": "middle", fill: "#0066cc", class: "svg-ink", "font-size": "11", "font-weight": "700" });
         vText.textContent = h.total_runs + "次/" + vol + "条";
         svg.appendChild(vText);
       }
       const shortHour = h.label || String(h.hour_bucket || "-").slice(5, 16);
-      const xl = svgEl("text", { x, y: 182, "text-anchor": "middle", fill: "#64748b", class: "svg-muted", "font-size": "9", "font-weight": "700" });
+      const xl = svgEl("text", { x, y: 204, "text-anchor": "middle", fill: "#6e6e73", class: "svg-muted", "font-size": "11", "font-weight": "600" });
       xl.textContent = shortHour;
       svg.appendChild(xl);
     });
-    const leg = svgEl("text", { x: 42, y: 203, fill: "#64748b", "font-size": "10", "font-weight": "600" });
-    leg.textContent = "■ 蓝柱: 时间段运行次数   ● 蓝青曲线: 采集数据条数   ● 翠绿虚线: 运行成功率%";
-    svg.appendChild(leg);
+    const legGroup = svgEl("g", { class: "sp-svg-legend" });
+    legGroup.appendChild(svgEl("rect", { x: 54, y: 223, width: 10, height: 10, rx: 3, fill: "#3b82f6", "fill-opacity": "0.45" }));
+    const leg1 = svgEl("text", { x: 70, y: 232, fill: "#6e6e73", class: "svg-muted", "font-size": "11", "font-weight": "600" });
+    leg1.textContent = "蓝柱: 时间段运行次数";
+    legGroup.appendChild(leg1);
+    legGroup.appendChild(svgEl("circle", { cx: 212, cy: 228, r: 4.5, fill: "#0071e3" }));
+    const leg2 = svgEl("text", { x: 223, y: 232, fill: "#6e6e73", class: "svg-muted", "font-size": "11", "font-weight": "600" });
+    leg2.textContent = "蓝色曲线: 采集数据条数";
+    legGroup.appendChild(leg2);
+    legGroup.appendChild(svgEl("line", { x1: 372, y1: 228, x2: 392, y2: 228, stroke: "#10b981", "stroke-width": "2.4", "stroke-dasharray": "4 3" }));
+    const leg3 = svgEl("text", { x: 400, y: 232, fill: "#6e6e73", class: "svg-muted", "font-size": "11", "font-weight": "600" });
+    leg3.textContent = "翠绿虚线: 运行成功率%";
+    legGroup.appendChild(leg3);
+    svg.appendChild(legGroup);
     trendStage.appendChild(svg);
   }
 
@@ -6989,11 +7092,8 @@ function renderTaskPyroDashboardPanes() {
   if ($("tp-sysov-envs")) $("tp-sysov-envs").textContent = String(envCnt);
   if ($("tp-sysov-projects")) $("tp-sysov-projects").textContent = String(projCnt);
   if ($("tp-sysov-nodes-conn")) $("tp-sysov-nodes-conn").textContent = onlineNodeCnt + " / " + workers.length;
-  if ($("sp-top-cluster-text")) $("sp-top-cluster-text").textContent = onlineNodeCnt + "/" + workers.length;
-  if ($("sp-top-cluster-pill") && $("sp-top-cluster-pill").classList) {
-    $("sp-top-cluster-pill").classList.toggle("is-degraded", workers.length > 0 && onlineNodeCnt < workers.length);
-    $("sp-top-cluster-pill").classList.toggle("is-offline", workers.length === 0 || onlineNodeCnt === 0);
-  }
+  if (workers.length > 0) spWorkersFetched = true;
+  syncTopClusterPill();
   if ($("tp-sysov-uptime")) $("tp-sysov-uptime").textContent = (hl && hl.uptime_seconds) ? formatUptimeSeconds(hl.uptime_seconds) : "—";
   if ($("tp-sysov-host-id")) $("tp-sysov-host-id").textContent = (hl && hl.hostname) ? hl.hostname : (getDefaultWorkerId() || "master");
 
@@ -9594,8 +9694,8 @@ if ($("tp-new-folder-btn")) {
 }
 if (IS_REAL_BROWSER) {
   setTimeout(() => {
-    renderTpWorkflowStepBuilder();
-    syncTpIdeProjects();
+    if (currentPage === "schedules") renderTpWorkflowStepBuilder();
+    if (currentPage === "projects") syncTpIdeProjects();
   }, 1500);
 }
 
@@ -9627,6 +9727,35 @@ function syncUrlHashForPage(pageName) {
   try {
     window.history.replaceState(null, "", "#" + h);
   } catch (_) {}
+}
+
+function applyInitialHashRouteVisualOnly() {
+  if (!IS_REAL_BROWSER || typeof window === "undefined" || !window.location) return;
+  const raw = String(window.location.hash || "").replace(/^#/, "").trim();
+  if (!raw || raw === "/" || raw === "/dashboard") return;
+  if (raw === "/settings/env-var" || raw === "/settings/update" || raw === "/settings/maintenance") {
+    spActiveSettingsSub = (raw === "/settings/env-var") ? "envvar" : "maintenance";
+    document.querySelectorAll("main > .page").forEach((n) => n.classList.toggle("active", n.dataset && n.dataset.view === "settings"));
+    currentPage = "settings";
+    showTpSettingsSubPane(spActiveSettingsSub, { skipLoad: true });
+    activateCustomSidebarNav($(spActiveSettingsSub === "envvar" ? "tp-nav-sub-envvar" : "sp-nav-sub-maint"), raw);
+    syncSpatialSubnavs("settings");
+    return;
+  }
+  const target = TP_HASH_TO_PAGE[raw];
+  if (!target || target === "dashboard") return;
+  document.querySelectorAll(".nav-item").forEach((node) => {
+    const tabs = (node.dataset.tabs || "").split(",");
+    const active = node.dataset.page === target || tabs.includes(target);
+    node.classList.toggle("active", active);
+    if (active) node.setAttribute("aria-current", "page"); else node.removeAttribute("aria-current");
+  });
+  document.querySelectorAll("main > .page").forEach((node) => {
+    node.classList.toggle("active", node.dataset && node.dataset.view === target);
+  });
+  currentPage = target;
+  if ($("page-title")) $("page-title").textContent = TP_REAL_PAGE_TITLES[target] || PAGE_TITLES[target] || "爬虫任务管理系统";
+  syncSpatialSubnavs(target);
 }
 
 function restorePageFromUrlHash() {
@@ -12328,13 +12457,13 @@ function renderTpProjectCards() {
 
     const acts = document.createElement("div");
     acts.className = "row-actions";
-    acts.appendChild(button("💻 在线 IDE 与调试", () => openTpProIdeForProject(p), false, "primary-button tp-dark-btn"));
+    acts.appendChild(button("💻 在线 IDE 与调试", () => openTpProIdeForProject(p), false, "secondary-button sp-tinted-action-btn"));
     if (p.source_kind === "git") {
       acts.appendChild(button("🔄 拉取 Git", async () => {
         const pulled = await post("/api/v1/projects/" + segment(p.project_id) + "/git-pull", {});
         showToast("已同步 Git 最新代码并发布版本 " + short(pulled.project_version_id || "", 18));
         await loadProjects();
-      }, true, "primary-button"));
+      }, true, "secondary-button"));
     }
     acts.appendChild(button("编辑", () => openTpEditProjectModal(p), true, "secondary-button"));
     acts.appendChild(button("协作者", () => openTpCollabModal("project", p.project_id), true, "text-button"));
@@ -13667,7 +13796,7 @@ function renderTpCleanWorkflows(workflows, stepRuns) {
       if ($("tp-wfs-cron")) $("tp-wfs-cron").value = wf.cron_expr || "0 2 * * *";
       if ($("tp-wf-sched-modal")) $("tp-wf-sched-modal").hidden = false;
     }, true, "secondary-button"));
-    acts.appendChild(button("▶ 运行", () => openTpWorkflowRunInputsModal(wf), true, "primary-button tp-dark-btn"));
+    acts.appendChild(button("▶ 运行", () => openTpWorkflowRunInputsModal(wf), true, "secondary-button sp-tinted-action-btn"));
     acts.appendChild(button("删除", async () => {
       await post("/api/v1/spiderpro/entities", {
         entity_type: "workflow", entity_id: wf.workflow_id, action: "DELETE", payload: {},
@@ -13787,10 +13916,12 @@ function switchSpSecuritySubTab(which, opts) {
   }
 }
 function loadSpMaintenanceData() {
-  if (!IS_REAL_BROWSER) return;
-  if (typeof loadTpTaskLogFiles === "function") loadTpTaskLogFiles().catch(() => null);
-  if (typeof loadTpSystemUpdateStatus === "function") loadTpSystemUpdateStatus().catch(() => null);
-  if (typeof loadManagedFiles === "function") loadManagedFiles().catch(() => null);
+  if (!IS_REAL_BROWSER) return Promise.resolve([]);
+  return Promise.all([
+    typeof loadTpTaskLogFiles === "function" ? loadTpTaskLogFiles().catch(() => null) : null,
+    typeof loadTpSystemUpdateStatus === "function" ? loadTpSystemUpdateStatus().catch(() => null) : null,
+    typeof loadManagedFiles === "function" ? loadManagedFiles().catch(() => null) : null,
+  ]);
 }
 
 function activateCustomSidebarNav(btnEl, hashPath) {
@@ -13904,9 +14035,10 @@ if ($("sp-sec-subtab-users")) $("sp-sec-subtab-users").addEventListener("click",
 if ($("sp-sec-subtab-audit")) $("sp-sec-subtab-audit").addEventListener("click", () => switchSpSecuritySubTab("audit"));
 if ($("sp-nav-sub-maint")) {
   $("sp-nav-sub-maint").addEventListener("click", () => {
+    const wasSettings = currentPage === "settings";
     spActiveSettingsSub = "maintenance";
     showPage("settings");
-    showTpSettingsSubPane("maintenance");
+    if (wasSettings) showTpSettingsSubPane("maintenance");
     activateCustomSidebarNav($("sp-nav-sub-maint"), "/settings/maintenance");
   });
 }
@@ -13981,9 +14113,10 @@ if ($("sp-dock-ai")) $("sp-dock-ai").addEventListener("click", () => openSpAiDra
 if ($("sp-dock-settings")) $("sp-dock-settings").addEventListener("click", () => { showPage("alerts"); switchSpAlertsSubTab("rules"); });
 if ($("tp-nav-sub-envvar")) {
   $("tp-nav-sub-envvar").addEventListener("click", () => {
+    const wasSettings = currentPage === "settings";
     spActiveSettingsSub = "envvar";
     showPage("settings");
-    showTpSettingsSubPane("envvar");
+    if (wasSettings) showTpSettingsSubPane("envvar");
     activateCustomSidebarNav($("tp-nav-sub-envvar"), "/settings/env-var");
   });
 }
@@ -15138,7 +15271,7 @@ function createTpTaskCardElement(view) {
       }
       throw err;
     }
-  }, true, "primary-button tp-dark-btn tp-task-act-pill"));
+  }, true, "secondary-button sp-tinted-action-btn tp-task-act-pill"));
   if (it.backfillTemplateId) {
     const bfBtn = button("🔄 补采", async () => {
       const cur = meta.it;
@@ -15509,17 +15642,12 @@ async function loadTpSystemUpdateStatus() {
   if (st && seq === tpUpdateRequestSeq) renderTpSystemUpdateStatus(st);
 }
 
-if (IS_REAL_BROWSER) {
-  setTimeout(() => {
-    loadTpTasksList().catch(() => null);
-    loadTpSystemUpdateStatus().catch(() => null);
-  }, 2000);
-}
 if ($("tp-nav-sub-update")) {
   $("tp-nav-sub-update").addEventListener("click", () => {
+    const wasSettings = currentPage === "settings";
     spActiveSettingsSub = "maintenance";
     showPage("settings");
-    showTpSettingsSubPane("maintenance");
+    if (wasSettings) showTpSettingsSubPane("maintenance");
     activateCustomSidebarNav($("tp-nav-sub-update"), "/settings/maintenance");
   });
 }
@@ -17590,28 +17718,9 @@ function initSpiderProBootSplash() {
     return role ? "主控网关在线 · 正在加载工作台" : "主控网关在线 · 正在验证会话";
   };
 
-  probeLiveNodes().then((liveStatusText) => {
-    if (dismissed) return;
-    const elapsed = Date.now() - startMs;
-    const waitStage2 = Math.max(0, 170 - elapsed);
-    timers.push(setTimeout(() => {
-      if (dismissed) return;
-      if (bar) bar.className = "sp-boot-bar stage-2";
-      if (statusEl) statusEl.textContent = liveStatusText;
-
-      timers.push(setTimeout(() => {
-        if (dismissed) return;
-        if (bar) bar.className = "sp-boot-bar stage-3";
-        if (statusEl) statusEl.textContent = "工作台就绪";
-      }, 250));
-
-      timers.push(setTimeout(() => {
-        dismissNow();
-      }, 360));
-    }, waitStage2));
-  });
-
-  // Hard failsafe so network jitter can never stall UI entry
-  timers.push(setTimeout(dismissNow, 920));
+  splash.hidden = true;
 }
 initSpiderProBootSplash();
+if (IS_REAL_BROWSER && typeof applyInitialHashRouteVisualOnly === "function") {
+  applyInitialHashRouteVisualOnly();
+}

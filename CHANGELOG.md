@@ -2,6 +2,19 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.26] - 2026-12-04
+
+### Apple HIG full UI redesign, metrics trend full-width fix & non-overview fast reload
+- **Non-overview fast reload & backend/proxy latency optimizations**:
+  - Hide `#sp-boot-splash` initially in `index.html` and add `applyInitialHashRouteVisualOnly()` in `app.js` so refreshing `#/tasks`, `#/projects`, `#/workflows`, `#/distribution`, `#/environments`, `#/alerts`, `#/users`, `#/settings/env-var`, or `#/settings/maintenance` activates the target view, navigation state, and title immediately at first paint without flashing Overview or blocking on `/api/v1/me`.
+  - Remove the unconditional 2-second global timer that re-fetched tasks and update-status on every route, de-duplicate sub-page loaders, decouple non-blocking auxiliary dropdown requests, and add `syncTopClusterPill()` / `scheduleBackgroundWorkersSync()` to prevent false offline `0/0` badges.
+  - Serve stale live pip/npm caches immediately with single-flight background refresh (`_live_pkg_inflight` / `_schedule_live_pkg_refresh`), push per-branch `LIMIT 400` into `list_unified_audit()`, cache terminal-run byte totals in `list_task_log_files()` (`_run_log_bytes_cache`), warm distributed environments on startup and serve `GET /favicon.ico` (`204`) in `api.py`, and forward `Accept-Encoding: gzip` upstream for non-HTML assets in `deploy/scripts/public_ui_proxy.py`.
+- **Apple HIG visual craft & cross-view bug fixes**:
+  - Fix Dashboard Tab 2 (`采集指标与性能`) layout bugs: expand `.sp-metrics-bento-84` (`采集吞吐与成功率复合趋势`) and `#sp-dash-metrics-mount .equal-grid` (`按项目指标汇总` / `按 Worker 节点汇总`) to full width (`minmax(0, 1fr)`) so the trend chart no longer sits at half-width and table right columns no longer clip; upgrade `renderMetricsCharts()` to a smooth-curve `1100×246` Apple-style SVG chart with edge-clamped labels and crisp vector legend; fit long KPI request counts (`347086 / 674793`) on one tabular line.
+  - Fix Dark Mode white-on-white `.panel h4` headers (`节点 · 采集条数`, `项目 · 采集条数`, `核心占用分布`), horizontal checkbox alignment on `label.tp-chk-row` in bot configuration, project card horizontal button-vs-metadata overlap, and alert view vertical clearance so `#tp-alt-save-policy-btn` sits cleanly above `#sp-floating-dock`.
+  - Refine Light (`#f5f5f7` canvas / `#ffffff` cards / cohesive Apple Blue 30-day heatmap) and Dark (`#090b10` canvas / `#14171f` elevated surfaces / refined AI Copilot chips) palettes, restrict Liquid Glass `backdrop-filter` strictly to floating chrome bars and popovers, keep single solid Apple Blue primary CTAs per view, add macOS terminal header chrome on `.sp-mini-term`, and enforce universal `:focus-visible`, `@media (prefers-reduced-motion: reduce)`, `@media (prefers-reduced-transparency: reduce)`, and `@media (prefers-contrast: more)`.
+- **Upgrade:** management-only update (Schema remains at `0048`; Worker binaries and host `bin/public-ui-proxy.py` remain unchanged).
+
 ## [v1.0.25] - 2026-12-04
 
 ### UI polish, dark-mode contrast & bilingual round-trip fixes
