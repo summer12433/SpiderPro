@@ -3071,3 +3071,122 @@ test("real-browser login loads visible dashboard first, defers heavy tabs, and p
   assert.ok(requests.some((r) => r.url === "/api/v1/environments/python-versions"),
     "openSpPyverDrawer must invoke reloadTpManagedPyVersions -> /api/v1/environments/python-versions");
 });
+
+test("bridge-session boot avoids stale-actor dashOps race, renders activity before slow workers/overview, and omits native title tooltips", async () => {
+  const nodes = new Map();
+  for (const match of readFileSync(join(UI, "index.html"), "utf8").matchAll(/<(\w+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
+    const node = new Element(match[1]);
+    if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
+    if (match[2].includes("data-write")) node.dataset.write = "true";
+    const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
+    if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
+    node.hidden = /\shidden\b/.test(match[2]);
+    node.className = (match[2].match(/class="([^"]+)"/) || [, ""])[1];
+    nodes.set(match[3], node);
+  }
+  const sidebarStatus = nodes.get("sidebar-status");
+  const dot = new Element("span"); dot.classList.add("status-dot"); dot.className = "status-dot";
+  Object.defineProperty(sidebarStatus, "previousElementSibling", { value: dot, configurable: true });
+
+  let releaseMe, releaseOverview;
+  const fetched = [];
+  const counts = (v) => ({ total: v, succeeded: v, failed: 0, cancelled: 0, active: 0, pending: 0 });
+  const now = new Date();
+  const hours = Array.from({ length: 24 }, (_, i) => ({
+    ...counts(i === 5 ? 2 : 0),
+    start_at: new Date(+now - (24 - i) * 36e5).toISOString(),
+    end_at: new Date(+now - (23 - i) * 36e5).toISOString(),
+  }));
+  const days = Array.from({ length: 30 }, (_, i) => ({
+    ...counts(i === 29 ? 2 : 0),
+    day: new Date(Date.UTC(2026, 11, 4 - 29 + i)).toISOString().slice(0, 10),
+  }));
+
+  let timerId = 0;
+  const timers = new Map();
+  const context = vm.createContext({
+    document: {
+      hidden: false,
+      body: new Element("body"),
+      activeElement: null,
+      addEventListener: () => {},
+      querySelector: (sel) => (
+        sel.includes('name="crawler-bridge-session"') ? { getAttribute: () => "operator" } :
+        sel === ".page.active" ? [...nodes.values()].find((n) => n.className.includes("active") && n.dataset.view) || null : null
+      ),
+      getElementById: (id) => nodes.get(id) || null,
+      createElement: (tag) => {
+        const el = new Element(tag);
+        el.removeAttribute = (k) => { if (k === "title") el.title = ""; };
+        return el;
+      },
+      createElementNS: (_ns, tag) => new Element(tag),
+      createTextNode: (t) => { const n = new Element("#text"); n.textContent = String(t); return n; },
+      querySelectorAll: (selector) =>
+        selector === "[data-write]" ? [...nodes.values()].filter((n) => n.dataset.write) :
+        selector === ".nav-item" ? [...nodes.values()].filter((n) => n.dataset.page) :
+        selector === "main > .page" ? [...nodes.values()].filter((n) => n.dataset.view || n.id === "detail-section") : [],
+    },
+    Node: Element, TextDecoder, TextEncoder, Uint8Array, AbortController, crypto: webcrypto,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
+    clearTimeout: (id) => timers.delete(id),
+    setInterval: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay, interval: true }); return id; },
+    clearInterval: (id) => timers.delete(id),
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame: () => {},
+    window: {
+      confirm: () => true,
+      scrollTo: () => {},
+      innerWidth: 1440, innerHeight: 900,
+      location: { hostname: "localhost", hash: "" },
+      history: { replaceState: () => {} },
+      addEventListener: () => {},
+    },
+    fetch: async (url) => {
+      fetched.push(url);
+      let payload = { items: [], workers: [], projects: [], runs: [], schedules: [], templates: [], runtimes: [], browsers: [], rules: [], alerts: [], events: [], users: [], files: [], policies: [], principals: [] };
+      if (url === "/api/v1/me") {
+        payload = await new Promise((r) => { releaseMe = r; });
+      } else if (url === "/api/v1/dashboard/activity") {
+        payload = {
+          sampled_at: now.toISOString(), time_zone: "Asia/Shanghai", today: "2026-12-04",
+          days, hours, trailing_24h: counts(2),
+        };
+      } else if (url === "/api/v1/workers/overview") {
+        payload = await new Promise((r) => { releaseOverview = r; });
+      }
+      return { ok: true, status: 200, json: async () => payload };
+    },
+  });
+  try {
+    vm.runInContext(readFileSync(join(UI, "app.js"), "utf8"), context);
+    await new Promise((r) => setImmediate(r));
+    for (const [id, entry] of [...timers.entries()]) {
+      if (entry.delay === 0) { timers.delete(id); entry.fn(); }
+    }
+    await new Promise((r) => setImmediate(r));
+
+    assert.deepEqual(fetched, ["/api/v1/me"],
+      "before /api/v1/me resolves, bridge boot must NOT fire premature dashOps requests with actor=null");
+
+    releaseMe({ role: "operator", tp_role: "admin", actor_id: "admin" });
+    for (let i = 0; i < 6; i += 1) await new Promise((r) => setImmediate(r));
+
+    // dashboard/activity must render 24 bars + 30 heatmap cells EVEN WHILE workers/overview is still pending!
+    assert.equal(nodes.get("sp-pulse-series").children.length, 24,
+      "activity pulse bars must render immediately without blocking behind slow workers/overview");
+    assert.equal(nodes.get("sp-bento-heatmap").children.length, 30);
+    const firstBar = nodes.get("sp-pulse-series").children[0];
+    const lastDay = nodes.get("sp-bento-heatmap").children[29];
+    assert.equal(firstBar.title || "", "", "pulse bars must NOT set native HTML title attribute");
+    assert.equal(lastDay.title || "", "", "heatmap cells must NOT set native HTML title attribute");
+
+    releaseOverview({ workers: [{ worker_id: "w-1", online: true }, { worker_id: "w-2", online: true }] });
+    for (let i = 0; i < 6; i += 1) await new Promise((r) => setImmediate(r));
+    assert.equal(nodes.get("tp-sysov-nodes-conn").textContent, "2 / 2");
+  } finally {
+    vm.runInContext("resetWorkspaceSessionState();", context);
+  }
+});

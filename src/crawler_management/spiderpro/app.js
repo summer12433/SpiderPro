@@ -1041,10 +1041,13 @@ function scheduleDashboardUpdate() {
     return;
   }
   if (dashboardUpdateRaf) return;
+  let ranSync = false;
   dashboardUpdateRaf = requestAnimationFrame(() => {
+    ranSync = true;
     dashboardUpdateRaf = 0;
     updateDashboard();
   });
+  if (ranSync) dashboardUpdateRaf = 0;
 }
 
 function updateDashboard() {
@@ -1124,14 +1127,28 @@ function showSvgTooltip(titleText, bodyText, evt, metaId) {
   tip.appendChild(sp);
   tip.hidden = false;
   if (evt && typeof evt.clientX === "number" && typeof evt.clientY === "number" && tip.style) {
-    tip.style.left = Math.max(12, Math.min((window.innerWidth || 1280) - 360, evt.clientX + 14)) + "px";
-    tip.style.top = Math.max(12, evt.clientY - 18) + "px";
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const tipW = tip.offsetWidth || 320;
+    const tipH = tip.offsetHeight || 68;
+    const left = Math.max(12, Math.min(vw - tipW - 12, evt.clientX - Math.round(tipW / 2)));
+    const preferAbove = evt.clientY - tipH - 14;
+    const top = preferAbove >= 76 ? preferAbove : Math.min(vh - tipH - 12, evt.clientY + 18);
+    tip.style.left = left + "px";
+    tip.style.top = Math.max(12, top) + "px";
   }
 }
 
 function hideSvgTooltip() {
   const tip = $("svg-hover-tooltip");
   if (tip) tip.hidden = true;
+}
+if (IS_REAL_BROWSER && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("click", (ev) => {
+    if (!ev.target || typeof ev.target.closest !== "function" || !ev.target.closest(".sp-hour-hit, .sp-hm-cell, .svg-interactive-bar")) {
+      hideSvgTooltip();
+    }
+  });
 }
 
 function attachSvgTooltip(el, titleText, bodyText, onClickFn = null, metaId = null) {
@@ -3180,7 +3197,19 @@ async function refresh(action) {
     projects: loadProjects, schedules: loadSchedules, environments: loadEnvironments,
     files: loadManagedFiles, metrics: loadMetrics, alerts: loadAlerts,
     access: loadAccess, settings: loadSettings, audit: loadAudit,
-    all: () => Promise.all([loadHealth(), loadProjects(), loadWorkers(), loadTemplates(), loadRuns(), loadSchedules(), loadEnvironments(), loadManagedFiles(), loadMetrics(), loadAlerts(), loadAccess(), loadSettings(), loadAudit()]) };
+    all: () => {
+      if (IS_REAL_BROWSER && role && typeof ensurePageLoaded === "function") {
+        const tasks = [
+          loadHealth().catch(() => null),
+          ensurePageLoaded(currentPage || "dashboard", { force: true }).catch(() => null),
+        ];
+        if (currentPage === "dashboard" && typeof refreshDashOps === "function") {
+          tasks.push(refreshDashOps({ force: true }).catch(() => null));
+        }
+        return Promise.all(tasks);
+      }
+      return Promise.all([loadHealth(), loadProjects(), loadWorkers(), loadTemplates(), loadRuns(), loadSchedules(), loadEnvironments(), loadManagedFiles(), loadMetrics(), loadAlerts(), loadAccess(), loadSettings(), loadAudit()]);
+    } };
   try { if (actions[action]) await actions[action](); } catch (error) { fail(error); }
 }
 
@@ -3989,6 +4018,7 @@ function resetWorkspaceSessionState() {
   if (typeof dashOps === "object" && dashOps) {
     if (dashOps.timer !== null) { clearTimeout(dashOps.timer); dashOps.timer = null; }
     dashOps.data = null; dashOps.accepted = 0; dashOps.failed = false; dashOps.nodeSnapshot = false; dashOps.epoch = -1; dashOps.actor = null;
+    dashOps.inFlight = false; dashOps.inFlightPromise = null; dashOps.inFlightEpoch = -1; dashOps.inFlightActor = null;
   }
   cache.workers = []; cache.workersOverview = []; cache.masterHostLive = null;
   cache.templates = []; cache.workflows = []; cache.unattended = null;
@@ -4023,7 +4053,7 @@ async function ensurePageLoaded(pageName, opts = {}) {
   const runLoad = async () => {
     if (pageName === "dashboard") {
       const p1 = [
-        typeof refreshDashOps === "function" ? refreshDashOps().catch(() => null) : loadWorkers().catch(() => null),
+        typeof refreshDashOps === "function" ? refreshDashOps({ force }).catch(() => null) : loadWorkers().catch(() => null),
         loadRuns().catch(() => null),
         loadProjects({ skipCards: true }).catch(() => null),
         loadSchedules({ skipExtras: true }).catch(() => null),
@@ -4040,7 +4070,7 @@ async function ensurePageLoaded(pageName, opts = {}) {
           loadEnvironments({ skipDist: true }).catch(() => null),
           loadAlerts({ skipClean: true }).catch(() => null),
         ]).catch(() => null);
-      }, 160);
+      }, force ? 0 : 160);
       return;
     }
     if (pageName === "runs") {
@@ -7000,70 +7030,110 @@ function buildSpatialRingSvg(pct, tone) {
 }
 
 // Dashboard-only, read-only activity feed. No point or day is synthesized from cached run pages.
-const dashOps = { data:null, epoch:-1, actor:null, accepted:0, failed:false, nodeSnapshot:false, timer:null, inFlight:false };
-function dashOverviewVisible() { return IS_REAL_BROWSER && currentPage === "dashboard" && tpActiveDashTab === "overview" && !document.hidden; }
-function scheduleDashOpsPoll(immediate=false) {
-  if (dashOps.timer !== null) { clearTimeout(dashOps.timer); dashOps.timer=null; }
-  if (!dashOverviewVisible() || dashOps.inFlight) return;
+const dashOps = {
+  data: null, epoch: -1, actor: null, accepted: 0, failed: false, nodeSnapshot: false,
+  timer: null, inFlight: false, inFlightPromise: null, inFlightEpoch: -1, inFlightActor: null,
+};
+function dashOverviewVisible() { return IS_REAL_BROWSER && Boolean(role) && currentPage === "dashboard" && tpActiveDashTab === "overview" && !document.hidden; }
+function scheduleDashOpsPoll(immediate = false) {
+  if (dashOps.timer !== null) { clearTimeout(dashOps.timer); dashOps.timer = null; }
+  if (!dashOverviewVisible()) return;
+  if (dashOps.inFlight && !immediate) return;
   dashOps.timer = setTimeout(refreshDashOps, immediate ? 0 : 15000);
 }
-async function refreshDashOps() {
-  dashOps.timer=null;
-  if (!dashOverviewVisible() || dashOps.inFlight) return;
-  const epoch=authEpoch, actor=currentActorId;
-  if (dashOps.epoch !== epoch || dashOps.actor !== actor) Object.assign(dashOps,{data:null,epoch,actor,accepted:0,failed:false,nodeSnapshot:false});
-  if (!(bearer || bridgeSession || cookieSessionActive)) { renderDashActivity(); scheduleDashOpsPoll(); return; }
-  dashOps.inFlight=true;
-  try {
-    const [activity,nodes]=await Promise.allSettled([request("/api/v1/dashboard/activity"),request("/api/v1/workers/overview")]);
-    if (epoch!==authEpoch || actor!==currentActorId || !dashOverviewVisible()) return;
-    const a=activity.value;
-    if (activity.status==="fulfilled" && a?.time_zone==="Asia/Shanghai" && a.days?.length===30 && a.hours?.length===24 && a.trailing_24h && Number.isFinite(Date.parse(a.sampled_at))) {
-      dashOps.data=a; dashOps.accepted=Date.now(); dashOps.failed=false;
-    } else { dashOps.failed=true; }
-    if (nodes.status==="fulfilled" && Array.isArray(nodes.value?.workers)) {
-      cache.workers=nodes.value.workers;cache.workersOverview=nodes.value.workers;cache.masterHostLive=nodes.value.master_host_live||null;dashOps.nodeSnapshot=true;
-    }
-    scheduleDashboardUpdate();
-  } finally { dashOps.inFlight=false;scheduleDashOpsPoll(epoch!==authEpoch); }
-}
-if (IS_REAL_BROWSER) document.addEventListener("visibilitychange",() => scheduleDashOpsPoll(true));
-function dashInspect(el, title, detail, readout) {
-  el.title=title+" · "+detail; el.setAttribute("aria-label",el.title);
-  function show(ev) {
-    const r=el.getBoundingClientRect?.(); const point=ev && typeof ev.clientX==="number" ? ev : (r ? {clientX:r.left+r.width/2,clientY:r.top+r.height/2} : null);
-    showSvgTooltip(title,detail,point); if (readout) readout.textContent=el.title;
+async function refreshDashOps(opts = {}) {
+  dashOps.timer = null;
+  if (!dashOverviewVisible()) return;
+  const epoch = authEpoch, actor = currentActorId;
+  if (dashOps.inFlight && !opts?.force && dashOps.inFlightEpoch === epoch && dashOps.inFlightActor === actor && dashOps.inFlightPromise) {
+    return dashOps.inFlightPromise;
   }
-  for (const name of ["mouseenter","focus","click"]) el.addEventListener(name,show);
-  for (const name of ["mouseleave","blur"]) el.addEventListener(name,hideSvgTooltip);
-  el.addEventListener("keydown", e => { if(e.key==="Escape") hideSvgTooltip(); });
+  if (dashOps.epoch !== epoch || dashOps.actor !== actor) Object.assign(dashOps, { data: null, epoch, actor, accepted: 0, failed: false, nodeSnapshot: false });
+  if (!(bearer || bridgeSession || cookieSessionActive)) { renderDashActivity(); scheduleDashOpsPoll(); return; }
+  dashOps.inFlight = true;
+  dashOps.inFlightEpoch = epoch;
+  dashOps.inFlightActor = actor;
+  const actPromise = request("/api/v1/dashboard/activity").then(
+    (a) => {
+      if (epoch !== authEpoch || actor !== currentActorId || !dashOverviewVisible()) return;
+      if (a?.time_zone === "Asia/Shanghai" && a.days?.length === 30 && a.hours?.length === 24 && a.trailing_24h && Number.isFinite(Date.parse(a.sampled_at))) {
+        dashOps.data = a; dashOps.accepted = Date.now(); dashOps.failed = false;
+      } else { dashOps.failed = true; }
+      scheduleDashboardUpdate();
+    },
+    () => {
+      if (epoch !== authEpoch || actor !== currentActorId || !dashOverviewVisible()) return;
+      dashOps.failed = true;
+      scheduleDashboardUpdate();
+    },
+  );
+  const nodesPromise = request("/api/v1/workers/overview").then(
+    (nv) => {
+      if (epoch !== authEpoch || actor !== currentActorId || !dashOverviewVisible()) return;
+      if (Array.isArray(nv?.workers)) {
+        cache.workers = nv.workers; cache.workersOverview = nv.workers; cache.masterHostLive = nv.master_host_live || null; dashOps.nodeSnapshot = true;
+        scheduleDashboardUpdate();
+      }
+    },
+    () => null,
+  );
+  const combined = Promise.allSettled([actPromise, nodesPromise]);
+  dashOps.inFlightPromise = combined;
+  try {
+    await combined;
+  } finally {
+    if (dashOps.inFlightPromise === combined) {
+      dashOps.inFlight = false;
+      dashOps.inFlightPromise = null;
+    }
+    scheduleDashOpsPoll(epoch !== authEpoch || actor !== currentActorId);
+  }
+  return combined;
+}
+if (IS_REAL_BROWSER) document.addEventListener("visibilitychange", () => scheduleDashOpsPoll(true));
+function dashInspect(el, title, detail, readout, allowNativeTitle = true) {
+  const summary = title + " · " + detail;
+  if (allowNativeTitle) el.title = summary;
+  else if (typeof el.removeAttribute === "function") el.removeAttribute("title");
+  el.setAttribute("aria-label", summary);
+  function show(ev) {
+    const r = el.getBoundingClientRect?.();
+    const hasCoords = ev && typeof ev.clientX === "number" && typeof ev.clientY === "number" && (ev.clientX > 0 || ev.clientY > 0);
+    const point = hasCoords ? ev : (r ? { clientX: r.left + r.width / 2, clientY: r.top } : null);
+    showSvgTooltip(title, detail, point);
+    if (readout) readout.textContent = summary;
+  }
+  for (const name of ["mouseenter", "focus", "click"]) el.addEventListener(name, show);
+  for (const name of ["mouseleave", "blur"]) el.addEventListener(name, hideSvgTooltip);
+  el.addEventListener("keydown", (e) => { if (e.key === "Escape") hideSvgTooltip(); });
 }
 function dashBucketText(b) {
   return `${b.total} 次 · 成功 ${b.succeeded} · 失败/超时/失联 ${b.failed} · 已取消 ${b.cancelled} · 运行/已派发 ${b.active} · 待派发 ${b.pending}`;
 }
 function renderDashActivity() {
-  const a=dashOps.epoch===authEpoch && dashOps.actor===currentActorId && (bearer||bridgeSession||cookieSessionActive) ? dashOps.data : null;
-  const bars=$("sp-pulse-series"), heat=$("sp-bento-heatmap"); if(!bars||!heat) return;
-  const last=a?formatMasterTime(a.sampled_at):"";
-  const age=a?Math.max(0,Date.now()-dashOps.accepted, Date.now()-Date.parse(a.sampled_at)):null;
-  const stale=Boolean(a && (dashOps.failed || age>45000));
-  $("sp-pulse-freshness").textContent=a ? `${stale?"数据已过期":"已同步"} · ${last} 北京时间 · ${dashOps.failed?"刷新失败，保留上次数据":"页面可见时每 15 秒刷新"}` : (dashOps.failed?"暂未取得数据 · 自动重试中":"等待 PostgreSQL 数据 · 尚无快照");
-  $("sp-pulse-freshness").dataset.stale=String(stale||!a);
-  const t=a?.trailing_24h;
-  $("tp-sysov-24h-runs").textContent=t?String(t.total):"—"; $("tp-sysov-24h-succ").textContent=t?String(t.succeeded):"—";
-  $("tp-sysov-24h-rate").textContent=t?.total ? Math.round(100*t.succeeded/t.total)+"%" : "—";
-  const sig=(a?.sampled_at || "none")+":"+authEpoch;
-  if(bars.dataset.snapshot===sig) return;
-  const focused=document.activeElement?.dataset?.dashKey;
-  bars.dataset.snapshot=sig;bars.textContent="";heat.textContent="";
-  $("sp-pulse-detail").textContent=a?(t.total ? "悬停或 Tab 聚焦查看每小时实际运行次数与结果" : "近 24 小时无运行记录（已查询）") : "尚无可展示的历史";
-  $("sp-heat-detail").textContent=a?"上海时间 · 以运行创建时间归日，结果按本次快照统计":"数据未取得，不能视为零次";
-  $("sp-heatmap-range").textContent=a?(a.days[0].day+" — "+a.today+"（含今天）"):"最近 30 天";
+  const a = dashOps.epoch === authEpoch && dashOps.actor === currentActorId && (bearer || bridgeSession || cookieSessionActive) ? dashOps.data : null;
+  const bars = $("sp-pulse-series"), heat = $("sp-bento-heatmap"); if (!bars || !heat) return;
+  const last = a ? formatMasterTime(a.sampled_at) : "";
+  const age = a ? Math.max(0, Date.now() - dashOps.accepted, Date.now() - Date.parse(a.sampled_at)) : null;
+  const stale = Boolean(a && (dashOps.failed || age > 45000));
+  $("sp-pulse-freshness").textContent = a ? `${stale ? "数据已过期" : "已同步"} · ${last} 北京时间 · ${dashOps.failed ? "刷新失败，保留上次数据" : "每 15 秒刷新"}` : (dashOps.failed ? "暂未取得数据 · 自动重试中" : "等待 PostgreSQL 数据 · 尚无快照");
+  $("sp-pulse-freshness").dataset.stale = String(stale || !a);
+  if (heat.dataset) heat.dataset.emptyMsg = dashOps.failed ? "暂未取得数据 · 自动重试中" : "等待 PostgreSQL 30 天快照…";
+  const t = a?.trailing_24h;
+  $("tp-sysov-24h-runs").textContent = t ? String(t.total) : "—"; $("tp-sysov-24h-succ").textContent = t ? String(t.succeeded) : "—";
+  $("tp-sysov-24h-rate").textContent = t?.total ? Math.round(100 * t.succeeded / t.total) + "%" : "—";
+  const sig = (a?.sampled_at || "none") + ":" + authEpoch;
+  if (bars.dataset.snapshot === sig) return;
+  const focused = document.activeElement?.dataset?.dashKey;
+  bars.dataset.snapshot = sig; bars.textContent = ""; heat.textContent = "";
+  $("sp-pulse-detail").textContent = a ? (t.total ? "悬停或 Tab 聚焦查看每小时实际运行次数与结果" : "近 24 小时无运行记录（已查询）") : "尚无可展示的历史";
+  $("sp-heat-detail").textContent = a ? "上海时间 · 以运行创建时间归日，结果按本次快照统计" : "数据未取得，不能视为零次";
+  $("sp-heatmap-range").textContent = a ? (a.days[0].day + " — " + a.today + "（含今天）") : "最近 30 天";
   if(!a) return;
   const max=Math.max(1,...a.hours.map(b=>b.total)), peak=Math.max(1,...a.days.map(b=>b.total));
   function bucketButton(host,b,key,title,cls,text,readout) {
     const el=document.createElement("button");el.type="button";el.dataset.dashKey=key;el.className=cls;el.textContent=text;
-    dashInspect(el,title,dashBucketText(b),readout);host.appendChild(el);return el;
+    dashInspect(el,title,dashBucketText(b),readout,false);host.appendChild(el);return el;
   }
   for(const [i,b] of a.hours.entries()) {
     const el=bucketButton(bars,b,"h"+i,formatMasterTime(b.start_at).slice(5,16)+"–"+formatMasterTime(b.end_at).slice(5,16)+" 北京时间","sp-hour-hit","",$("sp-pulse-detail"));

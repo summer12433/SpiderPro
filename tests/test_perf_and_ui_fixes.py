@@ -365,6 +365,12 @@ class CssAndHtmlUiInvariantTests(unittest.TestCase):
         self.assertRegex(user_pop_block.group(1), r"top\s*:\s*62px\s*!important")
         self.assertRegex(user_pop_block.group(1), r"right\s*:\s*6px\s*!important")
 
+        self.assertRegex(index_html, r'id="sp-pulse-detail"[^>]*class="[^"]*sp-sr-only')
+        self.assertRegex(index_html, r'id="sp-heat-detail"[^>]*class="[^"]*sp-sr-only')
+        self.assertRegex(redesign, r"\.sp-bento-row-top\s*>\s*\.sp-island\s*\{[^}]*height\s*:\s*318px")
+        self.assertRegex(redesign, r"\.sp-heatmap-grid\s*\{[^}]*height\s*:\s*145px")
+        self.assertRegex(redesign, r"#sp-pulse-freshness\s*\{[^}]*white-space\s*:\s*nowrap")
+
         self.assertNotIn("三台节点", index_html)
         self.assertNotIn("三节点", index_html)
         self.assertNotIn("三台节点", app_js)

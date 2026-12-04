@@ -2,6 +2,15 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.24] - 2026-12-04
+
+### Overview loading & interactive tooltip fixes
+- Fix a boot-time race in bridged-session mode where `refreshDashOps()` could start before `/api/v1/me` resolved `role`/`currentActorId` and silently discard the response, leaving the real-time cluster pulse, 30-day heatmap, and online node summary blank for up to 15 seconds (`refreshDashOps` now defers cleanly until `role` is loaded, coalesces concurrent requests per `(authEpoch, actor)`, retries immediately if identity changes mid-flight, and resets `inFlightPromise`/`inFlightEpoch`/`inFlightActor` on session teardown).
+- Settle `/api/v1/dashboard/activity` and `/api/v1/workers/overview` independently so fast pulse and 30-day heatmap panels render immediately without waiting for live node telemetry, guard synchronous `requestAnimationFrame` scheduling (`scheduleDashboardUpdate()`), and refresh active ops panels inside `refresh("all")` in real browsers.
+- Remove duplicate tooltips and inline text wrapping when hovering or clicking bars/cells in `实时集群脉搏` and `30天采集活跃热力矩阵` (disable native `el.title` browser tooltips on pulse/heatmap buttons while keeping `#svg-hover-tooltip` and accessible `.sp-sr-only` live readouts for screen readers and keyboard focus).
+- Stabilize top-row overview card heights at desktop viewports (`318px` fixed Bento row height, `145px` fixed `#sp-heatmap-grid` with empty-state `::before` placeholder, single-line ellipsis on `#sp-pulse-freshness`, and reserved `.sp-tile-foot-pills` footer height) to eliminate layout jumps between empty, loaded, and hovered states.
+- **Upgrade:** management-only update (Schema remains at `0048`; no Worker binary or `public-ui-proxy.py` changes required beyond `v1.0.23`).
+
 ## [v1.0.23] - 2026-12-04
 
 ### Post-login loading performance & rendering smoothness

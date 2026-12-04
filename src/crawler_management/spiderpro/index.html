@@ -173,7 +173,7 @@
               <div id="sp-pulse-series" class="sp-real-pulse" role="group" aria-label="过去24小时运行创建次数，每小时一格"></div>
               <div class="sp-pulse-axis" aria-hidden="true"><span>24 小时前</span><span>12 小时前</span><span>现在</span></div>
               <div id="sp-pulse-freshness" class="sp-ops-readout">等待首个快照</div>
-              <div id="sp-pulse-detail" class="sp-ops-readout">悬停或键盘聚焦查看实值</div>
+              <div id="sp-pulse-detail" class="sp-ops-readout sp-sr-only" aria-live="polite">悬停或键盘聚焦查看实值</div>
               <div class="sp-tile-foot-pills">
                 <div id="sp-hero-node-pills" class="sp-node-pill-group"></div>
                 <span class="sp-meta-chip">在线 <strong id="tp-sysov-nodes-conn">— / —</strong></span>
@@ -188,8 +188,8 @@
                   <p>按北京时间统计最近 30 个自然日，含今天；悬停、点按或键盘聚焦查看结果。</p>
                 </div>
               </div>
-              <div id="sp-bento-heatmap" class="sp-heatmap-grid" role="group" aria-label="最近30天采集活跃热力矩阵"></div>
-              <div id="sp-heat-detail" class="sp-ops-readout">正在查询</div>
+              <div id="sp-bento-heatmap" class="sp-heatmap-grid" role="group" aria-label="最近30天采集活跃热力矩阵" data-empty-msg="等待 PostgreSQL 30 天快照…"></div>
+              <div id="sp-heat-detail" class="sp-ops-readout sp-sr-only" aria-live="polite">正在查询</div>
               <div class="sp-heatmap-legend">
                 <span>低</span>
                 <i class="sp-hm-lv0"></i><i class="sp-hm-lv1"></i><i class="sp-hm-lv2"></i><i class="sp-hm-lv3"></i><i class="sp-hm-lv4"></i>
