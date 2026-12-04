@@ -9,6 +9,7 @@ token. The token is never logged, printed, written to disk or echoed back, and
 the browser's own Authorization value is never forwarded upstream.
 """
 import argparse
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import os
@@ -18,6 +19,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 
 UPSTREAM_IP = os.environ.get('SPIDERPRO_UPSTREAM_IP', '127.0.0.1')
 UPSTREAM_PORT = int(os.environ.get('SPIDERPRO_UPSTREAM_PORT', '18445'))
@@ -182,6 +184,56 @@ class Upstream(http.client.HTTPSConnection):
     def connect(self):
         raw = socket.create_connection((UPSTREAM_IP, UPSTREAM_PORT), timeout=self.timeout)
         self.sock = self._context.wrap_socket(raw, server_hostname=UPSTREAM_NAME)
+
+
+_REAL_UPSTREAM = Upstream
+_UPSTREAM_POOL_LOCK = threading.Lock()
+_UPSTREAM_POOL: list[tuple[float, http.client.HTTPSConnection]] = []
+_UPSTREAM_POOL_MAX = 12
+_UPSTREAM_POOL_TTL = 20.0
+_GZIP_CONTENT_PREFIXES = (
+    'text/',
+    'application/json',
+    'application/javascript',
+    'application/x-javascript',
+)
+
+
+def _checkout_upstream(ctx, timeout: float, allow_pool: bool):
+    if allow_pool and Upstream is _REAL_UPSTREAM:
+        now = time.monotonic()
+        with _UPSTREAM_POOL_LOCK:
+            while _UPSTREAM_POOL:
+                ts, conn = _UPSTREAM_POOL.pop()
+                if (now - ts) <= _UPSTREAM_POOL_TTL and getattr(conn, 'sock', None) is not None:
+                    conn.timeout = timeout
+                    return conn, True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return Upstream(UPSTREAM_NAME, context=ctx, timeout=timeout), False
+
+
+def _return_upstream(conn, reusable: bool) -> None:
+    if reusable and Upstream is _REAL_UPSTREAM and getattr(conn, 'sock', None) is not None:
+        now = time.monotonic()
+        evict = None
+        with _UPSTREAM_POOL_LOCK:
+            if len(_UPSTREAM_POOL) < _UPSTREAM_POOL_MAX:
+                _UPSTREAM_POOL.append((now, conn))
+                return
+            evict = conn
+        if evict is not None:
+            try:
+                evict.close()
+            except Exception:
+                pass
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 def _ensure_secure_cookie(set_cookie_val: str) -> str:
@@ -366,14 +418,31 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r'tpsess_[A-Za-z0-9_-]{32,128}', sp_ses[0]):
                 return self.send_error_code(400)
             headers['Authorization'] = 'Bearer ' + sp_ses[0]
-        connection = Upstream(UPSTREAM_NAME, context=self.server.upstream_context, timeout=UPSTREAM_TIMEOUT_SEC)
+        allow_pool = (self.command == 'GET')
+        connection, from_pool = _checkout_upstream(self.server.upstream_context, UPSTREAM_TIMEOUT_SEC, allow_pool)
+        reusable = False
         try:
-            connection.request(self.command, self.path, body=body, headers=headers)
-            response = connection.getresponse()
-            payload = response.read(MAX_UPSTREAM_RESPONSE_BYTES + 1)
+            try:
+                connection.request(self.command, self.path, body=body, headers=headers)
+                response = connection.getresponse()
+                payload = response.read(MAX_UPSTREAM_RESPONSE_BYTES + 1)
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
+                if not from_pool:
+                    raise
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+                connection = Upstream(UPSTREAM_NAME, context=self.server.upstream_context, timeout=UPSTREAM_TIMEOUT_SEC)
+                from_pool = False
+                connection.request(self.command, self.path, body=body, headers=headers)
+                response = connection.getresponse()
+                payload = response.read(MAX_UPSTREAM_RESPONSE_BYTES + 1)
             if len(payload) > MAX_UPSTREAM_RESPONSE_BYTES:
                 self.send_error_code(502)
                 return
+            resp_conn_hdr = (response.getheader('Connection') or '').lower()
+            reusable = allow_pool and (not getattr(response, 'will_close', True)) and ('close' not in resp_conn_hdr)
             if read == '/spiderpro' and response.status == 200:
                 if require_auth:
                     sess_mode = b'session' if has_valid_cookie_sess else b'auth_required'
@@ -385,10 +454,29 @@ class Handler(BaseHTTPRequestHandler):
                     marker = b'<meta name="crawler-bridge-session" content="' + sess_mode + b'">'
                     if b'</head>' in payload:
                         payload = payload.replace(b'</head>', marker + b'</head>', 1)
+            client_accept_gzip = 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+            upstream_enc = response.getheader('Content-Encoding')
+            ctype = (response.getheader('Content-Type') or '').lower()
+            out_enc = upstream_enc
+            if (
+                client_accept_gzip
+                and not upstream_enc
+                and response.status == 200
+                and len(payload) >= 1024
+                and any(ctype.startswith(p) for p in _GZIP_CONTENT_PREFIXES)
+            ):
+                gz_payload = gzip.compress(payload, compresslevel=5)
+                if len(gz_payload) < len(payload):
+                    payload = gz_payload
+                    out_enc = 'gzip'
             self.send_response(response.status)
             for name in ('Content-Type', 'Content-Disposition', 'Content-Security-Policy', 'X-Content-Type-Options', 'WWW-Authenticate'):
                 value = response.getheader(name)
                 if value: self.send_header(name, value)
+            if out_enc:
+                self.send_header('Content-Encoding', out_enc)
+            if any(ctype.startswith(p) for p in _GZIP_CONTENT_PREFIXES):
+                self.send_header('Vary', 'Accept-Encoding')
             self.send_header('X-Frame-Options', 'DENY')
             self.send_header('Referrer-Policy', 'no-referrer')
             if is_tls:
@@ -399,9 +487,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.end_headers(); self.wfile.write(payload)
         except Exception:
+            reusable = False
             self.send_error_code(502)
         finally:
-            connection.close()
+            _return_upstream(connection, reusable)
 
     do_GET = forward
     do_POST = forward

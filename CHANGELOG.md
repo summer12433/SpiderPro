@@ -2,6 +2,22 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.23] - 2026-12-04
+
+### Post-login loading performance & rendering smoothness
+- Add a lazy, thread-safe, bounded PostgreSQL connection pool in `management_api.py` (`max_idle=16`, `idle_ttl_sec=60s`, automatic eviction on failure/disconnect) while keeping `--check-config` zero-connection startup and restricted role enforcement.
+- Optimize backend dashboard, project, and worker overview endpoints: switch Prometheus live worker sampling to stale-while-revalidate with single-flight locking, replace the per-worker `run_attempts` N+1 query loop in `list_workers_overview()` with a single batched `unnest(...) GROUP BY` query, reuse already-fetched node entity maps in `list_workers()`, and add `include_runs=False` on `list_taskpyro_tasks()` so `list_projects_enriched()` (`/api/v1/projects/cards`) counts project tasks without redundant run/telemetry or schedule scans.
+- Add in-memory pre-compressed asset caching and `gzip` response compression (`>=1024 B`, preserving `Cache-Control: no-store`) in both `api.py` and `deploy/scripts/public_ui_proxy.py`, plus a keep-alive upstream HTTPS pool for GET requests in `public_ui_proxy.py` (reducing the four core SpiderPro UI assets from 1.40 MiB to 311 KiB, `-78.3%`).
+- Refactor browser login hydration to load the active visible page first in phases, deferring heavy hidden pages and drawers until visited, with in-flight GET request deduplication, `requestAnimationFrame`-coalesced dashboard rendering, debounced search inputs (`120 ms`), and removal of duplicate `"input"` listeners on `<select>` filters.
+- Remove `background-attachment: fixed` scroll-compositing stalls (replaced with a static `#app-shell::before` layer), drop repeated heavy `backdrop-filter` blurs on in-flow cards/panels, and narrow `transition: all` rules to targeted properties.
+
+### Functional & UI bug fixes
+- Fix two dead loader guards (`openSpPyverDrawer()` now calls `reloadTpManagedPyVersions()` and `switchSpSecuritySubTab("users")` calls `loadTaskPyroUsers()`).
+- Eliminate unauthenticated pre-login 401 and redundant boot-time request storms, hoist deferred UI cache declarations to prevent startup TDZ `ReferenceError`s, and validate `me.role` on cookie session resume.
+- Centralize session teardown (`resetWorkspaceSessionState()`) across logout, password change, user switch, and fullscreen login; add double-submit protection and Enter-key submission on login forms; pause auto-refresh when the tab is hidden.
+- Fix CSS stacking-order and containing-block alignment overlaps (`.tp-modal-backdrop` above `#sp-island-bar` and `#tp-settings-subnav` / `.tp-user-popover-top` flush inside the transformed `#sp-island-bar` capsule at `top: 62px !important; right: 6px !important`; `#error.toast` above fullscreen login; row popovers, add-Python modal, and SVG hover tooltips above drawers) and replace outdated fixed node-count UI copy.
+- **Upgrade:** management-only update (Schema remains at `0048`; no Worker binary changes required). Deploy updated management API/UI files and apply the proxy keep-alive/gzip update.
+
 ## [v1.0.22] - 2026-12-04
 
 ### Monitoring and task execution

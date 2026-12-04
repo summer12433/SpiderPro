@@ -30,6 +30,9 @@ class Element {
     if (selector === "tbody") return this.tBodies?.[0] || null;
     return null;
   }
+  querySelectorAll() { return []; }
+  closest() { return null; }
+  insertBefore(node) { this.children.push(node); return node; }
 }
 
 function setup(handler = () => ({})) {
@@ -2882,4 +2885,189 @@ test("operational dashboard uses dated PG buckets including today, explicit fres
   const stage=s.nodes.get("metrics-worker-chart");const ws=stage.children[1].children[0].children[1];assert.equal(ws.children.length,7);assert.match(ws.children[0]["aria-label"],/1 条 \/ 7 条.*14\.3%/);
   stage.children[0].value="bytes_crawled";for(const fn of stage.children[0].events.change||[]) fn({});
   assert.match(stage.textContent,/采集字节/);assert.match(stage.children[1].children[1].children[1].children[0].title,/721 B \/ 721 B/);
+});
+
+
+test("in-flight GET deduplication coalesces concurrent identical reads and clears cleanly on rejection", async () => {
+  let releaseOk, releaseErr;
+  let calls = 0;
+  const s = setup(async (url) => {
+    calls += 1;
+    if (url === "/api/v1/workers") {
+      await new Promise((r) => { releaseOk = r; });
+      return { workers: [{ worker_id: "w-dedupe", online: true }] };
+    }
+    if (url === "/api/v1/health-dedupe-err") {
+      if (calls === 2) {
+        await new Promise((r) => { releaseErr = r; });
+        return { errorStatus: 503, code: "TEMP_DOWN" };
+      }
+      return { ok: true };
+    }
+    return {};
+  });
+  const p1 = s.run('request("/api/v1/workers")');
+  const p2 = s.run('request("/api/v1/workers")');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 1, "two concurrent identical GETs must issue only one fetch");
+  releaseOk();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual(r1, r2);
+  assert.equal(r1.workers[0].worker_id, "w-dedupe");
+
+  const e1 = s.run('request("/api/v1/health-dedupe-err")');
+  const e2 = s.run('request("/api/v1/health-dedupe-err")');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 2, "two concurrent failing GETs must still coalesce into one fetch");
+  releaseErr();
+  await assert.rejects(e1, /503/);
+  await assert.rejects(e2, /503/);
+  const r3 = await s.run('request("/api/v1/health-dedupe-err")');
+  assert.equal(r3.ok, true);
+  assert.equal(calls, 3, "retry after settled rejection must issue a fresh fetch");
+});
+
+
+test("session reset cleans workspace state and user switch reloads workspace with double-submit guard", async () => {
+  let loginCalls = 0;
+  const s = setup(async (url, opts) => {
+    if (url === "/api/v1/users") return { users: [{ username: "admin", role: "admin", is_active: true }] };
+    if (url === "/api/v1/users/login" && opts?.method === "POST") {
+      loginCalls += 1;
+      return { token: "tok-new", user: { username: "alice", role: "admin", actor_id: "alice" } };
+    }
+    if (url === "/api/v1/me") return { actor_id: "alice", name: "alice", role: "operator", tp_role: "admin" };
+    if (url === "/api/v1/dashboard/activity") return { sampled_at: new Date().toISOString(), time_zone: "Asia/Shanghai", today: "2026-12-04", days: [], hours: [], trailing_24h: {} };
+    return { items: [], workers: [], projects: [], runs: [], schedules: [], templates: [], runtimes: [], browsers: [], rules: [], alerts: [], events: [], users: [], files: [], policies: [], principals: [] };
+  });
+
+  await s.run('switchSpSecuritySubTab("users")');
+  await new Promise((r) => setImmediate(r));
+  assert.ok(s.requests.some((r) => r.url === "/api/v1/users"), "switchSpSecuritySubTab('users') must load TaskPyro users list");
+
+  const epochBefore = s.run('cache.workers = [{worker_id:"old"}]; dashOps.data = {today:"2026-12-01"}; authEpoch;');
+  s.run('resetWorkspaceSessionState()');
+  assert.equal(s.run('authEpoch'), epochBefore + 1);
+  assert.equal(s.run('cache.workers.length'), 0);
+  assert.equal(s.run('dashOps.data'), null);
+
+  s.nodes.get("tp-login-username").value = "alice";
+  s.nodes.get("tp-login-password").value = "secret-pass";
+  const reqBeforeLogin = s.requests.length;
+  await Promise.all([s.run('loginTpUserNow()'), s.run('loginTpUserNow()')]);
+  assert.equal(loginCalls, 1, "double-submit on loginTpUserNow must be blocked");
+  const afterLoginUrls = s.requests.slice(reqBeforeLogin).map((r) => r.url);
+  assert.ok(afterLoginUrls.includes("/api/v1/users/login"));
+  assert.ok(afterLoginUrls.includes("/api/v1/runs?limit=100"), "switching user via loginTpUserNow must hydrate workspace");
+});
+
+
+test("real-browser login loads visible dashboard first, defers heavy tabs, and pyver drawer loads versions", async () => {
+  const nodes = new Map();
+  for (const match of readFileSync(join(UI, "index.html"), "utf8").matchAll(/<(\w+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
+    const node = new Element(match[1]);
+    if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
+    if (match[2].includes("data-write")) node.dataset.write = "true";
+    const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
+    if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
+    node.hidden = /\shidden\b/.test(match[2]);
+    node.className = (match[2].match(/class="([^"]+)"/) || [, ""])[1];
+    nodes.set(match[3], node);
+  }
+  const sidebarStatus = nodes.get("sidebar-status");
+  const dot = new Element("span"); dot.classList.add("status-dot"); dot.className = "status-dot";
+  Object.defineProperty(sidebarStatus, "previousElementSibling", { value: dot, configurable: true });
+  const requests = [];
+  const timers = new Map(); let timerId = 0;
+  const rafQueue = []; let rafId = 0;
+  const context = vm.createContext({
+    document: {
+      hidden: false,
+      body: new Element("body"),
+      addEventListener: () => {},
+      querySelector: (sel) => (sel === ".page.active" ? [...nodes.values()].find((n) => n.className.includes("active") && n.dataset.view) || null : null),
+      getElementById: (id) => nodes.get(id) || null,
+      createElement: (tag) => new Element(tag),
+      createTextNode: (t) => { const n = new Element("#text"); n.textContent = String(t); return n; },
+      querySelectorAll: (selector) =>
+        selector === "[data-write]" ? [...nodes.values()].filter((n) => n.dataset.write) :
+        selector === ".nav-item" ? [...nodes.values()].filter((n) => n.dataset.page) :
+        selector === "main > .page" ? [...nodes.values()].filter((n) => n.dataset.view || n.id === "detail-section") : [],
+    },
+    Node: Element, TextDecoder, TextEncoder, Uint8Array, AbortController, crypto: webcrypto,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
+    clearTimeout: (id) => timers.delete(id),
+    setInterval: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay, interval: true }); return id; },
+    clearInterval: (id) => timers.delete(id),
+    requestAnimationFrame: (fn) => { const id = ++rafId; rafQueue.push({ id, fn }); return id; },
+    cancelAnimationFrame: (id) => { const idx = rafQueue.findIndex((r) => r.id === id); if (idx >= 0) rafQueue.splice(idx, 1); },
+    window: {
+      confirm: () => true,
+      scrollTo: () => {},
+      location: { hostname: "localhost", hash: "" },
+      history: { replaceState: () => {} },
+      addEventListener: () => {},
+    },
+    fetch: async (url, options) => {
+      requests.push({ url, method: (options && options.method) || "GET" });
+      if (url === "/api/v1/me") {
+        return { ok: false, status: 401, json: async () => ({ code: "MANAGEMENT_UNAUTHENTICATED" }) };
+      }
+      if (url === "/api/v1/dashboard/activity") {
+        return { ok: true, status: 200, json: async () => ({ sampled_at: new Date().toISOString(), time_zone: "Asia/Shanghai", today: "2026-12-04", days: [], hours: [], trailing_24h: {} }) };
+      }
+      if (url === "/api/v1/workers/overview") {
+        return { ok: true, status: 200, json: async () => ({ workers: [{ worker_id: "w1", online: true, telemetry: {} }], master_host_live: { platform: "Linux", arch: "x86_64", python_version: "3.11.9" } }) };
+      }
+      if (url === "/api/v1/environments/python-versions") {
+        return { ok: true, status: 200, json: async () => ({ python_versions: [] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ items: [], workers: [], projects: [], runs: [], schedules: [], templates: [], runtimes: [], browsers: [], rules: [], alerts: [], events: [], users: [], files: [], policies: [], principals: [] }) };
+    },
+  });
+  vm.runInContext(readFileSync(join(UI, "app.js"), "utf8"), context);
+  const run = (script) => vm.runInContext(script, context);
+  assert.equal(run("IS_REAL_BROWSER"), true);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(requests.map((r) => r.url), ["/api/v1/me"],
+    "unauthenticated boot must only probe /api/v1/me without 401 storms");
+  requests.length = 0;
+  run('bearer = "synthetic-browser-test";');
+  await run('hydrateSessionAndLoadWorkspace({ role: "operator", tp_role: "admin", actor_id: "admin" })');
+  const phase1Urls = requests.map((r) => r.url);
+  assert.ok(phase1Urls.includes("/api/v1/dashboard/activity"), "phase 1 must load dashboard activity");
+  assert.ok(phase1Urls.includes("/api/v1/workers/overview"), "phase 1 must load workers overview");
+  assert.ok(phase1Urls.includes("/api/v1/runs?limit=100"), "phase 1 must load runs");
+  assert.ok(phase1Urls.includes("/api/v1/projects"), "phase 1 must load projects");
+  assert.ok(phase1Urls.includes("/api/v1/schedules?limit=50"), "phase 1 must load schedules");
+  for (const forbidden of [
+    "/api/v1/metrics",
+    "/api/v1/audit/unified",
+    "/api/v1/files",
+    "/api/v1/task-log-files",
+    "/api/v1/projects/cards",
+    "/api/v1/environments/distributed",
+    "/api/v1/environments/python-versions",
+    "/api/v1/workers",
+  ]) {
+    assert.ok(!phase1Urls.some((u) => u === forbidden || u.startsWith(forbidden + "?")),
+      "dashboard phase 1 must NOT fire hidden/redundant endpoint: " + forbidden + " (saw: " + phase1Urls.join(", ") + ")");
+  }
+  assert.ok(rafQueue.length <= 1, "dashboard phase 1 renders should coalesce into at most 1 rAF frame");
+  while (rafQueue.length) rafQueue.shift().fn();
+
+  // Visiting projects page should now lazily load /api/v1/projects/cards
+  run('showPage("projects")');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(requests.some((r) => r.url.startsWith("/api/v1/projects/cards")),
+    "visiting projects page must lazily fetch /api/v1/projects/cards");
+
+  // Opening pyver drawer invokes live reloadTpManagedPyVersions()
+  run('openSpPyverDrawer()');
+  await new Promise((r) => setImmediate(r));
+  assert.ok(requests.some((r) => r.url === "/api/v1/environments/python-versions"),
+    "openSpPyverDrawer must invoke reloadTpManagedPyVersions -> /api/v1/environments/python-versions");
 });

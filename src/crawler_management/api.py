@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+import gzip
 import hashlib
 import hmac
 import inspect
@@ -83,11 +84,53 @@ class BodyBounds:
         ) if path == "/spiderpro" or path.startswith("/spiderpro/") else \
             b"default-src 'none'; frame-ancestors 'none'"
 
+        accept_gzip = any(
+            k.lower() == b"accept-encoding" and b"gzip" in v.lower()
+            for k, v in scope.get("headers", [])
+        )
+        pending_start = None
+        can_gzip_json = False
+
         async def secure_send(message):
+            nonlocal pending_start, can_gzip_json
             if message["type"] == "http.response.start":
-                message.setdefault("headers", []).extend([
+                hdrs = list(message.get("headers") or [])
+                hdrs.extend([
                     (b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff"),
                     (b"content-security-policy", csp)])
+                message = {**message, "headers": hdrs}
+                if accept_gzip and message.get("status") == 200:
+                    has_enc = any(k.lower() == b"content-encoding" for k, _ in hdrs)
+                    ct = next((v.lower() for k, v in hdrs if k.lower() == b"content-type"), b"")
+                    if not has_enc and ct.startswith(b"application/json"):
+                        pending_start = message
+                        can_gzip_json = True
+                        return
+                await send(message)
+                return
+            if message["type"] == "http.response.body" and pending_start is not None:
+                start_msg = pending_start
+                pending_start = None
+                body_bytes = message.get("body", b"")
+                more = bool(message.get("more_body", False))
+                if can_gzip_json and not more and len(body_bytes) >= 1024:
+                    gz = gzip.compress(body_bytes, compresslevel=5)
+                    if len(gz) < len(body_bytes):
+                        new_hdrs = [
+                            (k, v) for k, v in start_msg["headers"]
+                            if k.lower() not in (b"content-length", b"vary")
+                        ]
+                        new_hdrs.extend([
+                            (b"content-encoding", b"gzip"),
+                            (b"vary", b"Accept-Encoding"),
+                            (b"content-length", str(len(gz)).encode("ascii")),
+                        ])
+                        await send({**start_msg, "headers": new_hdrs})
+                        await send({**message, "body": gz})
+                        return
+                await send(start_msg)
+                await send(message)
+                return
             await send(message)
 
         if code:
@@ -2977,22 +3020,44 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         return service.maintain_worker_journal(p.actor_id, worker_id, idempotency_key, note=body.note)
 
     spiderpro_dir = Path(__file__).resolve().parent / "spiderpro"
+    _asset_cache: dict[str, tuple[int, int, bytes, bytes]] = {}
+    _asset_cache_lock = threading.Lock()
+
+    def _serve_spiderpro_asset(request: Request, filename: str, media_type: str) -> Response:
+        asset_path = spiderpro_dir / filename
+        st = asset_path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+        with _asset_cache_lock:
+            entry = _asset_cache.get(filename)
+            if entry is None or entry[0] != key[0] or entry[1] != key[1]:
+                raw = asset_path.read_bytes()
+                gz = gzip.compress(raw, compresslevel=6)
+                entry = (key[0], key[1], raw, gz)
+                _asset_cache[filename] = entry
+        accept_enc = (request.headers.get("accept-encoding") or "").lower()
+        if "gzip" in accept_enc and len(entry[3]) < len(entry[2]):
+            return Response(
+                entry[3],
+                media_type=media_type,
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+        return Response(entry[2], media_type=media_type, headers={"Vary": "Accept-Encoding"})
 
     @app.get("/spiderpro", include_in_schema=False)
-    def ui_index():
-        return Response(spiderpro_dir.joinpath("index.html").read_bytes(), media_type="text/html")
+    def ui_index(request: Request):
+        return _serve_spiderpro_asset(request, "index.html", "text/html")
 
     @app.get("/spiderpro/app.js", include_in_schema=False)
-    def ui_js():
-        return Response(spiderpro_dir.joinpath("app.js").read_bytes(), media_type="text/javascript")
+    def ui_js(request: Request):
+        return _serve_spiderpro_asset(request, "app.js", "text/javascript")
 
     @app.get("/spiderpro/app.css", include_in_schema=False)
-    def ui_css():
-        return Response(spiderpro_dir.joinpath("app.css").read_bytes(), media_type="text/css")
+    def ui_css(request: Request):
+        return _serve_spiderpro_asset(request, "app.css", "text/css")
 
     @app.get("/spiderpro/redesign.css", include_in_schema=False)
-    def ui_redesign_css():
-        return Response(spiderpro_dir.joinpath("redesign.css").read_bytes(), media_type="text/css")
+    def ui_redesign_css(request: Request):
+        return _serve_spiderpro_asset(request, "redesign.css", "text/css")
 
     @app.post("/api/v1/runs/{run_id}/cancel", status_code=202)
     def cancel(run_id: str, p: Credential = Depends(operator)):

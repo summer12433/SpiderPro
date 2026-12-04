@@ -26,21 +26,138 @@ def read_private(path):
     return p.read_text(encoding="utf-8")
 
 
-def management_connection_factory(dsn):
-    """Every connection validates the LOGIN, then assumes the restricted role."""
+def management_connection_factory(dsn, *, max_idle: int = 16, idle_ttl_sec: float = 60.0):
+    """Every connection validates the LOGIN, then assumes the restricted role.
+
+    Healthy idle connections are reused through a bounded in-process LIFO pool
+    so concurrent dashboard/API requests avoid per-call TCP + SCRAM + SET ROLE
+    handshakes while preserving lazy startup (--check-config never connects).
+    """
+    import atexit
     import psycopg
-    def connect():
-        conn = psycopg.connect(dsn, autocommit=True, connect_timeout=3,
-                               application_name="crawler-management", options="")
+    import threading
+    import time
+
+    pool_lock = threading.Lock()
+    idle_conns: list[tuple[float, object]] = []
+
+    def _is_reusable(raw) -> bool:
         try:
-            login = conn.execute("SELECT r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolbypassrls FROM pg_roles r WHERE r.rolname=session_user").fetchone()
+            if getattr(raw, "closed", True) or getattr(raw, "broken", False):
+                return False
+            if not getattr(raw, "autocommit", False):
+                return False
+            info = getattr(raw, "info", None)
+            tx = getattr(info, "transaction_status", None)
+            if tx is not None:
+                idle_val = getattr(psycopg.pq.TransactionStatus, "IDLE", 0)
+                if tx != idle_val:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _safe_close(raw) -> None:
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+    def _close_all_idle() -> None:
+        with pool_lock:
+            stale = list(idle_conns)
+            idle_conns.clear()
+        for _, raw in stale:
+            _safe_close(raw)
+
+    atexit.register(_close_all_idle)
+
+    def _open_verified():
+        raw = psycopg.connect(dsn, autocommit=True, connect_timeout=3,
+                              application_name="crawler-management", options="")
+        try:
+            login = raw.execute(
+                "SELECT r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolbypassrls "
+                "FROM pg_roles r WHERE r.rolname=session_user"
+            ).fetchone()
             if login is None or any(login):
                 raise ValueError("MANAGEMENT_DATABASE_ROLE_INVALID")
-            conn.execute("SET ROLE crawler_management")
-            return conn
+            raw.execute("SET ROLE crawler_management")
+            return raw
         except BaseException:
-            conn.close()
+            _safe_close(raw)
             raise
+
+    def _release(raw, healthy: bool) -> None:
+        if not healthy or not _is_reusable(raw):
+            _safe_close(raw)
+            return
+        now = time.monotonic()
+        evict = None
+        with pool_lock:
+            while idle_conns and (now - idle_conns[0][0]) > idle_ttl_sec:
+                _, old = idle_conns.pop(0)
+                _safe_close(old)
+            if len(idle_conns) < max_idle:
+                idle_conns.append((now, raw))
+            else:
+                evict = raw
+        if evict is not None:
+            _safe_close(evict)
+
+    class _PooledConnection:
+        __slots__ = ("_raw", "_released")
+
+        def __init__(self, raw):
+            self._raw = raw
+            self._released = False
+
+        @property
+        def autocommit(self):
+            return self._raw.autocommit
+
+        def __getattr__(self, name: str):
+            return getattr(self._raw, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._finish(healthy=(exc_type is None))
+            return False
+
+        def close(self) -> None:
+            self._finish(healthy=True)
+
+        def _finish(self, *, healthy: bool) -> None:
+            if self._released:
+                return
+            self._released = True
+            _release(self._raw, healthy)
+
+    def connect():
+        now = time.monotonic()
+        raw = None
+        while True:
+            cand = None
+            with pool_lock:
+                while idle_conns:
+                    ts, item = idle_conns.pop()
+                    if (now - ts) <= idle_ttl_sec and _is_reusable(item):
+                        cand = item
+                        break
+                    _safe_close(item)
+            if cand is None:
+                break
+            raw = cand
+            break
+        if raw is None:
+            raw = _open_verified()
+        if not (hasattr(raw, "__enter__") and hasattr(raw, "__exit__")):
+            return raw
+        return _PooledConnection(raw)
+
+    connect.close_pool = _close_all_idle
     return connect
 
 

@@ -667,7 +667,7 @@
         <article class="panel telemetry-banner-panel">
           <div class="panel-head">
             <div>
-              <h3>爬虫项目版本分布与三节点部署覆盖双圆形分布图</h3>
+              <h3>爬虫项目版本分布与集群节点部署覆盖双圆形分布图</h3>
               <p>左环展示各爬虫项目的已发布版本占比，右环展示集群各工作节点已部署版本与环境指针分布。</p>
             </div>
             <span class="panel-meta" id="projects-telemetry-meta">版本矩阵</span>
@@ -1042,7 +1042,7 @@
             </div>
             <span class="panel-meta" id="runs-telemetry-meta">执行频谱</span>
           </div>
-          <div id="runs-telemetry-chart" class="svg-chart-stage" role="img" aria-label="任务终态能量分布与三节点派发频谱图"></div>
+          <div id="runs-telemetry-chart" class="svg-chart-stage" role="img" aria-label="任务终态能量分布与集群节点派发频谱图"></div>
           <div id="runs-window-prototype-chart" class="svg-chart-stage" role="img" aria-label="10档时间窗口采集数据总量与成败对比原型图" hidden></div>
         </article>
         <article class="panel">
@@ -1306,7 +1306,7 @@
           </div>
           <div class="form-grid">
             <label>workflow_id<input id="workflow-id" type="text" placeholder="例如 crawl-pipeline-3nodes"></label>
-            <label>工作流名称<input id="workflow-name" type="text" placeholder="例如 三节点串联采集与校验"></label>
+            <label>工作流名称<input id="workflow-name" type="text" placeholder="例如 多节点串联采集与校验"></label>
             <label>步骤拓扑 (step_name:template_id:worker_id 逗号分隔)<input id="workflow-steps-spec" type="text" value="step1:tpl-main:worker-01,step2:tpl-verify:worker-02" placeholder="step1:tpl1:worker1,step2:tpl2:worker2"></label>
             <button id="create-workflow" data-write="true" class="primary-button" disabled>保存工作流</button>
           </div>
@@ -1387,7 +1387,7 @@
           <div class="panel-head">
             <div>
               <h3>各节点运行环境分布与组件构成双圆形分布图</h3>
-              <p>左环展示三台节点的运行环境与探针验证通过率占比，右环展示 Python / Node.js / 浏览器环境与隔离环境测试清理统计。</p>
+              <p>左环展示集群节点的运行环境与探针验证通过率占比，右环展示 Python / Node.js / 浏览器环境与隔离环境测试清理统计。</p>
             </div>
             <span class="panel-meta" id="environments-telemetry-meta">环境矩阵</span>
           </div>
@@ -1783,7 +1783,7 @@ axios@1.7.7</textarea></label>
         <article class="panel telemetry-banner-panel">
           <div class="panel-head">
             <div>
-              <h3>各执行状态日志占比与三节点日志产出占比双圆形分布图</h3>
+              <h3>各执行状态日志占比与集群节点日志产出占比双圆形分布图</h3>
               <p>左环展示执行成功 / 正在运行 / 执行失败 / 已停止任务日志占比，右环展示集群各工作节点日志量占比。</p>
             </div>
             <span class="panel-meta" id="logs-telemetry-meta">日志统计</span>
@@ -1900,11 +1900,11 @@ axios@1.7.7</textarea></label>
           <div class="panel-head">
             <div>
               <h3>集群节点综合硬件负载与实时上下行网速双圆形分布图</h3>
-              <p>左环展示三台节点 CPU / 物理内存 / 磁盘综合水位分布，右环展示三台节点实时上下行网速 (↓RX / ↑TX KB/s) 与任务吞吐占比。</p>
+              <p>左环展示集群节点 CPU / 物理内存 / 磁盘综合水位分布，右环展示集群节点实时上下行网速 (↓RX / ↑TX KB/s) 与任务吞吐占比。</p>
             </div>
             <span class="panel-meta" id="workers-telemetry-meta">集群雷达</span>
           </div>
-          <div id="workers-telemetry-chart" class="svg-chart-stage" role="img" aria-label="三节点在线心跳延迟与执行吞吐雷达图"></div>
+          <div id="workers-telemetry-chart" class="svg-chart-stage" role="img" aria-label="集群节点在线心跳延迟与执行吞吐雷达图"></div>
         </article>
         <div class="worker-row-list" id="worker-cards"><p class="empty-state">连接平台后显示节点。</p></div>
         <div class="equal-grid">
@@ -2233,7 +2233,7 @@ axios@1.7.7</textarea></label>
         <article class="panel telemetry-banner-panel">
           <div class="panel-head">
             <div>
-              <h3>快捷启动模板类型构成与三节点覆盖双圆形分布图</h3>
+              <h3>快捷启动模板类型构成与集群节点覆盖双圆形分布图</h3>
               <p>左环展示动态注册模板与系统预装模板占比，右环展示集群各工作节点可用启动模板占比。</p>
             </div>
             <span class="panel-meta" id="templates-telemetry-meta">模板覆盖</span>

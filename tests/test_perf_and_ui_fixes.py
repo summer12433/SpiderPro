@@ -1,0 +1,483 @@
+"""Regression tests for post-login performance optimizations and UI/CSS fixes."""
+from __future__ import annotations
+
+import email.message
+import gzip
+import hashlib
+import io
+import re
+import sys
+import threading
+import time
+import types
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+import psycopg
+
+CODE_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = CODE_ROOT / "src"
+SCRIPTS_ROOT = CODE_ROOT / "deploy" / "scripts"
+for p in (str(CODE_ROOT), str(SRC_ROOT), str(SCRIPTS_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from fastapi.testclient import TestClient  # noqa: E402
+import management_api  # noqa: E402
+import public_ui_proxy  # noqa: E402
+from crawler_management import api as mgmt_api  # noqa: E402
+from crawler_management import service as mgmt_service  # noqa: E402
+
+
+class FakePsycopgConn:
+    def __init__(self, *, healthy=True):
+        self.closed = False
+        self.broken = False
+        self.autocommit = True
+        self.info = types.SimpleNamespace(transaction_status=psycopg.pq.TransactionStatus.IDLE)
+        self.close_calls = 0
+        self.healthy = healthy
+
+    def execute(self, sql, params=None):
+        row = (False, False, False, False) if self.healthy else (True, False, False, False)
+        return types.SimpleNamespace(fetchone=lambda: row)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+        return False
+
+    def close(self):
+        self.close_calls += 1
+        self.closed = True
+
+
+class ConnectionPoolTests(unittest.TestCase):
+    def test_pool_is_lazy_reuses_healthy_and_evicts_failed_connections(self):
+        created: list[FakePsycopgConn] = []
+
+        def fake_connect(*args, **kwargs):
+            conn = FakePsycopgConn()
+            created.append(conn)
+            return conn
+
+        with mock.patch.object(psycopg, "connect", side_effect=fake_connect):
+            factory = management_api.management_connection_factory("postgresql://crawler_management@127.0.0.1/crawler")
+            # Lazy: zero connections opened at factory creation
+            self.assertEqual(len(created), 0)
+
+            with factory() as c1:
+                self.assertIs(c1._raw, created[0])
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0].close_calls, 0)
+
+            # Reuse same healthy connection
+            with factory() as c2:
+                self.assertIs(c2._raw, created[0])
+            self.assertEqual(len(created), 1)
+
+            # Exception inside caller discards the connection instead of reusing it
+            with self.assertRaises(RuntimeError):
+                with factory() as c3:
+                    self.assertIs(c3._raw, created[0])
+                    raise RuntimeError("boom")
+            self.assertEqual(created[0].close_calls, 1)
+
+            # Next checkout opens a fresh connection
+            with factory() as c4:
+                self.assertEqual(len(created), 2)
+                self.assertIs(c4._raw, created[1])
+
+            # close_pool cleans up idle connections
+            factory.close_pool()
+            self.assertEqual(created[1].close_calls, 1)
+
+
+class ApiGzipAndStaticCacheTests(unittest.TestCase):
+    _TOKEN = "unit-test-token-0123456789abcdef0123456789"
+
+    def _build_client(self):
+        svc = mock.MagicMock()
+        svc.list_workers.return_value = [
+            {"worker_id": f"worker-node-{i:02d}", "status": "ACTIVE", "online": True, "padding": "x" * 32}
+            for i in range(40)
+        ]
+        cred = mgmt_api.Credential("ops", "operator", hashlib.sha256(self._TOKEN.encode()).hexdigest())
+        app = mgmt_api.create_app(svc, (cred,))
+        return TestClient(app)
+
+    def test_spiderpro_assets_gzip_and_keep_no_store(self):
+        client = self._build_client()
+        raw_disk = (SRC_ROOT / "crawler_management" / "spiderpro" / "app.js").read_bytes()
+
+        res_plain = client.get("/spiderpro/app.js", headers={"Accept-Encoding": "identity"})
+        self.assertEqual(res_plain.status_code, 200)
+        self.assertEqual(res_plain.headers.get("cache-control"), "no-store")
+        self.assertIsNone(res_plain.headers.get("content-encoding"))
+        self.assertEqual(res_plain.content, raw_disk)
+
+        res_gz = client.get("/spiderpro/app.js", headers={"Accept-Encoding": "gzip, deflate"})
+        self.assertEqual(res_gz.status_code, 200)
+        self.assertEqual(res_gz.headers.get("cache-control"), "no-store")
+        self.assertEqual(res_gz.headers.get("content-encoding"), "gzip")
+        self.assertIn("Accept-Encoding", res_gz.headers.get("vary", ""))
+        self.assertEqual(res_gz.content, raw_disk)
+
+    def test_large_json_response_compresses_when_gzip_accepted(self):
+        client = self._build_client()
+        res_gz = client.get(
+            "/api/v1/workers",
+            headers={"Authorization": f"Bearer {self._TOKEN}", "Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(res_gz.status_code, 200)
+        self.assertEqual(res_gz.headers.get("cache-control"), "no-store")
+        self.assertEqual(res_gz.headers.get("content-encoding"), "gzip")
+        self.assertEqual(len(res_gz.json()["workers"]), 40)
+
+
+class PublicUiProxyGzipTests(unittest.TestCase):
+    def test_proxy_compresses_eligible_response_and_preserves_no_store(self):
+        payload = b'{"items":[' + b'{"k":"value"},' * 120 + b'{"k":"end"}]}'
+
+        class DummyResp:
+            status = 200
+            reason = "OK"
+            will_close = True
+
+            def __init__(self, body: bytes):
+                self._body = body
+                self._hdrs = {"content-type": "application/json; charset=utf-8"}
+                self.msg = email.message.Message()
+
+            def getheader(self, name, default=None):
+                return self._hdrs.get(name.lower(), default)
+
+            def getheaders(self):
+                return [("Content-Type", "application/json; charset=utf-8")]
+
+            def read(self, n=-1):
+                return self._body
+
+        class DummyUpstream:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return DummyResp(payload)
+
+            def close(self):
+                pass
+
+        captured_headers: list[tuple[str, str]] = []
+        captured_body = io.BytesIO()
+
+        hdrs = email.message.Message()
+        hdrs["Host"] = "127.0.0.1:18446"
+        hdrs["Accept-Encoding"] = "gzip, br"
+
+        handler = object.__new__(public_ui_proxy.Handler)
+        handler.command = "GET"
+        handler.path = "/api/v1/runs?limit=50"
+        handler.headers = hdrs
+        handler.client_address = ("127.0.0.1", 51234)
+        handler.wfile = captured_body
+        handler.rfile = io.BytesIO()
+        handler.server = types.SimpleNamespace(
+            allowed_host_headers={"127.0.0.1:18446"},
+            allow_any_host=False,
+            upstream_context=None,
+            require_auth=False,
+            operator_token="",
+            tls_context=None,
+        )
+        handler.send_response = mock.MagicMock()
+        handler.send_header = lambda k, v: captured_headers.append((k, v))
+        handler.end_headers = mock.MagicMock()
+        handler.log_message = mock.MagicMock()
+
+        with mock.patch.object(public_ui_proxy, "Upstream", DummyUpstream):
+            handler.forward()
+
+        hdr_map = {k.lower(): v for k, v in captured_headers}
+        self.assertEqual(hdr_map.get("content-encoding"), "gzip")
+        self.assertEqual(hdr_map.get("cache-control"), "no-store")
+        self.assertIn("Accept-Encoding", hdr_map.get("vary", ""))
+        self.assertEqual(gzip.decompress(captured_body.getvalue()), payload)
+
+
+class ServicePerformanceTests(unittest.TestCase):
+    def test_prometheus_stale_while_revalidate_returns_cached_without_blocking(self):
+        blocker = threading.Event()
+        fetch_started = threading.Event()
+        fetch_calls = []
+
+        def slow_fetch(base_url, matchers):
+            fetch_calls.append(base_url)
+            fetch_started.set()
+            blocker.wait(timeout=2.0)
+            return {"w1": {"cpu_percent": 42.0, "source": "prometheus"}}
+
+        saved_cache = dict(mgmt_service._PROM_LIVE_CACHE)
+        try:
+            mgmt_service._PROM_LIVE_CACHE.update(
+                {
+                    "ts": time.monotonic() - 25.0,
+                    "fail_ts": 0.0,
+                    "data": {"w1": {"cpu_percent": 12.5, "source": "prometheus"}},
+                    "refreshing": False,
+                }
+            )
+            with mock.patch.dict("os.environ", {"SPIDERPRO_PROMETHEUS_URL": "http://127.0.0.1:9090"}):
+                with mock.patch.object(mgmt_service, "_fetch_prometheus_workers_live_locked", side_effect=slow_fetch):
+                    t0 = time.monotonic()
+                    res1 = mgmt_service._sample_prometheus_workers_live([{"worker_id": "w1", "ips": set(), "hosts": set()}])
+                    res2 = mgmt_service._sample_prometheus_workers_live([{"worker_id": "w1", "ips": set(), "hosts": set()}])
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 0.5, "stale-while-revalidate must return immediately")
+                    self.assertEqual(res1["w1"]["cpu_percent"], 12.5)
+                    self.assertEqual(res2["w1"]["cpu_percent"], 12.5)
+                    self.assertTrue(fetch_started.wait(timeout=1.0))
+                    self.assertEqual(len(fetch_calls), 1, "concurrent stale reads must spawn only 1 background refresh")
+                    blocker.set()
+        finally:
+            blocker.set()
+            time.sleep(0.05)
+            mgmt_service._PROM_LIVE_CACHE.clear()
+            mgmt_service._PROM_LIVE_CACHE.update(saved_cache)
+
+    def test_list_workers_overview_batches_journal_counts_without_n_plus_1(self):
+        executed_sql: list[tuple[str, object]] = []
+        now = datetime.now(timezone.utc)
+        workers_rows = [
+            {
+                "worker_id": f"w-{i}",
+                "status": "ACTIVE",
+                "trust_domain": "crawler.internal",
+                "created_by": "ops",
+                "created_at": now,
+                "presence_state": "ONLINE",
+                "last_heartbeat_at": now,
+                "heartbeat_age_seconds": 3,
+                "online": True,
+            }
+            for i in range(5)
+        ]
+
+        class FakeCursor:
+            def __init__(self):
+                self._res = []
+
+            def execute(self, sql, params=None):
+                executed_sql.append((sql, params))
+                if "FROM crawler.workers w" in sql:
+                    self._res = list(workers_rows)
+                elif "FROM crawler.operations_hub_audit" in sql:
+                    self._res = [{"worker_id": "w-1", "last_maintained_at": now}]
+                elif "FROM crawler.run_attempts a" in sql and "unnest(" in sql:
+                    self._res = [{"worker_id": "w-0", "cnt": 7}, {"worker_id": "w-1", "cnt": 3}]
+                else:
+                    self._res = []
+
+            def fetchall(self):
+                return list(self._res)
+
+            def fetchone(self):
+                return self._res[0] if self._res else None
+
+        svc = mgmt_service.ManagementService(lambda: None, (types.SimpleNamespace(template_id="tpl-1"),))
+        fake_cur = FakeCursor()
+
+        class FakeTx:
+            def __enter__(self):
+                return fake_cur
+
+            def __exit__(self, *_):
+                return False
+
+        with (
+            mock.patch.object(svc, "transaction", return_value=FakeTx()),
+            mock.patch.object(svc, "_latest_entity_map", return_value={}),
+            mock.patch.object(mgmt_service, "_sample_master_host_live", return_value={}),
+            mock.patch.object(mgmt_service, "_sample_prometheus_workers_live", return_value={}),
+        ):
+            result = svc.list_workers_overview()
+
+        attempt_queries = [sql for sql, _ in executed_sql if "FROM crawler.run_attempts" in sql]
+        self.assertEqual(len(attempt_queries), 1, f"expected single batched journal query, got {len(attempt_queries)}")
+        self.assertIn("unnest(", attempt_queries[0])
+        by_id = {w["worker_id"]: w for w in result["workers"]}
+        self.assertEqual(by_id["w-0"]["journal_used"], 7)
+        self.assertEqual(by_id["w-1"]["journal_used"], 3)
+        self.assertEqual(by_id["w-2"]["journal_used"], 0)
+
+
+class CssAndHtmlUiInvariantTests(unittest.TestCase):
+    def test_css_balance_no_fixed_background_attachment_and_zindex_order(self):
+        ui_dir = SRC_ROOT / "crawler_management" / "spiderpro"
+        redesign = (ui_dir / "redesign.css").read_text(encoding="utf-8")
+        app_css = (ui_dir / "app.css").read_text(encoding="utf-8")
+        index_html = (ui_dir / "index.html").read_text(encoding="utf-8")
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+
+        for name, txt in (("redesign.css", redesign), ("app.css", app_css)):
+            nc = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
+            self.assertEqual(nc.count("{"), nc.count("}"), f"unbalanced braces in {name}")
+
+        self.assertNotIn("background-attachment: fixed", redesign)
+
+        def last_z(css_text: str, selector_pattern: str) -> int:
+            matches = re.findall(selector_pattern + r"\s*\{[^}]*z-index\s*:\s*(\d+)", css_text, flags=re.S)
+            self.assertTrue(matches, f"missing z-index for {selector_pattern}")
+            return int(matches[-1])
+
+        toast_z = last_z(redesign, r"#error\.toast")
+        login_z = last_z(redesign, r"\.tp-login-screen")
+        drawer_z = last_z(redesign, r"\.tp-drawer-backdrop")
+        modal_z = last_z(redesign, r"\.tp-modal-backdrop")
+        island_z = last_z(redesign, r"#sp-island-bar\.sp-island-bar")
+        popover_z = last_z(redesign, r"\.tp-row-popover")
+        add_pyver_z = last_z(redesign, r"#tp-add-pyver-modal")
+        tooltip_z = last_z(app_css, r"\.svg-hover-tooltip")
+
+        self.assertGreater(toast_z, login_z, "#error.toast must stack above .tp-login-screen")
+        self.assertGreater(modal_z, island_z, ".tp-modal-backdrop must stack above #sp-island-bar")
+        self.assertGreater(drawer_z, modal_z, ".tp-drawer-backdrop must stack above .tp-modal-backdrop")
+        self.assertGreater(popover_z, drawer_z, ".tp-row-popover must stack above .tp-drawer-backdrop")
+        self.assertGreater(add_pyver_z, drawer_z, "#tp-add-pyver-modal must stack above drawers")
+        self.assertGreater(tooltip_z, drawer_z, ".svg-hover-tooltip must stack above modals and drawers")
+
+        subnav_block = re.search(r"#sp-island-bar\s+#tp-settings-subnav\s*\{([^}]+)\}", redesign)
+        self.assertIsNotNone(subnav_block, "missing #sp-island-bar #tp-settings-subnav block")
+        self.assertRegex(subnav_block.group(1), r"top\s*:\s*62px\s*!important")
+
+        user_pop_block = re.search(
+            r"#sp-island-bar\s+\.tp-user-popover\.tp-user-popover-top,\s*\.tp-user-popover\.tp-user-popover-top\s*\{([^}]+)\}",
+            redesign,
+        )
+        self.assertIsNotNone(user_pop_block, "missing #sp-island-bar .tp-user-popover.tp-user-popover-top block")
+        self.assertRegex(user_pop_block.group(1), r"top\s*:\s*62px\s*!important")
+        self.assertRegex(user_pop_block.group(1), r"right\s*:\s*6px\s*!important")
+
+        self.assertNotIn("三台节点", index_html)
+        self.assertNotIn("三节点", index_html)
+        self.assertNotIn("三台节点", app_js)
+        self.assertNotIn("三节点", app_js)
+
+
+class ProjectsAndTasksPerfTests(unittest.TestCase):
+    def _sample_schedules(self) -> list[dict]:
+        return [
+            {
+                "schedule_id": "sched-alpha",
+                "worker_id": "w-1",
+                "template_id": "tpl-1",
+                "project_version_id": "proj-alpha@v1",
+                "trigger_kind": "CRON",
+                "cron_expr": "0 * * * *",
+                "enabled": True,
+            },
+            {
+                "schedule_id": "sched-beta",
+                "worker_id": "w-1",
+                "template_id": "tpl-1",
+                "project_version_id": "proj-beta@v1",
+                "trigger_kind": "INTERVAL",
+                "interval_seconds": 60,
+                "enabled": True,
+            },
+        ]
+
+    def _sample_task_meta(self) -> dict[str, dict]:
+        return {
+            "sched-alpha": {
+                "action": "UPSERT",
+                "payload": {"project_id": "proj-alpha", "env_id": "env-py", "active_schedule_id": "sched-alpha"},
+            },
+            "sched-beta": {
+                "action": "UPSERT",
+                "payload": {"project_id": "proj-beta", "env_id": "env-py", "active_schedule_id": "sched-beta"},
+            },
+            "meta-alpha-2": {
+                "action": "UPSERT",
+                "payload": {"project_id": "proj-alpha", "worker_id": "w-1", "env_id": "env-py"},
+            },
+        }
+
+    def test_list_taskpyro_tasks_include_runs_false_skips_run_scans_and_keeps_project_ids(self):
+        svc = mgmt_service.ManagementService(lambda: None, (types.SimpleNamespace(template_id="tpl-1"),))
+        with (
+            mock.patch.object(svc, "list_schedules", return_value={"schedules": self._sample_schedules()}),
+            mock.patch.object(svc, "_latest_entity_map", return_value=self._sample_task_meta()),
+            mock.patch.object(svc, "_task_card_run_candidates", side_effect=AssertionError("unexpected run scan")),
+            mock.patch.object(svc, "_get_runs_telemetry_cached", side_effect=AssertionError("unexpected telemetry scan")),
+        ):
+            res = svc.list_taskpyro_tasks(include_runs=False)
+
+        counts: dict[str, int] = {}
+        for task in res.get("tasks", []):
+            pid = task["project_id"]
+            counts[pid] = counts.get(pid, 0) + 1
+            self.assertIsNone(task.get("last_run"))
+            self.assertIsNone(task.get("active_run"))
+        self.assertEqual(counts, {"proj-alpha": 2, "proj-beta": 1})
+
+    def test_list_projects_enriched_calls_include_runs_false_without_run_or_extra_schedule_scans(self):
+        svc = mgmt_service.ManagementService(lambda: None, (types.SimpleNamespace(template_id="tpl-1"),))
+
+        class EmptyCur:
+            def execute(self, sql, params=None):
+                return None
+
+            def fetchall(self):
+                return []
+
+        class FakeTx:
+            def __enter__(self):
+                return EmptyCur()
+
+            def __exit__(self, *_):
+                return False
+
+        def latest_entity(kind: str):
+            return self._sample_task_meta() if kind == "task" else {}
+
+        with (
+            mock.patch.object(
+                svc,
+                "list_projects",
+                return_value={
+                    "projects": [
+                        {"project_id": "proj-alpha", "versions": 2, "latest": "v2"},
+                        {"project_id": "proj-beta", "versions": 1, "latest": "v1"},
+                    ]
+                },
+            ),
+            mock.patch.object(
+                svc,
+                "list_platform_users",
+                return_value={"users": [{"username": "admin", "role": "admin", "allowed_projects": ["*"]}]},
+            ),
+            mock.patch.object(svc, "list_schedules", return_value={"schedules": self._sample_schedules()}) as sched_mock,
+            mock.patch.object(svc, "_latest_entity_map", side_effect=latest_entity),
+            mock.patch.object(svc, "transaction", return_value=FakeTx()),
+            mock.patch.object(svc, "_task_card_run_candidates", side_effect=AssertionError("unexpected run scan")),
+            mock.patch.object(svc, "_get_runs_telemetry_cached", side_effect=AssertionError("unexpected telemetry scan")),
+            mock.patch.object(svc, "list_taskpyro_tasks", wraps=svc.list_taskpyro_tasks) as tasks_spy,
+        ):
+            res = svc.list_projects_enriched()
+
+        tasks_spy.assert_called_once_with(include_runs=False)
+        self.assertEqual(sched_mock.call_count, 1)
+        by_pid = {p["project_id"]: p["task_count"] for p in res["projects"]}
+        self.assertEqual(by_pid, {"proj-alpha": 2, "proj-beta": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

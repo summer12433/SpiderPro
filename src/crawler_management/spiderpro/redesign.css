@@ -691,7 +691,7 @@ tr:hover td { background: #f9fafb !important; }
   font-size: 13px !important;
   font-weight: 500 !important;
   cursor: pointer;
-  transition: all .15s ease;
+  transition: background-color .15s ease, color .15s ease, border-color .15s ease;
 }
 .tp-seg-tab:hover {
   color: #0f172a !important;
@@ -1182,7 +1182,7 @@ tr:hover td { background: #f9fafb !important; }
 .tp-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 120;
+  z-index: 2100;
   background: rgba(15, 23, 42, 0.45);
   display: flex;
   align-items: center;
@@ -1448,7 +1448,7 @@ tr:hover td { background: #f9fafb !important; }
   top: auto !important;
   right: 24px !important;
   bottom: 84px !important;
-  z-index: 9999 !important;
+  z-index: 10050 !important;
   max-width: min(440px, calc(100vw - 48px)) !important;
   border-radius: 12px !important;
   font-size: 13px !important;
@@ -4308,9 +4308,9 @@ tr:hover td { background: #f9fafb !important; }
 :root,
 #app-shell.light-theme {
   --sp-canvas: #edf2fb;
-  --sp-glass: rgba(255, 255, 255, 0.66);
-  --sp-glass-strong: rgba(255, 255, 255, 0.86);
-  --sp-glass-sub: rgba(255, 255, 255, 0.46);
+  --sp-glass: rgba(255, 255, 255, 0.88);
+  --sp-glass-strong: rgba(255, 255, 255, 0.94);
+  --sp-glass-sub: rgba(255, 255, 255, 0.62);
   --sp-rim: rgba(255, 255, 255, 0.92);
   --sp-border: rgba(15, 23, 42, 0.08);
   --sp-border-strong: rgba(15, 23, 42, 0.14);
@@ -4326,8 +4326,8 @@ tr:hover td { background: #f9fafb !important; }
 
 #app-shell:not(.light-theme) {
   --sp-canvas: #050507;
-  --sp-glass: rgba(15, 16, 20, 0.88);
-  --sp-glass-strong: rgba(20, 22, 28, 0.94);
+  --sp-glass: rgba(15, 16, 20, 0.94);
+  --sp-glass-strong: rgba(20, 22, 28, 0.96);
   --sp-glass-sub: rgba(255, 255, 255, 0.035);
   --sp-rim: rgba(255, 255, 255, 0.10);
   --sp-border: rgba(255, 255, 255, 0.09);
@@ -4348,22 +4348,37 @@ html, body {
   background: var(--sp-canvas) !important;
   -webkit-font-smoothing: antialiased;
 }
+#app-shell {
+  position: relative;
+  isolation: isolate;
+}
+#app-shell::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+}
 #app-shell.light-theme {
+  background: var(--sp-canvas) !important;
+  color: var(--sp-text) !important;
+}
+#app-shell.light-theme::before {
   background:
     radial-gradient(ellipse 60% 48% at 12% 10%, rgba(125, 211, 252, 0.34), transparent 62%),
     radial-gradient(ellipse 55% 50% at 88% 12%, rgba(196, 181, 253, 0.30), transparent 64%),
     radial-gradient(ellipse 52% 44% at 48% 92%, rgba(110, 231, 183, 0.24), transparent 62%),
-    linear-gradient(180deg, #eff4fc 0%, #e9eef9 100%) !important;
-  background-attachment: fixed !important;
-  color: var(--sp-text) !important;
+    linear-gradient(180deg, #eff4fc 0%, #e9eef9 100%);
 }
 #app-shell:not(.light-theme) {
+  background: #050507 !important;
+  color: var(--sp-text) !important;
+}
+#app-shell:not(.light-theme)::before {
   background:
     radial-gradient(ellipse 56% 32% at 50% 0%, rgba(45, 212, 191, 0.13), rgba(99, 102, 241, 0.09) 46%, transparent 78%),
     radial-gradient(ellipse 40% 35% at 86% 24%, rgba(99, 102, 241, 0.08), transparent 70%),
-    #050507 !important;
-  background-attachment: fixed !important;
-  color: var(--sp-text) !important;
+    #050507;
 }
 
 .tp-svg-ico {
@@ -4389,8 +4404,8 @@ html, body {
   justify-content: space-between;
   gap: 10px;
   background: var(--sp-glass);
-  backdrop-filter: blur(26px) saturate(180%);
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
   border: 1px solid var(--sp-rim);
   box-shadow: var(--sp-shadow);
 }
@@ -4519,7 +4534,7 @@ html, body {
 /* Floating Glass Governance Dropdown anchored beneath Island */
 #sp-island-bar #tp-settings-subnav {
   position: fixed !important;
-  top: 74px !important;
+  top: 62px !important;
   left: 50% !important;
   transform: translateX(-20px) !important;
   z-index: 120 !important;
@@ -4529,8 +4544,8 @@ html, body {
   border-radius: 18px !important;
   border: 1px solid var(--sp-rim) !important;
   background: var(--sp-glass-strong) !important;
-  backdrop-filter: blur(26px) saturate(180%);
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
   box-shadow: var(--sp-dock-shadow) !important;
   display: grid !important;
   grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
@@ -4689,12 +4704,15 @@ html, body {
 #app-shell:not(.light-theme) #sp-island-bar .tp-top-avatar {
   color: #050507 !important;
 }
+#sp-island-bar .tp-user-popover.tp-user-popover-top,
 .tp-user-popover.tp-user-popover-top {
-  top: 74px !important;
-  right: max(18px, calc((100vw - 1360px) / 2)) !important;
+  top: 62px !important;
+  right: 6px !important;
+  left: auto !important;
+  bottom: auto !important;
   border-radius: 16px !important;
   background: var(--sp-glass-strong) !important;
-  backdrop-filter: blur(24px);
+  backdrop-filter: blur(12px);
   border: 1px solid var(--sp-rim) !important;
   box-shadow: var(--sp-dock-shadow) !important;
 }
@@ -4725,8 +4743,8 @@ body.nav-collapsed .workspace {
   padding: 4px;
   border-radius: 999px;
   background: var(--sp-glass);
-  backdrop-filter: blur(20px) saturate(160%);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
   border: 1px solid var(--sp-rim);
   box-shadow: var(--sp-shadow);
 }
@@ -4780,8 +4798,8 @@ body.nav-collapsed .workspace {
   padding: 5px 8px;
   border-radius: 999px;
   background: var(--sp-glass);
-  backdrop-filter: blur(26px) saturate(180%);
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
   border: 1px solid var(--sp-rim);
   box-shadow: var(--sp-dock-shadow);
 }
@@ -4844,8 +4862,8 @@ body.nav-collapsed .workspace {
 .tp-clean-alert-box,
 .worker-row-card {
   background: var(--sp-glass) !important;
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--sp-rim) !important;
   border-radius: 22px !important;
   box-shadow: var(--sp-shadow) !important;
@@ -4940,7 +4958,6 @@ textarea {
 /* Segmented Tabs */
 .tp-segmented-tabs {
   background: var(--sp-glass) !important;
-  backdrop-filter: blur(18px);
   border: 1px solid var(--sp-rim) !important;
   border-radius: 999px !important;
   padding: 4px !important;
@@ -5485,7 +5502,6 @@ textarea {
   border-radius: 18px !important;
   background: var(--sp-glass) !important;
   border: 1px solid var(--sp-rim) !important;
-  backdrop-filter: blur(18px);
 }
 #app-shell:not(.light-theme) .tp-node-scan-banner {
   border-color: rgba(45, 212, 191, 0.25) !important;
@@ -5506,7 +5522,6 @@ textarea {
 }
 .tp-wfc-node-card {
   background: var(--sp-glass-strong) !important;
-  backdrop-filter: blur(18px);
   border: 1px solid var(--sp-rim) !important;
   border-radius: 14px !important;
   box-shadow: var(--sp-shadow) !important;
@@ -5521,7 +5536,7 @@ textarea {
 .tp-wfc-floating-dock {
   border-radius: 999px !important;
   background: var(--sp-glass-strong) !important;
-  backdrop-filter: blur(22px);
+  backdrop-filter: blur(12px);
   border: 1px solid var(--sp-rim) !important;
   box-shadow: var(--sp-dock-shadow) !important;
 }
@@ -5574,8 +5589,6 @@ textarea {
 }
 .tp-modal-card {
   background: var(--sp-glass-strong) !important;
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
   border: 1px solid var(--sp-rim) !important;
   box-shadow: var(--sp-dock-shadow) !important;
   color: var(--sp-text) !important;
@@ -5701,13 +5714,13 @@ textarea {
 }
 /* Dark-mode Frosted Obsidian DAG Canvas, Inspector, Web IDE, Popovers & Status Pills */
 .tp-row-popover {
-  z-index: 150 !important;
+  z-index: 2500 !important;
   border-radius: 14px !important;
   box-shadow: var(--sp-dock-shadow) !important;
 }
 #app-shell:not(.light-theme) .tp-row-popover {
   background: rgba(18, 20, 26, 0.96) !important;
-  backdrop-filter: blur(22px);
+  backdrop-filter: blur(12px);
   border-color: rgba(255, 255, 255, 0.14) !important;
 }
 #app-shell:not(.light-theme) .tp-pill-green {
@@ -6420,7 +6433,6 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   padding: 16px 18px !important;
   border-radius: 20px !important;
   background: var(--sp-glass) !important;
-  backdrop-filter: blur(22px);
   border: 1px solid var(--sp-rim) !important;
   box-shadow: var(--sp-shadow) !important;
   text-align: left !important;
@@ -6818,7 +6830,7 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   max-height: 400px !important;
   overflow-y: auto !important;
   overflow-x: hidden !important;
-  backdrop-filter: blur(26px) saturate(165%) !important;
+  backdrop-filter: blur(12px) saturate(140%) !important;
 }
 #app-shell .command-result-item {
   display: flex !important;
@@ -7082,7 +7094,7 @@ input[type="checkbox"].sp-ios-switch:checked::after {
   width: min(740px, 95vw) !important;
 }
 #tp-add-pyver-modal {
-  z-index: 140 !important;
+  z-index: 2300 !important;
 }
 .sp-drawer-head-bar {
   flex-shrink: 0;

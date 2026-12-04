@@ -293,7 +293,8 @@ def _sample_master_host_live(telemetry_history: list[dict]) -> dict:
 
 
 _PROM_LIVE_LOCK = threading.Lock()
-_PROM_LIVE_CACHE: dict[str, object] = {"ts": 0.0, "fail_ts": 0.0, "data": {}}
+_PROM_LIVE_FETCH_LOCK = threading.Lock()
+_PROM_LIVE_CACHE: dict[str, object] = {"ts": 0.0, "fail_ts": 0.0, "data": {}, "refreshing": False}
 
 
 def _detect_local_ipv4_set() -> set[str]:
@@ -1442,11 +1443,49 @@ def _sample_prometheus_workers_live(
         return {}
     now_m = time.monotonic()
     if not force_fresh:
+        stale_data: dict[str, dict] | None = None
+        spawn_bg = False
         with _PROM_LIVE_LOCK:
             if now_m - float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0) < 15.0:
                 return {}
-            if now_m - float(_PROM_LIVE_CACHE.get("ts") or 0.0) < 10.0:
+            cached_ts = float(_PROM_LIVE_CACHE.get("ts") or 0.0)
+            age = now_m - cached_ts if cached_ts > 0.0 else 1e9
+            if age < 10.0:
                 return dict(_PROM_LIVE_CACHE.get("data") or {})
+            if cached_ts > 0.0 and age < 60.0:
+                stale_data = dict(_PROM_LIVE_CACHE.get("data") or {})
+                if not _PROM_LIVE_CACHE.get("refreshing"):
+                    _PROM_LIVE_CACHE["refreshing"] = True
+                    spawn_bg = True
+        if stale_data is not None:
+            if spawn_bg:
+                bg_matchers = list(worker_matchers or [])
+
+                def _bg_refresh() -> None:
+                    try:
+                        _sample_prometheus_workers_live(bg_matchers, force_fresh=True)
+                    finally:
+                        with _PROM_LIVE_LOCK:
+                            _PROM_LIVE_CACHE["refreshing"] = False
+
+                threading.Thread(target=_bg_refresh, name="spiderpro-prom-refresh", daemon=True).start()
+            return stale_data
+
+    with _PROM_LIVE_FETCH_LOCK:
+        if not force_fresh:
+            now_m2 = time.monotonic()
+            with _PROM_LIVE_LOCK:
+                if now_m2 - float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0) < 15.0:
+                    return {}
+                cached_ts2 = float(_PROM_LIVE_CACHE.get("ts") or 0.0)
+                if cached_ts2 > 0.0 and (now_m2 - cached_ts2) < 10.0:
+                    return dict(_PROM_LIVE_CACHE.get("data") or {})
+        return _fetch_prometheus_workers_live_locked(prom_base, worker_matchers)
+
+
+def _fetch_prometheus_workers_live_locked(
+    prom_base: str, worker_matchers: list[dict] | None = None,
+) -> dict[str, dict]:
     from concurrent.futures import ThreadPoolExecutor
     import urllib.parse
     import urllib.request
@@ -2134,7 +2173,7 @@ class ManagementService:
                 hb_ok, _, _ = self._portable_heartbeat_info(node_ent_map, r["worker_id"])
                 if hb_ok:
                     r["online"] = True
-        deleted_wids = self._deleted_worker_ids()
+        deleted_wids = self._deleted_worker_ids(node_ent_map=node_ent_map)
         if not deleted_wids:
             return rows
         return [r for r in rows if r["worker_id"] not in deleted_wids]
@@ -6769,21 +6808,21 @@ class ManagementService:
                   AND resource_id LIKE 'journal-maint:%%'
                 GROUP BY split_part(resource_id, ':', 2)""")
             maint_by_w = {r["worker_id"]: r["last_maintained_at"] for r in cur.fetchall()}
-            j_used_by_w = {}
-            for w in workers:
-                wid = w["worker_id"]
-                baseline = maint_by_w.get(wid)
-                if baseline is not None:
-                    cur.execute(
-                        "SELECT count(*)::int AS cnt FROM crawler.run_attempts WHERE worker_id=%s AND created_at > %s",
-                        (wid, baseline),
-                    )
-                else:
-                    cur.execute(
-                        "SELECT count(*)::int AS cnt FROM crawler.run_attempts WHERE worker_id=%s AND created_at > clock_timestamp() - interval '2 hours'",
-                        (wid,),
-                    )
-                j_used_by_w[wid] = int((cur.fetchone() or {}).get("cnt", 0))
+            j_used_by_w = {w["worker_id"]: 0 for w in workers}
+            if workers:
+                w_ids = [w["worker_id"] for w in workers]
+                w_cutoffs = [maint_by_w.get(wid) for wid in w_ids]
+                cur.execute(
+                    """SELECT a.worker_id, count(*)::int AS cnt
+                       FROM crawler.run_attempts a
+                       JOIN unnest(%s::text[], %s::timestamptz[]) AS b(worker_id, cutoff)
+                         ON a.worker_id = b.worker_id
+                        AND a.created_at > COALESCE(b.cutoff, clock_timestamp() - interval '2 hours')
+                       GROUP BY a.worker_id""",
+                    (w_ids, w_cutoffs),
+                )
+                for row in cur.fetchall():
+                    j_used_by_w[row["worker_id"]] = int(row.get("cnt") or 0)
         node_ent_map = self._latest_entity_map("node")
         deleted_wids = self._deleted_worker_ids(node_ent_map=node_ent_map)
         if deleted_wids:
@@ -13639,16 +13678,20 @@ if __name__ == "__main__":
     def list_projects_enriched(self) -> dict:
         base_projs = self.list_projects().get("projects", [])
         users = self.list_platform_users().get("users", [])
-        schedules_res = self.list_schedules(100).get("schedules", [])
         task_counts_by_proj: dict[str, int] = {}
         try:
-            active_tasks = self.list_taskpyro_tasks().get("tasks", [])
+            try:
+                active_tasks = self.list_taskpyro_tasks(include_runs=False).get("tasks", [])
+            except TypeError as exc:
+                if "include_runs" not in str(exc):
+                    raise
+                active_tasks = self.list_taskpyro_tasks().get("tasks", [])
             for t_item in active_tasks:
                 t_pid = str(t_item.get("project_id") or "").strip()
                 if t_pid:
                     task_counts_by_proj[t_pid] = task_counts_by_proj.get(t_pid, 0) + 1
         except Exception:
-            for s in schedules_res:
+            for s in self.list_schedules(100).get("schedules", []):
                 pvid = str(s.get("project_version_id") or "")
                 if "@" in pvid:
                     t_pid = pvid.split("@", 1)[0]
@@ -14992,7 +15035,7 @@ if __name__ == "__main__":
         stamp = ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
         return -300 <= (now - stamp).total_seconds() <= 86400
 
-    def list_taskpyro_tasks(self) -> dict:
+    def list_taskpyro_tasks(self, *, include_runs: bool = True) -> dict:
         schedules = self.list_schedules(100).get("schedules", [])
         sched_by_id = {s["schedule_id"]: s for s in schedules}
         task_meta = self._latest_entity_map("task")
@@ -15055,7 +15098,7 @@ if __name__ == "__main__":
                 "tp": tp, "proj_id": proj_id, "wid": wid, "tpl_id": tpl_id2, "owned_sids": owned_sids2,
             })
 
-        owned = self._task_card_run_candidates(raw_entries)
+        owned = self._task_card_run_candidates(raw_entries) if include_runs else {}
         now_utc = datetime.now(timezone.utc)
         def _is_run_today_or_live(run):
             return self._task_card_run_is_recent(run, now_utc)
@@ -15067,11 +15110,12 @@ if __name__ == "__main__":
             by_kind = owned.get(entry["tid"], {})
             last_run, active_run = by_kind.get("last"), by_kind.get("active")
             matched_pairs.append((entry, last_run, active_run))
-            for target_r in (active_run, last_run):
-                if target_r and target_r.get("run_id") and _is_run_today_or_live(target_r) and target_r["run_id"] not in run_ids_for_tel:
-                    run_ids_for_tel.append(target_r["run_id"])
+            if include_runs:
+                for target_r in (active_run, last_run):
+                    if target_r and target_r.get("run_id") and _is_run_today_or_live(target_r) and target_r["run_id"] not in run_ids_for_tel:
+                        run_ids_for_tel.append(target_r["run_id"])
         tel_by_run: dict[str, dict] = {}
-        if run_ids_for_tel:
+        if include_runs and run_ids_for_tel:
             try:
                 with self.transaction() as cur:
                     tel_by_run = self._get_runs_telemetry_cached(cur, run_ids_for_tel, include_stderr=True)
@@ -15566,7 +15610,7 @@ if __name__ == "__main__":
     # and full package deployments. It identifies the *running management build*, not
     # whichever whole-package VERSION file an older installer left on disk. Release
     # tests require this value to match the source archive's VERSION before shipment.
-    MANAGEMENT_BUILD_VERSION = "v1.0.22"
+    MANAGEMENT_BUILD_VERSION = "v1.0.23"
 
     @staticmethod
     def _installed_bundle_version() -> str | None:

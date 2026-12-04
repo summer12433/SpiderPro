@@ -67,7 +67,7 @@ button { cursor: pointer; }
   position: relative;
   border: 0; color: #9fb5d0; background: transparent; display: flex; gap: 9px;
   align-items: center; text-align: left; padding: 5.5px 10px; border-radius: 8px;
-  font-size: 12.5px; font-weight: 600; line-height: 1.25; transition: all .15s ease;
+  font-size: 12.5px; font-weight: 600; line-height: 1.25; transition: background-color .15s ease, color .15s ease, transform .15s ease;
 }
 .nav-item:hover { color: white; background: rgba(56, 189, 248, .12); transform: translateX(2px); }
 .nav-item.active {
@@ -127,7 +127,7 @@ button { cursor: pointer; }
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   width: 100%; text-align: left; padding: 9px 12px; border-radius: 9px;
   background: rgba(17, 36, 68, .75); border: 1px solid rgba(56, 189, 248, .18);
-  color: #f8fafc; font-size: 12px; transition: all .14s ease;
+  color: #f8fafc; font-size: 12px; transition: background-color .14s ease, border-color .14s ease, transform .14s ease;
 }
 .command-result-item:hover {
   background: rgba(37, 99, 235, .38); border-color: #38bdf8; transform: translateX(2px);
@@ -164,7 +164,7 @@ button { cursor: pointer; }
   color: #ffffff; transform: translateY(-1px);
 }
 .ghost-button, .secondary-button, .primary-button, .danger-button, .text-button {
-  border: 0; border-radius: 9px; transition: all .16s ease; white-space: nowrap;
+  border: 0; border-radius: 9px; transition: background-color .16s ease, color .16s ease, border-color .16s ease, box-shadow .16s ease, transform .16s ease; white-space: nowrap;
 }
 .ghost-button { background: white; color: #334155; border: 1px solid #cbd5e1; padding: 8px 14px; font-weight: 600; font-size: 12px; }
 .ghost-button:hover { border-color: #60a5fa; color: var(--blue); box-shadow: 0 3px 10px rgba(37, 99, 235, .1); }
@@ -417,7 +417,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 12px 15px; background: linear-gradient(90deg, #ffffff 0%, #f8fafc 100%);
   border: 1px solid #e2e8f0; border-left: 4px solid #3b82f6; border-radius: 11px;
-  transition: all .15s ease;
+  transition: background-color .15s ease, border-color .15s ease, box-shadow .15s ease, transform .15s ease;
 }
 .compact-run { cursor: pointer; border: 0; text-align: left; color: inherit; width: 100%; }
 .compact-run { border: 1px solid #e2e8f0; border-left: 4px solid #3b82f6; }
@@ -790,7 +790,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
 .toast:not(:empty) { padding: 11px 14px; }
 
 .svg-hover-tooltip {
-  position: fixed; z-index: 95; pointer-events: none;
+  position: fixed; z-index: 2600; pointer-events: none;
   max-width: 360px; padding: 11px 14px; border-radius: 11px;
   background: rgba(7, 17, 34, .96); color: #f8fafc;
   border: 1px solid #38bdf8;
@@ -827,7 +827,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
   cursor: pointer; padding: 18px; border-radius: 14px;
   background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
   border: 1px solid #cbd5e1; border-top: 4px solid #3b82f6;
-  display: grid; gap: 8px; transition: all .16s ease;
+  display: grid; gap: 8px; transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease, background-color .16s ease;
   box-shadow: 0 4px 14px rgba(15, 23, 42, .05);
 }
 .scene-card:hover, .scene-card.active {
@@ -848,7 +848,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
 .env-choice-box {
   padding: 16px; border-radius: 13px;
   background: #f8fafc; border: 2px solid #cbd5e1;
-  display: grid; gap: 10px; align-content: start; transition: all .15s ease;
+  display: grid; gap: 10px; align-content: start; transition: background-color .15s ease, border-color .15s ease, box-shadow .15s ease;
 }
 .env-choice-box.checked {
   background: #eff6ff; border-color: #2563eb;
@@ -876,7 +876,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
   padding: 12px 18px;
   margin-top: 12px;
   margin-bottom: 18px;
-  transition: all .15s ease;
+  transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease;
 }
 .advanced-drawer:hover {
   background: linear-gradient(90deg, #ffffff 0%, #e7f1ff 100%);
@@ -900,7 +900,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
   display: inline-flex; align-items: center; gap: 5px;
   padding: 5px 10px; border-radius: 999px; cursor: pointer;
   background: #ffffff; border: 1px solid #cbd5e1; color: #1e293b;
-  font-size: 11px; font-weight: 700; transition: all .14s ease;
+  font-size: 11px; font-weight: 700; transition: background-color .14s ease, border-color .14s ease, color .14s ease;
 }
 .dep-chip input[type="checkbox"] {
   width: 14px; height: 14px; min-height: 14px; margin: 0; accent-color: #2563eb; cursor: pointer;
@@ -914,7 +914,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
 .granularity-label { color: #1e40af; font-size: 11px; font-weight: 800; padding: 0 4px; }
 .granularity-btn {
   border: 0; border-radius: 999px; padding: 5px 11px; font-size: 11px; font-weight: 700;
-  background: transparent; color: #334155; transition: all .14s ease;
+  background: transparent; color: #334155; transition: background-color .14s ease, color .14s ease;
 }
 .granularity-btn:hover { background: #dbeafe; color: #1d4ed8; }
 .granularity-btn.active {
@@ -999,10 +999,9 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
 .app-shell.light-theme .page-heading .secondary-button:hover { background: #dbeafe; color: #1d4ed8; }
 .app-shell.light-theme .page-heading .switch-label { color: #334155; }
 .app-shell.light-theme .sub-stat-grid .stat-card {
-  background: linear-gradient(160deg, rgba(255, 255, 255, .92) 0%, rgba(240, 249, 255, .86) 100%);
+  background: linear-gradient(160deg, rgba(255, 255, 255, .94) 0%, rgba(240, 249, 255, .90) 100%);
   border: 1px solid #dbe4f0; border-top-width: 4px;
   box-shadow: 0 6px 20px rgba(15, 23, 42, .045);
-  backdrop-filter: blur(14px);
 }
 .app-shell.light-theme .sub-stat-grid .stat-card span { color: #475569; }
 .app-shell.light-theme .sub-stat-grid .stat-card strong { color: #0f172a; text-shadow: none; }
@@ -1023,9 +1022,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
 .app-shell.light-theme .panel,
 .app-shell.light-theme .detail-box,
 .app-shell.light-theme .auth-panel {
-  background: rgba(255, 255, 255, .84);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: rgba(255, 255, 255, .90);
   border: 1px solid #dbe4f0;
   box-shadow: 0 6px 20px rgba(15, 23, 42, .045);
 }
@@ -1037,8 +1034,6 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
 .app-shell.light-theme .scene-card,
 .app-shell.light-theme .dag-workflow-card,
 .app-shell.light-theme .env-choice-box {
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   box-shadow: 0 6px 20px rgba(15, 23, 42, .045);
 }
 .app-shell.light-theme .content { padding: 22px 28px 52px; }
@@ -1155,7 +1150,7 @@ td code { color: #4f6786; font-size: 11px; word-break: break-all; }
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 .spider-pill-btn:hover, .spider-pill-btn.active {
   border-color: #10b981;
