@@ -15610,7 +15610,7 @@ if __name__ == "__main__":
     # and full package deployments. It identifies the *running management build*, not
     # whichever whole-package VERSION file an older installer left on disk. Release
     # tests require this value to match the source archive's VERSION before shipment.
-    MANAGEMENT_BUILD_VERSION = "v1.0.24"
+    MANAGEMENT_BUILD_VERSION = "v1.0.25"
 
     @staticmethod
     def _installed_bundle_version() -> str | None:

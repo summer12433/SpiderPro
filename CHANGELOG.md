@@ -2,6 +2,15 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.25] - 2026-12-04
+
+### UI polish, dark-mode contrast & bilingual round-trip fixes
+- Fix dark-mode contrast deficits across `#app-shell:not(.light-theme)`: refine heatmap `lv3` (`rgba(5, 150, 105, 0.68)` with `#f4f4f5`) and `lv4` (`#34d399` with `#052e23` ink, overriding the trailing `.sp-hm-lv4{color:#fff}` rule), add light foreground styling for row action buttons (`.tp-dots-btn`) and table inline code (`td code`, keeping `#tp-python-versions-table code` pills intact), and raise `--sp-text-2` (`#d4d4d8`) / `--sp-muted` (`#9ca3af`).
+- Lock desktop second-row overview Bento height (`.sp-bento-row-bot > .sp-island` at `398px` for `min-width: 1081px`), keep `#sp-stream-runs-pane` / `#sp-stream-chart-pane` Flex sizing cleanly isolated from `[hidden]`, and bound `.sp-tile-stream #tp-daily-trend-chart` (`256px`) so toggling between `执行流` and `柱状趋势` produces zero vertical card jump.
+- Suppress duplicate native browser `el.title` tooltips on real-browser throughput distribution rows in `renderDashThroughput()` (`allowNativeTitle = !IS_REAL_BROWSER` while keeping `aria-label` and dark `#svg-hover-tooltip`), hide active `#svg-hover-tooltip` on `Escape`, and exclude `#tp-confirm-modal` from the generic `.tp-modal-backdrop` listener loop so confirm dialogs resolve cleanly via one handler.
+- Fix `文A` / `EN` language toggle round-trip fidelity in `applyTpLanguageLabels()`: sync `document.documentElement.lang` (`"en"` / `"zh-CN"`), snapshot original Chinese labels (`dataset.spZh` / `_spZh`) before translating `.page[data-view]` headings, `.subcopy` descriptions, `#tp-open-create-task-btn`, and `#tp-open-add-user-btn` (preserving `"👤+"`), and restore exact Chinese `#page-title` values from `TP_REAL_PAGE_TITLES`.
+- **Upgrade:** management-only update (Schema remains at `0048`; `index.html`, Worker binaries, and `public-ui-proxy.py` are unchanged since `v1.0.24`).
+
 ## [v1.0.24] - 2026-12-04
 
 ### Overview loading & interactive tooltip fixes

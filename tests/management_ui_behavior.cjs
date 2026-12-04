@@ -3190,3 +3190,138 @@ test("bridge-session boot avoids stale-actor dashOps race, renders activity befo
     vm.runInContext("resetWorkspaceSessionState();", context);
   }
 });
+
+test("real browser suppresses duplicate throughput titles, Escape hides tooltip, confirm backdrop resolves once, and i18n roundtrips cleanly", async () => {
+  const nodes = new Map();
+  for (const match of readFileSync(join(UI, "index.html"), "utf8").matchAll(/<(\w+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
+    const node = new Element(match[1]);
+    node.id = match[3];
+    if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
+    if (match[2].includes("data-write")) node.dataset.write = "true";
+    const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
+    if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
+    node.hidden = /\shidden\b/.test(match[2]);
+    node.className = (match[2].match(/class="([^"]+)"/) || [, ""])[1];
+    nodes.set(match[3], node);
+  }
+  nodes.get("tp-open-create-task-btn").textContent = "创建任务 +";
+  nodes.get("tp-open-add-user-btn").textContent = "👤+ 添加用户";
+  const sidebarStatus = nodes.get("sidebar-status");
+  const dot = new Element("span"); dot.classList.add("status-dot"); dot.className = "status-dot";
+  Object.defineProperty(sidebarStatus, "previousElementSibling", { value: dot, configurable: true });
+
+  const dashPage = new Element("section");
+  dashPage.className = "page active";
+  dashPage.dataset.view = "dashboard";
+  const dashH2 = new Element("h2");
+  dashH2.textContent = "集群总览";
+  const dashSub = new Element("p");
+  dashSub.className = "subcopy";
+  dashSub.textContent = "实时监控分布式节点状态、任务执行脉搏、采集指标与主机性能";
+  dashPage.querySelector = (sel) => (sel === ".page-heading h2" ? dashH2 : sel === ".page-heading .subcopy" ? dashSub : null);
+
+  const confirmModal = nodes.get("tp-confirm-modal");
+  confirmModal.className = "tp-modal-backdrop";
+
+  const docHandlers = {};
+  const docEl = { lang: "zh-CN" };
+  const context = vm.createContext({
+    document: {
+      hidden: false,
+      documentElement: docEl,
+      body: new Element("body"),
+      activeElement: null,
+      addEventListener: (ev, fn) => { (docHandlers[ev] ||= []).push(fn); },
+      querySelector: (sel) => (sel.includes('name="crawler-bridge-session"') ? null : sel === ".page.active" ? dashPage : null),
+      getElementById: (id) => nodes.get(id) || null,
+      createElement: (tag) => {
+        const el = new Element(tag);
+        el.removeAttribute = (k) => { if (k === "title") delete el.title; };
+        return el;
+      },
+      createElementNS: (_ns, tag) => new Element(tag),
+      createTextNode: (t) => { const n = new Element("#text"); n.textContent = String(t); return n; },
+      querySelectorAll: (sel) =>
+        sel === ".page[data-view]" ? [dashPage] :
+        sel === ".tp-modal-backdrop" ? [confirmModal] :
+        sel === "[data-write]" ? [...nodes.values()].filter((n) => n.dataset.write) :
+        sel === ".nav-item" ? [...nodes.values()].filter((n) => n.dataset.page) :
+        sel === "main > .page" ? [dashPage] : [],
+    },
+    Node: Element, TextDecoder, TextEncoder, Uint8Array, AbortController, crypto: webcrypto,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame: () => {},
+    window: {
+      confirm: () => true,
+      scrollTo: () => {},
+      innerWidth: 1440, innerHeight: 900,
+      location: { hostname: "localhost", hash: "" },
+      history: { replaceState: () => {} },
+      addEventListener: (ev, fn) => { (docHandlers[ev] ||= []).push(fn); },
+    },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  });
+
+  try {
+    vm.runInContext(readFileSync(join(UI, "app.js"), "utf8"), context);
+
+    // 1. renderDashThroughput suppresses native .title in real browsers while retaining aria-label
+    const tpStage = nodes.get("metrics-worker-chart");
+    vm.runInContext(`renderDashThroughput($("metrics-worker-chart"), ${JSON.stringify({
+      by_project: [{ project_id: "proj-a", items_succeeded: 42, requests_succeeded: 100, bytes_crawled: 2048, total_runs: 3 }],
+      by_worker: [{ worker_id: "node-1", items_succeeded: 42, requests_succeeded: 100, bytes_crawled: 2048, total_runs: 3 }],
+    })});`, context);
+    const stageChildren = tpStage.children;
+    const rows = [];
+    const walk = (n) => {
+      if (!n) return;
+      if (String(n.className || "").split(/\s+/).includes("sp-throughput-row")) rows.push(n);
+      for (const ch of (n.children || [])) walk(ch);
+    };
+    for (const c of stageChildren) walk(c);
+    assert.ok(rows.length >= 2, "expected rendered throughput rows");
+    for (const r of rows) {
+      assert.equal(r.title || "", "", "real browser throughput rows must NOT set native .title tooltip");
+      assert.match(r["aria-label"] || "", /proj-a|node-1/);
+    }
+
+    // 2. Escape hides visible #svg-hover-tooltip
+    vm.runInContext('showSvgTooltip("t", "d", { clientX: 50, clientY: 50 });', context);
+    assert.equal(nodes.get("svg-hover-tooltip").hidden, false);
+    for (const fn of (docHandlers.keydown || [])) fn({ key: "Escape", preventDefault: () => {} });
+    assert.equal(nodes.get("svg-hover-tooltip").hidden, true);
+
+    // 3. Language toggle zh -> en -> zh preserves exact Chinese labels and updates html lang
+    vm.runInContext('currentPage = "dashboard";', context);
+    nodes.get("page-title").textContent = "仪表盘";
+    nodes.get("tp-lang-toggle").events.click[0]();
+    assert.equal(docEl.lang, "en");
+    assert.equal(dashH2.textContent, "Overview");
+    assert.equal(nodes.get("page-title").textContent, "Overview");
+    assert.equal(nodes.get("tp-open-create-task-btn").textContent, "+ Create Task");
+    assert.equal(nodes.get("tp-open-add-user-btn").textContent, "👤+ Add User");
+
+    nodes.get("tp-lang-toggle").events.click[0]();
+    assert.equal(docEl.lang, "zh-CN");
+    assert.equal(dashH2.textContent, "集群总览");
+    assert.equal(dashSub.textContent, "实时监控分布式节点状态、任务执行脉搏、采集指标与主机性能");
+    assert.equal(nodes.get("page-title").textContent, "仪表盘");
+    assert.equal(nodes.get("tp-open-create-task-btn").textContent, "创建任务 +");
+    assert.equal(nodes.get("tp-open-add-user-btn").textContent, "👤+ 添加用户");
+
+    // 4. Generic .tp-modal-backdrop loop skips tp-confirm-modal so its own listener resolves promise cleanly
+    assert.equal((confirmModal.events.click || []).length, 1, "tp-confirm-modal must have exactly 1 backdrop click handler");
+    const confirmPromise = vm.runInContext('spConfirm("确认继续?")', context);
+    confirmModal.events.click[0]({ target: confirmModal });
+    assert.equal(await confirmPromise, false);
+    assert.equal(confirmModal.hidden, true);
+  } finally {
+    vm.runInContext("resetWorkspaceSessionState();", context);
+  }
+});

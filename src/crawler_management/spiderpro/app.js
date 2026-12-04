@@ -4511,7 +4511,7 @@ function renderDashThroughput(stage, body, mode="items_succeeded") {
       const label=document.createElement("strong");label.textContent=name;el.appendChild(label);
       const text=document.createElement("span");text.textContent=val.toLocaleString()+" "+kind[2]+" · "+(total?share.toFixed(1)+"%":"—");el.appendChild(text);
       const meter=document.createElement("i"); const ink=document.createElement("b");if(ink.style) ink.style.width=share+"%";meter.appendChild(ink);el.appendChild(meter);
-      dashInspect(el,group+" · "+name,`${kind[1]} ${val.toLocaleString()} ${kind[2]} / ${total.toLocaleString()} ${kind[2]} · 当前分组${total?"占比 "+share.toFixed(1)+"%":"无总量"} · 运行 ${row.total_runs??0} 次`);box.appendChild(el);
+      dashInspect(el,group+" · "+name,`${kind[1]} ${val.toLocaleString()} ${kind[2]} / ${total.toLocaleString()} ${kind[2]} · 当前分组${total?"占比 "+share.toFixed(1)+"%":"无总量"} · 运行 ${row.total_runs??0} 次`,null,!IS_REAL_BROWSER);box.appendChild(el);
     }
   }
 }
@@ -9654,6 +9654,7 @@ if (IS_REAL_BROWSER && typeof window !== "undefined" && typeof window.addEventLi
         runGlobalCommandSearch(inp.value || "*");
       }
     } else if (ev.key === "Escape") {
+      if (typeof hideSvgTooltip === "function") hideSvgTooltip();
       if ($("tp-confirm-modal") && !$("tp-confirm-modal").hidden) {
         resolveSpConfirm(false);
         return;
@@ -9721,7 +9722,7 @@ if (IS_REAL_BROWSER && typeof window !== "undefined" && typeof window.addEventLi
       }
     }
     document.querySelectorAll(".tp-modal-backdrop").forEach((m) => {
-      if (m.id === "tp-day-modal" || m.id === "tp-hour-modal") return;
+      if (m.id === "tp-day-modal" || m.id === "tp-hour-modal" || m.id === "tp-confirm-modal") return;
       m.addEventListener("click", (ev) => {
         if (ev && ev.target === m) {
           if (m.id === "tp-env-shell-modal" && typeof closeTpEnvShellModal === "function") {
@@ -9757,8 +9758,39 @@ const TP_NAV_I18N = {
   chat: ["AI 副驾驶", "AI Copilot"],
 };
 
+const TP_SUBCOPY_EN = {
+  dashboard: "Live monitoring of distributed nodes, task pulse, crawl metrics, and host health.",
+  projects: "Manage spider projects & source bundles: ZIP upload, Git sync, paths, tags, and Web IDE.",
+  runs: "Manage and monitor your crawl tasks.",
+  schedules: "Orchestrate script execution graphs with sequential and parallel steps.",
+  environments: "Detect Python, Conda, and Node.js runtimes, executables, versions, and packages across nodes.",
+  files: "Manage persistent assets: crawl seeds/inputs, run output archives, and published project bundles.",
+  logs: "Inspect live task logs across nodes with severity filters, retention, and export.",
+  workers: "Manage distributed worker nodes and inspect online status & quick deployment commands.",
+  metrics: "Aggregate requests, items, and byte throughput from live runs and structured events.",
+  alerts: "Configure task failure and node offline rules with Feishu / DingTalk / WeCom webhooks.",
+  templates: "Manage installed Python interpreters and default runtime baselines across workers.",
+  access: "Role-based access control (RBAC) and immutable platform audit stream.",
+  audit: "Immutable audit trail for node dispatch, env changes, secrets, and RBAC.",
+  settings: "Manage account credentials, global env vars, storage capacity, mTLS certs, and snapshots.",
+  chat: "Connect DeepSeek or OpenAI-compatible models with live cluster diagnostics.",
+};
+
 function applyTpLanguageLabels() {
   const isEn = tpUiLang === "en";
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = isEn ? "en" : "zh-CN";
+  }
+  const setI18nText = (el, enText, fallbackZh = "") => {
+    if (!el) return;
+    if (el.dataset) {
+      if (!el.dataset.spZh) el.dataset.spZh = (el.textContent || "").trim() || fallbackZh;
+      el.textContent = isEn ? enText : (el.dataset.spZh || fallbackZh);
+    } else {
+      if (!el._spZh) el._spZh = (el.textContent || "").trim() || fallbackZh;
+      el.textContent = isEn ? enText : (el._spZh || fallbackZh);
+    }
+  };
   const tabLabels = isEn
     ? [["tp-tab-overview", "Overview"], ["tp-tab-tasks", "Tasks"], ["tp-tab-nodes", "Nodes"], ["tp-tab-perf", "Metrics & Perf"], ["tp-tab-charts", "Charts"]]
     : [["tp-tab-overview", "集群概览"], ["tp-tab-tasks", "任务监控"], ["tp-tab-nodes", "工作节点"], ["tp-tab-perf", "采集指标与性能"], ["tp-tab-charts", "详细图表"]];
@@ -9811,11 +9843,30 @@ function applyTpLanguageLabels() {
     if (groupPairs[idx]) g.textContent = isEn ? groupPairs[idx][1] : groupPairs[idx][0];
   });
   const curPair = TP_NAV_I18N[currentPage];
-  if (curPair && $("page-title")) $("page-title").textContent = isEn ? curPair[1] : curPair[0];
-  const activeH2 = document.querySelector(`.page[data-view="${currentPage}"] .page-heading h2`);
-  if (activeH2 && curPair) activeH2.textContent = isEn ? curPair[1] : curPair[0];
-  if ($("tp-open-create-task-btn")) $("tp-open-create-task-btn").textContent = isEn ? "+ Create Task" : "+ 创建任务";
-  if ($("tp-open-add-user-btn")) $("tp-open-add-user-btn").textContent = isEn ? "+ Add User" : "+ 添加用户";
+  const zhTitle = (IS_REAL_BROWSER ? TP_REAL_PAGE_TITLES[currentPage] : null) || PAGE_TITLES[currentPage] || (curPair ? curPair[0] : "爬虫任务管理系统");
+  if ($("page-title")) $("page-title").textContent = isEn ? (curPair ? curPair[1] : zhTitle) : zhTitle;
+  const pageNodes = typeof document !== "undefined" && typeof document.querySelectorAll === "function"
+    ? [...document.querySelectorAll(".page[data-view]")]
+    : [];
+  if (pageNodes.length) {
+    pageNodes.forEach((pageNode) => {
+      const view = pageNode.dataset && pageNode.dataset.view;
+      const pair = view && TP_NAV_I18N[view];
+      if (pair && typeof pageNode.querySelector === "function") {
+        const h2 = pageNode.querySelector(".page-heading h2");
+        if (h2) setI18nText(h2, pair[1], h2.textContent);
+        const sub = pageNode.querySelector(".page-heading .subcopy");
+        if (sub && TP_SUBCOPY_EN[view]) setI18nText(sub, TP_SUBCOPY_EN[view], sub.textContent);
+      }
+    });
+  } else if (curPair && typeof document !== "undefined" && typeof document.querySelector === "function") {
+    const activeH2 = document.querySelector(`.page[data-view="${currentPage}"] .page-heading h2`);
+    if (activeH2) setI18nText(activeH2, curPair[1], activeH2.textContent);
+    const activeSub = document.querySelector(`.page[data-view="${currentPage}"] .page-heading .subcopy`);
+    if (activeSub && TP_SUBCOPY_EN[currentPage]) setI18nText(activeSub, TP_SUBCOPY_EN[currentPage], activeSub.textContent);
+  }
+  setI18nText($("tp-open-create-task-btn"), "+ Create Task", "创建任务 +");
+  setI18nText($("tp-open-add-user-btn"), "👤+ Add User", "👤+ 添加用户");
 }
 
 /* --- Graphical Workflow DAG Flow Preview --- */
