@@ -433,7 +433,7 @@
   "worker/agent/execution_control_test.go": "86b18a007ca7b8846aa18a8f43716880978e02105d99110bd95b66aed36a5992",
   "worker/agent/guards_test.go": "e67ce4b9c4cd6fa09385fbcbcf84d2e6b241a1e5dcf0b8952bcde39cff80b42e",
   "worker/agent/handler.go": "38f2f8d404c177034e23a0fef26892e1599842e1f55f00166608514d4f6d7f86",
-  "worker/agent/handler_test.go": "907a735bfe6d3c1e010c41bf9d404be036f3a348230eb4a0ac7bb537d64bbf29",
+  "worker/agent/handler_test.go": "c608891b17b75da635c8835cc9fb67cd93662c54748a9f84f5c5f97611681916",
   "worker/agent/interactive_handler_test.go": "06d82207ff4db89552a7e06d90e50bde054692052980949dd0e99d696cdb6612",
   "worker/agent/interactive_managed_windows_test.go": "8f0fd872b372708031de8d073a5a7f0b4107890df8bc05df6c8e76ed72631635",
   "worker/agent/journal.go": "cdcbf72b7505b6b100b2e18b622e189dd070979881ce12b79ee83420e1eec5df",

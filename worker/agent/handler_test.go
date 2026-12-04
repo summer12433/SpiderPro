@@ -212,6 +212,7 @@ func TestJSONProcessHandlerRealPythonAndNode(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			o := testOffer()
 			updateTask(t, o, func(d map[string]any) {
+				d["timeout_sec"] = 10
 				d["entrypoint"] = map[string]any{"mode": "argv", "argv": append([]string{test.program}, test.args...), "workdir": t.TempDir()}
 			})
 			started := 0
