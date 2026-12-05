@@ -35,7 +35,7 @@ from crawler_contracts.schema import ContractError
 from .telemetry import RunTelemetryAccumulator as _RunTelemetryAccumulator
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9._:@/-]{1,128}")
-WORKER = re.compile(r"[A-Za-z0-9._-]{1,128}")
+WORKER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 SCHEDULE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TIMEZONE_ID = re.compile(r"[A-Za-z0-9_+./-]{1,64}")
 ALERT_CONDITIONS = {"RUN_FAILED", "RUN_TIMED_OUT", "RUN_NO_DATA", "WORKER_OFFLINE", "LEASED_BACKLOG", "RUN_HIGH_TECH_FAIL_RATE"}
@@ -1078,7 +1078,7 @@ def _infer_worker_install_dir(py_path=""):
 def _exec_debug_bundle(bundle):
     is_win = os.name == "nt"
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_win else 0
-    eff_timeout = max(1, min(60, int(bundle.get("timeout_sec") or 25)))
+    eff_timeout = max(1, min(600, int(bundle.get("timeout_sec") or 25)))
     py_path = str(bundle.get("python_path") or "").strip()
     nd_path = str(bundle.get("node_path") or "").strip()
     raw_argv = [str(x) for x in (bundle.get("argv") or []) if str(x)]
@@ -1208,6 +1208,10 @@ def _exec_offline_pkg(off_spec):
         return {"executed": False, "reason": "EMPTY_OFFLINE_PKG"}
     inst_dir = _infer_worker_install_dir(py_path)
     sub_env = dict(os.environ)
+    for ek, ev in ((payload or {}).get("env_vars") or {}).items():
+        ks = str(ek).strip()
+        if ks and "\\x00" not in ks and "=" not in ks:
+            sub_env[ks] = str(ev)
     sub_env.setdefault("PYTHONUTF8", "1")
     sub_env.setdefault("PYTHONIOENCODING", "utf-8")
     extra_dirs = [os.path.dirname(p) for p in (py_path, nd_path) if p and os.path.isfile(p)]
@@ -1235,6 +1239,11 @@ def _exec_offline_pkg(off_spec):
         pip_cmd = [real_py, "-m", "pip", "install", "--no-cache-dir"]
         if pypi_index:
             pip_cmd.extend(["-i", pypi_index])
+            if pypi_index.lower().startswith("http://"):
+                from urllib.parse import urlparse as _up
+                _h = (_up(pypi_index).hostname or "").strip()
+                if _h:
+                    pip_cmd.extend(["--trusted-host", _h])
         pip_cmd.append(pkg_path)
         p2 = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout, env=sub_env, creationflags=no_win)
         return {"executed": True, "exit_code": int(p2.returncode), "output": ((p2.stdout or "") + (p2.stderr or "")).strip()[:16000]}
@@ -1272,6 +1281,10 @@ def run_shell_command(payload):
     py_path = str((payload or {}).get("python_path") or "").strip()
     nd_path = str((payload or {}).get("node_path") or "").strip()
     sub_env = dict(os.environ)
+    for ek, ev in ((payload or {}).get("env_vars") or {}).items():
+        ks = str(ek).strip()
+        if ks and "\\x00" not in ks and "=" not in ks:
+            sub_env[ks] = str(ev)
     sub_env.setdefault("PYTHONUTF8", "1")
     sub_env.setdefault("PYTHONIOENCODING", "utf-8")
     extra_dirs = []
@@ -1466,6 +1479,30 @@ def _scan_local_host_environments() -> dict:
     return scan_fn()  # type: ignore[operator]
 
 
+_LIVE_PKG_COLD_SWR = threading.local()
+_TELEMETRY_TERMINAL_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED", "TIMED_OUT", "LOST"})
+
+
+def _is_run_telemetry_sealable(meta: dict | None, *, now_utc: datetime | None = None) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    if str(meta.get("state") or "") not in _TELEMETRY_TERMINAL_STATES:
+        return False
+    if meta.get("attempt_id") is None:
+        return False
+    fin = meta.get("finished_at")
+    if isinstance(fin, str):
+        try:
+            fin = datetime.fromisoformat(fin.replace("Z", "+00:00"))
+        except Exception:
+            return False
+    if not isinstance(fin, datetime):
+        return False
+    fin_utc = fin.astimezone(timezone.utc) if fin.tzinfo is not None else fin.replace(tzinfo=timezone.utc)
+    ref = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    return (ref - fin_utc).total_seconds() >= 10.0
+
+
 def _sample_prometheus_workers_live(
     worker_matchers: list[dict] | None = None, *, force_fresh: bool = False,
 ) -> dict[str, dict]:
@@ -1476,8 +1513,9 @@ def _sample_prometheus_workers_live(
     if not force_fresh:
         stale_data: dict[str, dict] | None = None
         spawn_bg = False
+        cold_miss = False
         with _PROM_LIVE_LOCK:
-            if now_m - float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0) < 15.0:
+            if now_m - float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0) < 60.0:
                 return {}
             cached_ts = float(_PROM_LIVE_CACHE.get("ts") or 0.0)
             age = now_m - cached_ts if cached_ts > 0.0 else 1e9
@@ -1488,7 +1526,12 @@ def _sample_prometheus_workers_live(
                 if not _PROM_LIVE_CACHE.get("refreshing"):
                     _PROM_LIVE_CACHE["refreshing"] = True
                     spawn_bg = True
-        if stale_data is not None:
+            else:
+                cold_miss = True
+                if not _PROM_LIVE_CACHE.get("refreshing"):
+                    _PROM_LIVE_CACHE["refreshing"] = True
+                    spawn_bg = True
+        if stale_data is not None or cold_miss:
             if spawn_bg:
                 bg_matchers = list(worker_matchers or [])
 
@@ -1500,13 +1543,13 @@ def _sample_prometheus_workers_live(
                             _PROM_LIVE_CACHE["refreshing"] = False
 
                 threading.Thread(target=_bg_refresh, name="spiderpro-prom-refresh", daemon=True).start()
-            return stale_data
+            return stale_data if stale_data is not None else {}
 
     with _PROM_LIVE_FETCH_LOCK:
         if not force_fresh:
             now_m2 = time.monotonic()
             with _PROM_LIVE_LOCK:
-                if now_m2 - float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0) < 15.0:
+                if now_m2 - float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0) < 60.0:
                     return {}
                 cached_ts2 = float(_PROM_LIVE_CACHE.get("ts") or 0.0)
                 if cached_ts2 > 0.0 and (now_m2 - cached_ts2) < 10.0:
@@ -1954,7 +1997,13 @@ class ManagementService:
         self._telemetry_cache: OrderedDict[tuple[str, tuple[str, ...]], tuple] = OrderedDict()
         self._telemetry_cache_lock = threading.Lock()
         self._telemetry_miss_lock = threading.Lock()
-        self._telemetry_cache_max = 256
+        self._telemetry_cache_max = 4096
+        self._telemetry_run_locks: OrderedDict[str, threading.Lock] = OrderedDict()
+        self._telemetry_run_locks_guard = threading.Lock()
+        self._telemetry_hydrating_runs: set[str] = set()
+        self._probe_upload_lock = threading.Lock()
+        self._portable_probe_locks: OrderedDict[str, threading.Lock] = OrderedDict()
+        self._portable_probe_locks_guard = threading.Lock()
         self._portable_heartbeats: OrderedDict[str, dict] = OrderedDict()
         self._portable_hb_db_last: OrderedDict[str, float] = OrderedDict()
         self._entity_map_cache: OrderedDict[str, tuple[float, dict[str, dict]]] = OrderedDict()
@@ -2203,7 +2252,7 @@ class ManagementService:
     def list_workers(self):
         with self.transaction() as cur:
             cur.execute("""SELECT w.worker_id,w.status,
-                coalesce(p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false) AS online
+                coalesce(w.status='ACTIVE' AND p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false) AS online
                 FROM crawler.workers w LEFT JOIN crawler.worker_presence p USING(worker_id)
                 ORDER BY w.worker_id LIMIT 5000""")
             rows = cur.fetchall()
@@ -2212,7 +2261,9 @@ class ManagementService:
         except Exception:
             node_ent_map = {}
         for r in rows:
-            if not r["online"]:
+            if str(r.get("status") or "ACTIVE") != "ACTIVE":
+                r["online"] = False
+            elif not r["online"]:
                 hb_ok, _, _ = self._portable_heartbeat_info(node_ent_map, r["worker_id"])
                 if hb_ok:
                     r["online"] = True
@@ -2231,6 +2282,7 @@ class ManagementService:
         t = self._resolve_template(template_id)
         if t is None:
             raise ManagementError("MANAGEMENT_TEMPLATE_WORKER_NOT_ALLOWED", 409)
+        requested_worker_id = worker_id
         task_env_id = ""
         if is_pool_strat:
             try:
@@ -2255,7 +2307,8 @@ class ManagementService:
         key_hash = digest(key.encode())
         req_hash_doc: dict[str, object] = {
             "template": t.template_id, "project": t.project_version_id,
-            "worker": worker_id, "task": t.task,
+            "worker": (requested_worker_id or eff_strat) if is_pool_strat else worker_id,
+            "task": t.task,
         }
         if is_pool_strat:
             req_hash_doc["node_strategy"] = eff_strat
@@ -2561,6 +2614,17 @@ class ManagementService:
             cur.execute("""INSERT INTO crawler.project_version_audit(event_id,actor_id,action,project_id,archive_sha256)
                 VALUES(%s,%s,%s,%s,%s)""", (uuid4(), actor, "project.version.replayed" if replayed else "project.version.published",
                                            project_id, archive_sha256))
+        if project_id != "sp-node-env-probe":
+            try:
+                prev_proj_ent = self._latest_entity_map("project").get(project_id)
+                if prev_proj_ent and prev_proj_ent.get("action") == "DELETE":
+                    self.record_entity_lifecycle(
+                        actor, "project", project_id, "UPSERT",
+                        {"revived_by_version": version},
+                        key=f"previve:{project_id[:32]}:{archive_sha256[:16]}"[:128],
+                    )
+            except Exception:
+                pass
         if auto_sync and not replayed and project_id != "sp-node-env-probe" and getattr(self, "deployments", None) is not None:
             try:
                 tp_tasks = self._latest_entity_map("task")
@@ -4203,8 +4267,134 @@ class ManagementService:
             out["top_failure_reasons"] = [dict(x) if isinstance(x, dict) else x for x in reasons]
         return out
 
-    def _get_runs_telemetry_cached(self, cur, run_ids: list, *, include_stderr: bool = True) -> dict[str, dict]:
+    def _get_telemetry_run_lock(self, run_key: str) -> threading.Lock:
+        guard = getattr(self, "_telemetry_run_locks_guard", None)
+        locks = getattr(self, "_telemetry_run_locks", None)
+        if guard is None or locks is None:
+            guard = threading.Lock()
+            locks = OrderedDict()
+            try:
+                self._telemetry_run_locks_guard = guard
+                self._telemetry_run_locks = locks
+            except Exception:
+                return threading.Lock()
+        with guard:
+            lk = locks.get(run_key)
+            if lk is None:
+                lk = threading.Lock()
+                locks[run_key] = lk
+            else:
+                locks.move_to_end(run_key)
+            while len(locks) > 4096:
+                locks.popitem(last=False)
+            return lk
+
+    def _schedule_telemetry_hydration(
+        self,
+        remaining_items: list[tuple[object, dict | None]],
+        *,
+        include_stderr: bool = True,
+    ) -> None:
+        if not remaining_items:
+            return
+        hydrating = getattr(self, "_telemetry_hydrating_runs", None)
+        if hydrating is None:
+            hydrating = set()
+            try:
+                self._telemetry_hydrating_runs = hydrating
+            except Exception:
+                return
+        to_run: list[tuple[object, dict | None]] = []
+        with self._get_cache_lock():
+            for rid, meta in remaining_items:
+                rk = str(rid)
+                if rk not in hydrating:
+                    hydrating.add(rk)
+                    to_run.append((rid, meta))
+        if not to_run:
+            return
+
+        def _hydrate_bg() -> None:
+            try:
+                for rid, meta in to_run:
+                    rk = str(rid)
+                    try:
+                        rm = {rk: meta} if isinstance(meta, dict) else None
+                        with self.transaction() as bg_cur:
+                            self._get_runs_telemetry_cached(
+                                bg_cur, [rid], include_stderr=include_stderr, run_meta=rm, max_cold_seconds=None,
+                            )
+                    except Exception:
+                        pass
+                    finally:
+                        with self._get_cache_lock():
+                            hydrating.discard(rk)
+            finally:
+                with self._get_cache_lock():
+                    for rid, _ in to_run:
+                        hydrating.discard(str(rid))
+
+        threading.Thread(target=_hydrate_bg, name="sp-tel-hydrate", daemon=True).start()
+
+    def warm_recent_runs_telemetry(self, limit: int = 100, batch_size: int = 5, stop_event=None) -> int:
+        bounded_limit = max(1, min(200, int(limit or 100)))
+        bounded_batch = max(1, min(20, int(batch_size or 5)))
+        with self.transaction() as cur:
+            cur.execute(
+                """SELECT r.run_id, r.state, r.finished_at, a.attempt_id
+                FROM crawler.runs r
+                LEFT JOIN crawler.run_attempts a ON a.attempt_id = r.active_attempt_id
+                WHERE split_part(r.project_version_id, '@', 1) <> 'sp-node-env-probe'
+                  AND r.state NOT IN ('LEASED', 'LOST')
+                  AND NOT EXISTS(SELECT 1 FROM crawler.metric_deleted_runs d WHERE d.run_id = r.run_id)
+                ORDER BY r.created_at DESC
+                LIMIT %s""",
+                (bounded_limit,),
+            )
+            rows = [dict(r) for r in (cur.fetchall() or [])]
+        hydrated = 0
+        for idx in range(0, len(rows), bounded_batch):
+            if stop_event is not None and stop_event.is_set():
+                break
+            chunk = rows[idx:idx + bounded_batch]
+            chunk_ids = [r["run_id"] for r in chunk]
+            chunk_meta = {
+                str(r["run_id"]): {
+                    "state": r.get("state"),
+                    "finished_at": r.get("finished_at"),
+                    "attempt_id": r.get("attempt_id"),
+                }
+                for r in chunk
+            }
+            try:
+                with self.transaction() as cur:
+                    self._get_runs_telemetry_cached(
+                        cur, chunk_ids, include_stderr=True, run_meta=chunk_meta, max_cold_seconds=None,
+                    )
+                hydrated += len(chunk_ids)
+            except Exception:
+                pass
+            if idx + bounded_batch < len(rows):
+                if stop_event is not None:
+                    if stop_event.wait(0.05):
+                        break
+                else:
+                    time.sleep(0.05)
+        return hydrated
+
+    def _get_runs_telemetry_cached(
+        self,
+        cur,
+        run_ids: list,
+        *,
+        include_stderr: bool = True,
+        run_meta: dict[str, dict] | None = None,
+        max_cold_seconds: float | None = None,
+        stats_out: dict | None = None,
+    ) -> dict[str, dict]:
         if not run_ids:
+            if isinstance(stats_out, dict):
+                stats_out.update({"hydrating": False, "hydrated_count": 0, "total_count": 0})
             return {}
         unique_ids: list = []
         seen_keys: set[str] = set()
@@ -4215,36 +4405,99 @@ class ManagementService:
                 unique_ids.append(rid)
         stream_clause = "('STDOUT', 'STDERR', 'EVENT')" if include_stderr else "('STDOUT', 'EVENT')"
         stream_key = ("STDOUT", "STDERR", "EVENT") if include_stderr else ("STDOUT", "EVENT")
-        cur.execute(
-            f"SELECT run_id, attempt_id, stream, COUNT(*) AS rec_cnt, "
-            f"COALESCE(MIN(seq), 0) AS min_seq, COALESCE(MAX(seq), -1) AS max_seq "
-            f"FROM crawler.stream_records WHERE run_id = ANY(%s) "
-            f"AND stream IN {stream_clause} "
-            f"AND attempt_id = (SELECT r.active_attempt_id FROM crawler.runs r WHERE r.run_id = stream_records.run_id) "
-            f"GROUP BY run_id, attempt_id, stream",
-            (unique_ids,),
-        )
+        cache = getattr(self, "_telemetry_cache", None)
+        lock = getattr(self, "_telemetry_cache_lock", None)
+        max_entries = int(getattr(self, "_telemetry_cache_max", 4096) or 4096)
+        now_utc = datetime.now(timezone.utc)
+
+        result: dict[str, dict] = {}
+        unsealed_ids: list = []
+        if run_meta is not None and cache is not None and lock is not None:
+            with lock:
+                for rid in unique_ids:
+                    rk = str(rid)
+                    meta = run_meta.get(rk)
+                    if _is_run_telemetry_sealable(meta, now_utc=now_utc):
+                        ck = (rk, stream_key)
+                        cached = cache.get(ck)
+                        if cached is not None and cached[0] == "SEALED" and cached[1] == str(meta["attempt_id"]):
+                            cache.move_to_end(ck)
+                            result[rk] = self._clone_telemetry(cached[-1])
+                            continue
+                    unsealed_ids.append(rid)
+        else:
+            unsealed_ids = list(unique_ids)
+
+        if not unsealed_ids:
+            if isinstance(stats_out, dict):
+                stats_out.update({"hydrating": False, "hydrated_count": len(unique_ids), "total_count": len(unique_ids)})
+            return result
+
+        unsealed_with_att: list[tuple[object, object]] = []
+        if run_meta is not None:
+            for rid in unsealed_ids:
+                meta = run_meta.get(str(rid)) or {}
+                if meta.get("attempt_id") is not None:
+                    unsealed_with_att.append((rid, meta["attempt_id"]))
+            if not unsealed_with_att:
+                if isinstance(stats_out, dict):
+                    stats_out.update({"hydrating": False, "hydrated_count": len(unique_ids), "total_count": len(unique_ids)})
+                return result
+            u_rids = [rid for rid, _ in unsealed_with_att]
+            u_aids = [aid for _, aid in unsealed_with_att]
+            cur.execute(
+                f"SELECT run_id, attempt_id, stream, COUNT(*) AS rec_cnt, "
+                f"COALESCE(MIN(seq), 0) AS min_seq, COALESCE(MAX(seq), -1) AS max_seq "
+                f"FROM crawler.stream_records WHERE run_id = ANY(%s) "
+                f"AND (run_id, attempt_id) IN (SELECT * FROM unnest(%s::uuid[], %s::uuid[])) "
+                f"AND stream IN {stream_clause} "
+                f"GROUP BY run_id, attempt_id, stream",
+                (u_rids, u_rids, u_aids),
+            )
+        else:
+            cur.execute(
+                f"SELECT run_id, attempt_id, stream, COUNT(*) AS rec_cnt, "
+                f"COALESCE(MIN(seq), 0) AS min_seq, COALESCE(MAX(seq), -1) AS max_seq "
+                f"FROM crawler.stream_records WHERE run_id = ANY(%s) "
+                f"AND stream IN {stream_clause} "
+                f"AND attempt_id = (SELECT r.active_attempt_id FROM crawler.runs r WHERE r.run_id = stream_records.run_id) "
+                f"GROUP BY run_id, attempt_id, stream",
+                (unsealed_ids,),
+            )
         sig_rows = cur.fetchall()
         if not sig_rows:
-            return {}
+            if run_meta is not None and cache is not None and lock is not None:
+                empty_parsed = self._parse_run_telemetry([])
+                with lock:
+                    for rid, aid in unsealed_with_att:
+                        rk = str(rid)
+                        if _is_run_telemetry_sealable(run_meta.get(rk), now_utc=now_utc):
+                            ck = (rk, stream_key)
+                            cache[ck] = ("SEALED", str(aid), (), empty_parsed)
+                            cache.move_to_end(ck)
+                            while len(cache) > max_entries:
+                                cache.popitem(last=False)
+            if isinstance(stats_out, dict):
+                stats_out.update({"hydrating": False, "hydrated_count": len(unique_ids), "total_count": len(unique_ids)})
+            return result
         # Compatibility path for unit-test fake cursors that return full stream_records rows directly.
         if "data" in sig_rows[0] and "rec_cnt" not in sig_rows[0]:
             grouped: dict[str, list[dict]] = {}
-            default_rk = str(unique_ids[0]) if len(unique_ids) == 1 else ""
+            default_rk = str(unsealed_ids[0]) if len(unsealed_ids) == 1 else ""
             for rec in sig_rows:
                 rk = str(rec["run_id"]) if rec.get("run_id") is not None else default_rk
                 if rk:
                     grouped.setdefault(rk, []).append(rec)
-            return {rk: self._parse_run_telemetry(recs) for rk, recs in grouped.items()}
+            for rk, recs in grouped.items():
+                result[rk] = self._parse_run_telemetry(recs)
+            if isinstance(stats_out, dict):
+                stats_out.update({"hydrating": False, "hydrated_count": len(unique_ids), "total_count": len(unique_ids)})
+            return result
 
-        cache = getattr(self, "_telemetry_cache", None)
-        lock = getattr(self, "_telemetry_cache_lock", None)
-        max_entries = int(getattr(self, "_telemetry_cache_max", 256) or 256)
         has_stream_col = "stream" in sig_rows[0]
 
         if not has_stream_col:
             # Legacy compatibility path for mock cursors returning per-run (rec_cnt, max_seq) without stream breakdown.
-            result: dict[str, dict] = {}
             sig_by_key: dict[str, tuple[int, int]] = {}
             miss_ids: list = []
             for srow in sig_rows:
@@ -4284,6 +4537,8 @@ class ManagementService:
                             cache.move_to_end(ck)
                             while len(cache) > max_entries:
                                 cache.popitem(last=False)
+            if isinstance(stats_out, dict):
+                stats_out.update({"hydrating": False, "hydrated_count": len(unique_ids), "total_count": len(unique_ids)})
             return result
 
         # Production path: per-(run_id, active_attempt_id, stream) signatures enable O(delta) PK-aligned parsing.
@@ -4302,14 +4557,48 @@ class ManagementService:
             if srow.get("attempt_id") is not None:
                 att_by_key[rk] = srow["attempt_id"]
 
-        result = {}
+        # Seal terminal runs that produced zero stream_records rows so subsequent warm requests do 0 SQL.
+        if run_meta is not None and cache is not None and lock is not None:
+            empty_sealed: list[tuple[str, str]] = []
+            for rid, aid in unsealed_with_att:
+                rk = str(rid)
+                if rk not in sig_maps and _is_run_telemetry_sealable(run_meta.get(rk), now_utc=now_utc):
+                    empty_sealed.append((rk, str(aid)))
+            if empty_sealed:
+                empty_parsed = self._parse_run_telemetry([])
+                with lock:
+                    for rk, aid_s in empty_sealed:
+                        ck = (rk, stream_key)
+                        cache[ck] = ("SEALED", aid_s, (), empty_parsed)
+                        cache.move_to_end(ck)
+                        while len(cache) > max_entries:
+                            cache.popitem(last=False)
+
         full_miss_ids: list = []
         delta_candidates: list[tuple[object, object, str, tuple, dict[str, tuple[int, int, int]], _RunTelemetryAccumulator, list[tuple[str, int, int]]]] = []
 
-        for rk, new_map in sig_maps.items():
+        # Preserve caller order (newest runs first in get_metrics()) when hydrating misses.
+        ordered_sig_keys: list[str] = []
+        seen_sig_keys: set[str] = set()
+        for rid in unsealed_ids:
+            rk = str(rid)
+            if rk in sig_maps and rk not in seen_sig_keys:
+                seen_sig_keys.add(rk)
+                ordered_sig_keys.append(rk)
+        for rk in sig_maps:
+            if rk not in seen_sig_keys:
+                seen_sig_keys.add(rk)
+                ordered_sig_keys.append(rk)
+
+        for rk in ordered_sig_keys:
+            new_map = sig_maps[rk]
             att_id = att_by_key.get(rk)
+            if att_id is None and run_meta is not None:
+                att_id = (run_meta.get(rk) or {}).get("attempt_id")
             sig_key = (str(att_id), tuple(sorted(new_map.items()))) if att_id is not None else tuple(sorted(new_map.items()))
             rid = rid_by_key[rk]
+            meta = run_meta.get(rk) if run_meta is not None else None
+            sealable = _is_run_telemetry_sealable(meta, now_utc=now_utc) and att_id is not None
             hit_tel = None
             inc_acc = None
             inc_streams: list[tuple[str, int, int]] = []
@@ -4317,7 +4606,12 @@ class ManagementService:
                 ck = (rk, stream_key)
                 with lock:
                     cached = cache.get(ck)
-                    if cached is not None and cached[0] == sig_key:
+                    if cached is not None and (
+                        (cached[0] == "SEALED" and len(cached) >= 4 and cached[2] == sig_key)
+                        or cached[0] == sig_key
+                    ):
+                        if sealable and cached[0] != "SEALED":
+                            cache[ck] = ("SEALED", str(att_id), sig_key, cached[-1])
                         cache.move_to_end(ck)
                         hit_tel = self._clone_telemetry(cached[-1])
                     elif cached is not None and len(cached) == 3 and isinstance(cached[1], _RunTelemetryAccumulator):
@@ -4393,100 +4687,128 @@ class ManagementService:
             result[rk] = self._clone_telemetry(parsed)
             if cache is not None and lock is not None:
                 ck = (rk, stream_key)
+                meta = run_meta.get(rk) if run_meta is not None else None
+                sealable = _is_run_telemetry_sealable(meta, now_utc=now_utc) and att_id is not None
                 with lock:
-                    cache[ck] = (sig_key, inc_acc, parsed)
+                    cache[ck] = ("SEALED", str(att_id), sig_key, parsed) if sealable else (sig_key, inc_acc, parsed)
                     cache.move_to_end(ck)
                     while len(cache) > max_entries:
                         cache.popitem(last=False)
 
+        deferred_ids: list = []
         if full_miss_ids:
-            miss_lock = getattr(self, "_telemetry_miss_lock", None)
-            if miss_lock is None:
-                miss_lock = threading.Lock()
-                self._telemetry_miss_lock = miss_lock
-            with miss_lock:
-                # Re-check cache in case another concurrent request already parsed these runs.
-                still_missing: list = []
-                for rid in full_miss_ids:
-                    rk = str(rid)
-                    att_id = att_by_key.get(rk)
-                    sig_key = (
-                        ((str(att_id), tuple(sorted(sig_maps[rk].items()))) if att_id is not None else tuple(sorted(sig_maps[rk].items())))
-                        if rk in sig_maps else None
-                    )
+            fetchmany_fn = getattr(cur, "fetchmany", None)
+            has_fetchmany = callable(fetchmany_fn)
+            budget_enabled = (max_cold_seconds is not None and len(full_miss_ids) > 1 and has_fetchmany)
+            deadline = (time.monotonic() + max(0.0, float(max_cold_seconds))) if budget_enabled else None
+            max_chunks_per_run = 32768
+            max_bytes_per_run = 64 * 1024 * 1024
+
+            for idx, rid in enumerate(full_miss_ids):
+                if deadline is not None and idx > 0 and time.monotonic() >= deadline:
+                    deferred_ids = list(full_miss_ids[idx:])
+                    break
+                rk = str(rid)
+                att_id = att_by_key.get(rk)
+                if att_id is None and run_meta is not None:
+                    att_id = (run_meta.get(rk) or {}).get("attempt_id")
+                sig_key = (
+                    ((str(att_id), tuple(sorted(sig_maps[rk].items()))) if att_id is not None else tuple(sorted(sig_maps[rk].items())))
+                    if rk in sig_maps else None
+                )
+                meta = run_meta.get(rk) if run_meta is not None else None
+                sealable = _is_run_telemetry_sealable(meta, now_utc=now_utc) and att_id is not None
+                run_lock = self._get_telemetry_run_lock(rk)
+                with run_lock:
                     rehit = None
                     if cache is not None and lock is not None and sig_key is not None:
                         ck = (rk, stream_key)
                         with lock:
                             cached = cache.get(ck)
-                            if cached is not None and cached[0] == sig_key:
+                            if cached is not None and (
+                                (cached[0] == "SEALED" and len(cached) >= 4 and cached[2] == sig_key)
+                                or cached[0] == sig_key
+                            ):
+                                if sealable and cached[0] != "SEALED":
+                                    cache[ck] = ("SEALED", str(att_id), sig_key, cached[-1])
                                 cache.move_to_end(ck)
                                 rehit = self._clone_telemetry(cached[-1])
                     if rehit is not None:
                         result[rk] = rehit
-                    else:
-                        still_missing.append(rid)
-                if still_missing:
-                    use_attempt_join = any(str(rid) in att_by_key for rid in still_missing)
-                    if use_attempt_join:
+                        continue
+
+                    if att_id is not None:
                         cur.execute(
                             f"SELECT run_id, stream, seq, data FROM crawler.stream_records "
-                            f"WHERE run_id = ANY(%s) AND stream IN {stream_clause} "
-                            f"AND attempt_id = (SELECT r.active_attempt_id FROM crawler.runs r WHERE r.run_id = stream_records.run_id) "
-                            f"ORDER BY run_id, stream, seq LIMIT 32768",
-                            (still_missing,),
+                            f"WHERE run_id = %s AND attempt_id = %s AND stream IN {stream_clause} "
+                            f"ORDER BY stream, seq LIMIT %s",
+                            (rid, att_id, max_chunks_per_run + 1),
                         )
                     else:
                         cur.execute(
                             f"SELECT run_id, stream, seq, data FROM crawler.stream_records "
-                            f"WHERE run_id = ANY(%s) AND stream IN {stream_clause} "
-                            f"ORDER BY run_id, stream, seq",
-                            (still_missing,),
+                            f"WHERE run_id = %s AND stream IN {stream_clause} "
+                            f"ORDER BY stream, seq",
+                            (rid,),
                         )
-                    accs: dict[str, _RunTelemetryAccumulator] = {str(rid): _RunTelemetryAccumulator() for rid in still_missing}
-                    bytes_per_run: dict[str, int] = {}
-                    max_bytes_per_run = 64 * 1024 * 1024
-                    fetchmany_fn = getattr(cur, "fetchmany", None)
-                    if callable(fetchmany_fn):
+
+                    acc = _RunTelemetryAccumulator()
+                    bytes_used = 0
+                    chunks_seen = 0
+                    truncated = False
+                    if has_fetchmany:
                         while True:
                             batch = fetchmany_fn(2048)
                             if not batch:
                                 break
                             for rec in batch:
-                                rkey = str(rec["run_id"])
-                                acc = accs.get(rkey)
-                                if acc is not None:
-                                    b_used = bytes_per_run.get(rkey, 0)
-                                    if b_used >= max_bytes_per_run:
-                                        continue
-                                    rec_bytes = rec.get("data")
-                                    bytes_per_run[rkey] = b_used + (len(rec_bytes) if isinstance(rec_bytes, (bytes, bytearray, memoryview)) else 0)
-                                    acc.feed_records([rec])
-                    else:
-                        for rec in cur.fetchall():
-                            rkey = str(rec["run_id"])
-                            acc = accs.get(rkey)
-                            if acc is not None:
-                                b_used = bytes_per_run.get(rkey, 0)
-                                if b_used >= max_bytes_per_run:
+                                chunks_seen += 1
+                                if chunks_seen > max_chunks_per_run:
+                                    truncated = True
+                                    break
+                                if bytes_used >= max_bytes_per_run:
+                                    truncated = True
                                     continue
                                 rec_bytes = rec.get("data")
-                                bytes_per_run[rkey] = b_used + (len(rec_bytes) if isinstance(rec_bytes, (bytes, bytearray, memoryview)) else 0)
+                                bytes_used += len(rec_bytes) if isinstance(rec_bytes, (bytes, bytearray, memoryview)) else 0
                                 acc.feed_records([rec])
-                    for rid in still_missing:
-                        rk = str(rid)
-                        acc = accs[rk]
-                        parsed = acc.snapshot()
-                        result[rk] = self._clone_telemetry(parsed)
-                        if cache is not None and lock is not None and rk in sig_maps:
-                            ck = (rk, stream_key)
-                            att_id = att_by_key.get(rk)
-                            sig_key = (str(att_id), tuple(sorted(sig_maps[rk].items()))) if att_id is not None else tuple(sorted(sig_maps[rk].items()))
-                            with lock:
-                                cache[ck] = (sig_key, acc, parsed)
-                                cache.move_to_end(ck)
-                                while len(cache) > max_entries:
-                                    cache.popitem(last=False)
+                            if truncated and chunks_seen > max_chunks_per_run:
+                                break
+                    else:
+                        for rec in cur.fetchall():
+                            chunks_seen += 1
+                            if chunks_seen > max_chunks_per_run:
+                                truncated = True
+                                break
+                            if bytes_used >= max_bytes_per_run:
+                                truncated = True
+                                continue
+                            rec_bytes = rec.get("data")
+                            bytes_used += len(rec_bytes) if isinstance(rec_bytes, (bytes, bytearray, memoryview)) else 0
+                            acc.feed_records([rec])
+
+                    parsed = acc.snapshot()
+                    result[rk] = self._clone_telemetry(parsed)
+                    if cache is not None and lock is not None and rk in sig_maps and sig_key is not None and not truncated:
+                        ck = (rk, stream_key)
+                        with lock:
+                            cache[ck] = ("SEALED", str(att_id), sig_key, parsed) if sealable else (sig_key, acc, parsed)
+                            cache.move_to_end(ck)
+                            while len(cache) > max_entries:
+                                cache.popitem(last=False)
+
+            if deferred_ids:
+                self._schedule_telemetry_hydration(
+                    [(rid, run_meta.get(str(rid)) if run_meta is not None else None) for rid in deferred_ids],
+                    include_stderr=include_stderr,
+                )
+
+        if isinstance(stats_out, dict):
+            stats_out.update({
+                "hydrating": bool(deferred_ids),
+                "hydrated_count": max(0, len(unique_ids) - len(deferred_ids)),
+                "total_count": len(unique_ids),
+            })
         return result
 
     def dashboard_activity(self, *, project_scope: tuple[str, ...] | None = None) -> dict:
@@ -4542,7 +4864,7 @@ class ManagementService:
         # Continuous jobs belong to an explicit operator dispatch or scheduler.
         with self.transaction() as cur:
             cur.execute("""SELECT w.worker_id, w.status,
-                    coalesce(p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false) AS online
+                    coalesce(w.status='ACTIVE' AND p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false) AS online
                 FROM crawler.workers w LEFT JOIN crawler.worker_presence p USING(worker_id)
                 ORDER BY w.worker_id LIMIT 200""")
             workers = cur.fetchall()
@@ -4562,8 +4884,24 @@ class ManagementService:
                 r for r in cur.fetchall()
                 if not str(r.get("project_version_id") or "").startswith("sp-node-env-probe@")
             ]
-            run_ids = [r["run_id"] for r in runs]
-            tel_by_run = self._get_runs_telemetry_cached(cur, run_ids, include_stderr=True) if run_ids else {}
+            eligible_runs = [r for r in runs if r["state"] not in {"LEASED", "LOST"}]
+            run_ids = [r["run_id"] for r in eligible_runs]
+            run_meta = {
+                str(r["run_id"]): {
+                    "state": r["state"],
+                    "finished_at": r.get("finished_at"),
+                    "attempt_id": r.get("attempt_id"),
+                }
+                for r in eligible_runs
+            }
+            tel_stats: dict = {}
+            tel_by_run = (
+                self._get_runs_telemetry_cached(
+                    cur, run_ids, include_stderr=True, run_meta=run_meta,
+                    max_cold_seconds=1.2, stats_out=tel_stats,
+                )
+                if run_ids else {}
+            )
         try:
             node_ent_map = self._latest_entity_map("node")
         except Exception:
@@ -4572,7 +4910,9 @@ class ManagementService:
         if deleted_wids:
             workers = [w for w in workers if w["worker_id"] not in deleted_wids]
         for w in workers:
-            if not w["online"]:
+            if str(w.get("status") or "ACTIVE") != "ACTIVE":
+                w["online"] = False
+            elif not w["online"]:
                 hb_ok, _, _ = self._portable_heartbeat_info(node_ent_map, w["worker_id"])
                 if hb_ok:
                     w["online"] = True
@@ -4908,6 +5248,9 @@ class ManagementService:
             "by_worker": sorted((w for w in by_wrk.values() if w["total_runs"]), key=lambda x: x["worker_id"]),
             "hourly_series": sorted(by_hour.values(), key=lambda x: x["hour_bucket"], reverse=True)[:24],
             "recent_runs": recent_runs,
+            "telemetry_hydrating": bool(tel_stats.get("hydrating", False)),
+            "telemetry_hydrated_count": int(tel_stats.get("hydrated_count", len(run_ids))),
+            "telemetry_total_count": int(tel_stats.get("total_count", len(run_ids))),
         }
 
     @staticmethod
@@ -5240,11 +5583,10 @@ class ManagementService:
                         continue
                     tech_fail = int(t.get("technical_failures") or 0)
                     pct_int = int(round(tech_fail * 100.0 / req_tot))
-                    if pct_int >= observed:
+                    if pct_int > observed or sample_run is None:
                         observed = pct_int
-                        if pct_int > 0 or sample_run is None:
-                            sample_run = cr["run_id"]
-                            sample_worker = cr["worker_id"] or sample_worker
+                        sample_run = cr["run_id"]
+                        sample_worker = cr["worker_id"] or sample_worker
             else:
                 raise ManagementError("MANAGEMENT_ALERT_RULE_INVALID")
             status = "FIRING" if observed >= rule["threshold"] else "OK"
@@ -5274,7 +5616,7 @@ class ManagementService:
                                     cooldown_min = int((policy_fn() or {}).get("rule_cooldown_minutes") or 30)
                             except Exception:
                                 cooldown_min = 30
-                            cooldown_sec = max(300, min(86400, cooldown_min * 60))
+                            cooldown_sec = max(60, min(86400, cooldown_min * 60))
                             if age_sec < cooldown_sec:
                                 skip_persist = True
                 except Exception:
@@ -5641,20 +5983,33 @@ class ManagementService:
                 ORDER BY f.created_at DESC, f.file_id LIMIT %s""",
                 (namespace, namespace, project_id, project_id, limit))
             files = [self._format_managed_file(r) for r in cur.fetchall()]
-            cur.execute(self._MANAGED_FILE_SELECT)
-            all_files = [self._format_managed_file(r) for r in cur.fetchall()]
-        quotas: dict[str, dict] = {}
-        for item in all_files:
-            if item["archived"]:
-                continue
-            q = quotas.setdefault(item["project_id"], {
-                "project_id": item["project_id"], "active_files": 0,
-                "max_files": MAX_PROJECT_FILES, "used_bytes": 0,
+            cur.execute("""
+                SELECT f.project_id,
+                       COUNT(*)::int AS active_files,
+                       COALESCE(SUM(f.size_bytes), 0)::bigint AS used_bytes
+                FROM crawler.managed_files f
+                LEFT JOIN LATERAL (
+                    SELECT archived
+                    FROM crawler.managed_file_state_events s
+                    WHERE s.file_id = f.file_id
+                    ORDER BY s.occurred_at DESC, s.event_id DESC LIMIT 1
+                ) st ON true
+                WHERE NOT COALESCE(st.archived, f.initial_archived)
+                GROUP BY f.project_id
+                ORDER BY f.project_id
+            """)
+            quota_rows = cur.fetchall() or []
+        quotas = [
+            {
+                "project_id": r["project_id"],
+                "active_files": int(r.get("active_files") or 0),
+                "max_files": MAX_PROJECT_FILES,
+                "used_bytes": int(r.get("used_bytes") or 0),
                 "quota_bytes": MAX_PROJECT_QUOTA_BYTES,
-            })
-            q["active_files"] += 1
-            q["used_bytes"] += item["size_bytes"]
-        return {"files": files, "quotas": sorted(quotas.values(), key=lambda x: x["project_id"])}
+            }
+            for r in quota_rows
+        ]
+        return {"files": files, "quotas": quotas}
 
     def get_managed_file(self, file_id: str):
         file_id = canonical_uuid(str(file_id))
@@ -6120,6 +6475,18 @@ class ManagementService:
             event_id,actor_id,action,resource_id)
             VALUES(%s,%s,%s,%s)""",
             (uuid4(), actor, action, str(resource_id)[:128]))
+
+    @classmethod
+    def _record_settings_audit_safe(cls, cur, actor: str, action: str, resource_id: str) -> None:
+        try:
+            cur.execute("SAVEPOINT sp_settings_audit")
+            cls.settings_audit(cur, actor, action, resource_id)
+            cur.execute("RELEASE SAVEPOINT sp_settings_audit")
+        except Exception:
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_settings_audit")
+            except Exception:
+                pass
 
     _RELEASE_SELECT = """
         SELECT r.release_id, r.component, r.os, r.worker_id, r.version,
@@ -6622,7 +6989,12 @@ class ManagementService:
                 for mr in m_rows:
                     if isinstance(mr, dict) and mr.get("action") == "UPSERT" and mr.get("is_default"):
                         if mr.get("ecosystem") == "pypi" and "PIP_INDEX_URL" not in env_map:
-                            env_map["PIP_INDEX_URL"] = str(mr["mirror_url"])
+                            m_url = str(mr["mirror_url"])
+                            env_map["PIP_INDEX_URL"] = m_url
+                            if m_url.lower().startswith("http://") and "PIP_TRUSTED_HOST" not in env_map:
+                                m_host = (urllib.parse.urlparse(m_url).hostname or "").strip()
+                                if m_host:
+                                    env_map["PIP_TRUSTED_HOST"] = m_host
                         elif mr.get("ecosystem") == "npm" and "NPM_CONFIG_REGISTRY" not in env_map:
                             env_map["NPM_CONFIG_REGISTRY"] = str(mr["mirror_url"])
         except Exception:
@@ -6961,7 +7333,7 @@ class ManagementService:
                     CASE WHEN p.last_heartbeat_at IS NOT NULL
                          THEN GREATEST(0, round(extract(epoch FROM clock_timestamp() - p.last_heartbeat_at))::int)
                          ELSE NULL END AS heartbeat_age_seconds,
-                    coalesce(p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false) AS online
+                    coalesce(w.status='ACTIVE' AND p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false) AS online
                 FROM crawler.workers w
                 LEFT JOIN crawler.worker_presence p USING(worker_id)
                 ORDER BY w.worker_id LIMIT 200""")
@@ -7105,22 +7477,33 @@ class ManagementService:
                 host_live["uptime_seconds"] if is_local_m
                 else (prom_live.get(wid, {}).get("uptime_seconds"))
             )
-            mtls_online = bool(w["online"])
+            is_active_w = (str(w.get("status") or "ACTIVE") == "ACTIVE")
+            mtls_online = bool(w["online"]) and is_active_w
             eff_online = mtls_online
             eff_hb_at = w["last_heartbeat_at"]
             eff_hb_age = w["heartbeat_age_seconds"]
             hb_ok, hb_at, hb_age = self._portable_heartbeat_info(node_ent_map, wid)
+            if not is_active_w:
+                hb_ok = False
             if not eff_online and hb_ok:
                 eff_online = True
                 eff_hb_at = hb_at
                 eff_hb_age = hb_age
             valid_certs_cnt = int(c_info.get("valid_certificates", 0))
-            task_capable = bool(mtls_online and w["status"] == "ACTIVE" and valid_certs_cnt > 0)
+            task_capable = bool(mtls_online and is_active_w and valid_certs_cnt > 0)
             connection_mode = "mtls" if mtls_online else ("portable_probe" if hb_ok else "offline")
+            node_rec_pl = (node_ent_map.get(wid) or {}).get("payload") or {}
+            hb_rec_pl = (node_ent_map.get(f"heartbeat:{wid}") or {}).get("payload") or {}
+            eff_deploy_mode = str(
+                node_rec_pl.get("deploy_mode")
+                or hb_rec_pl.get("deploy_mode")
+                or ("windows_exe" if inferred_os == "windows" else ("linux_bin" if resolved_inst_dir.startswith(("/home/", "/opt/")) else "docker"))
+            )
             items.append({
                 "worker_id": wid,
                 "os": inferred_os,
                 "arch": ob_info.get("arch", "amd64"),
+                "deploy_mode": eff_deploy_mode,
                 "host_label": ob_info.get("host_label") or wid,
                 "install_dir": resolved_inst_dir,
                 "envs_dir": resolved_envs_dir,
@@ -7373,9 +7756,15 @@ class ManagementService:
         if not isinstance(worker_id, str) or not WORKER.fullmatch(worker_id):
             raise ManagementError("MANAGEMENT_WORKER_TELEMETRY_INVALID")
         with self.transaction() as cur:
-            cur.execute("SELECT worker_id FROM crawler.workers WHERE worker_id=%s", (worker_id,))
-            if not cur.fetchone():
+            cur.execute("""SELECT w.worker_id, w.status,
+                    coalesce(w.status='ACTIVE' AND p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false) AS online
+                FROM crawler.workers w LEFT JOIN crawler.worker_presence p USING(worker_id)
+                WHERE w.worker_id=%s""", (worker_id,))
+            w_meta = cur.fetchone()
+            if not w_meta:
                 raise ManagementError("MANAGEMENT_WORKER_NOT_FOUND", 404)
+            if str(w_meta.get("status") or "ACTIVE") != "ACTIVE" or worker_id in self._deleted_worker_ids():
+                raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, "目标节点已停用或已移除，无法采集实时监控")
             cur.execute("""SELECT recent.run_id, sr.data
                 FROM (
                     SELECT r.run_id, r.active_attempt_id, r.created_at
@@ -7459,6 +7848,13 @@ class ManagementService:
             rx_v = float(pm.get("net_rx_kbps", prev_tel["net_rx_kbps"] if prev_tel else 418.5))
             tx_v = float(pm.get("net_tx_kbps", prev_tel["net_tx_kbps"] if prev_tel else 146.2))
         elif prev_tel:
+            hb_ok_tel = False
+            try:
+                hb_ok_tel, _, _ = self._portable_heartbeat_info(self._latest_entity_map("node"), worker_id)
+            except Exception:
+                hb_ok_tel = False
+            if not w_meta.get("online") and not hb_ok_tel:
+                raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, "目标节点当前离线，无法采集实时监控数据")
             cpu_v = float(prev_tel["cpu_percent"])
             mem_u = int(prev_tel["mem_used_mb"])
             mem_t = int(prev_tel["mem_total_mb"])
@@ -7467,10 +7863,8 @@ class ManagementService:
             rx_v = float(prev_tel["net_rx_kbps"])
             tx_v = float(prev_tel["net_tx_kbps"])
             linked_run_id = str(prev_tel["run_id"]) if prev_tel.get("run_id") else None
-        elif os_name == "windows":
-            cpu_v, mem_u, mem_t, disk_u, disk_t, rx_v, tx_v = 16.8, 6420, 16384, 68.4, 250.0, 542.6, 184.3
         else:
-            cpu_v, mem_u, mem_t, disk_u, disk_t, rx_v, tx_v = 12.4, 3890, 15880, 38.2, 160.0, 418.5, 146.2
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, "目标节点当前离线且无实时监控数据")
         return self.report_worker_telemetry(
             actor, worker_id, os_name, cpu_v, mem_u, mem_t,
             disk_u, disk_t, rx_v, tx_v, key, run_id=linked_run_id,
@@ -7539,117 +7933,147 @@ class ManagementService:
             if not isinstance(q, str) or len(q) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in q):
                 raise ManagementError("MANAGEMENT_AUDIT_LIST_INVALID")
             clean_q = q.strip().lower() or None
+        branch_specs: list[tuple[str, str]] = [
+            (
+                "CORE",
+                "SELECT occurred_at, 'CORE'::text AS module, actor_kind, actor_id, "
+                "action, outcome, worker_id, "
+                "coalesce(run_id::text, dispatch_id::text, worker_id, '-') AS resource_id "
+                "FROM crawler.audit_events WHERE action <> 'worker.identity.snapshot_refreshed'",
+            ),
+            (
+                "RUNS",
+                "SELECT occurred_at, 'RUNS'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "run_id::text AS resource_id FROM crawler.management_audit",
+            ),
+            (
+                "SCHEDULES",
+                "SELECT occurred_at, 'SCHEDULES'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "schedule_id AS resource_id FROM crawler.schedule_audit",
+            ),
+            (
+                "ENVIRONMENTS",
+                "SELECT occurred_at, 'ENVIRONMENTS'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, worker_id, "
+                "profile_id AS resource_id FROM crawler.environment_audit",
+            ),
+            (
+                "ALERTS",
+                "SELECT occurred_at, 'ALERTS'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "coalesce(rule_id, alert_id::text, '-') AS resource_id FROM crawler.alert_audit",
+            ),
+            (
+                "GOVERNANCE",
+                "SELECT occurred_at, 'GOVERNANCE'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "resource_id FROM crawler.platform_governance_audit",
+            ),
+            (
+                "SETTINGS",
+                "SELECT occurred_at, 'SETTINGS'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "resource_id FROM crawler.system_settings_audit",
+            ),
+            (
+                "OPERATIONS",
+                "SELECT occurred_at, 'OPERATIONS'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "resource_id FROM crawler.operations_hub_audit",
+            ),
+            (
+                "AUTOMATION",
+                "SELECT occurred_at, 'AUTOMATION'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "resource_id FROM crawler.automation_workflow_audit",
+            ),
+            (
+                "ENVIRONMENTS",
+                "SELECT provisioned_at AS occurred_at, 'ENVIRONMENTS'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "('runtime.provision.' || lower(provision_kind)) AS action, "
+                "'accepted'::text AS outcome, worker_id, profile_id AS resource_id "
+                "FROM crawler.runtime_provision_runs",
+            ),
+            (
+                "GOVERNANCE",
+                "SELECT rotated_at AS occurred_at, 'GOVERNANCE'::text AS module, 'operator'::text AS actor_kind, actor_id, "
+                "'credential.rotated'::text AS action, 'accepted'::text AS outcome, "
+                "NULL::text AS worker_id, (subject_actor_id || ':' || tenant_scope) AS resource_id "
+                "FROM crawler.credential_rotations",
+            ),
+            (
+                "GOVERNANCE",
+                "SELECT processed_at AS occurred_at, 'GOVERNANCE'::text AS module, "
+                "'operator'::text AS actor_kind, actor_id, "
+                "('notification.retry.' || lower(gateway_status)) AS action, "
+                "'accepted'::text AS outcome, NULL::text AS worker_id, channel_id AS resource_id "
+                "FROM crawler.notification_retry_jobs",
+            ),
+            (
+                "ENVIRONMENTS",
+                "SELECT occurred_at, 'ENVIRONMENTS'::text AS module, "
+                "'operator'::text AS actor_kind, actor_id, "
+                "action, 'accepted'::text AS outcome, worker_id, "
+                "coalesce(option_id::text, report_id::text, worker_id) AS resource_id "
+                "FROM crawler.runtime_install_audit",
+            ),
+            (
+                "ENVIRONMENTS",
+                "SELECT executed_at AS occurred_at, 'ENVIRONMENTS'::text AS module, "
+                "'operator'::text AS actor_kind, actor_id, "
+                "('runtime.env.' || lower(action_kind)) AS action, "
+                "'accepted'::text AS outcome, worker_id, "
+                "(env_name || '@' || target_env_path) AS resource_id "
+                "FROM crawler.runtime_env_lifecycle_runs",
+            ),
+            (
+                "AUTOMATION",
+                "SELECT configured_at AS occurred_at, 'AUTOMATION'::text AS module, "
+                "'operator'::text AS actor_kind, actor_id, "
+                "(CASE WHEN enabled THEN 'unattended.patrol.enabled' ELSE 'unattended.patrol.disabled' END) AS action, "
+                "'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "('interval=' || interval_seconds::text || 's') AS resource_id "
+                "FROM crawler.unattended_patrol_configs",
+            ),
+            (
+                "AUTOMATION",
+                "SELECT patrolled_at AS occurred_at, 'AUTOMATION'::text AS module, "
+                "'operator'::text AS actor_kind, actor_id, "
+                "('unattended.patrol.' || lower(trigger_mode)) AS action, "
+                "'accepted'::text AS outcome, NULL::text AS worker_id, "
+                "('due=' || due_triggered_count::text || ',wf=' || workflows_advanced_count::text || ',al=' || alerts_evaluated_count::text) AS resource_id "
+                "FROM crawler.unattended_patrol_runs",
+            ),
+        ]
+        selected_branches = [sql for bmod, sql in branch_specs if mod == "ALL" or bmod == mod]
+        like_pat = (
+            "%" + clean_q.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+            if clean_q else None
+        )
+        per_branch_limit = max(limit, 100)
+        sql_parts: list[str] = []
+        sql_params: list = []
+        for b_sql in selected_branches:
+            conds: list[str] = []
+            if actor_id is not None:
+                conds.append("b.actor_id = %s")
+                sql_params.append(actor_id)
+            if like_pat is not None:
+                conds.append(
+                    "lower(coalesce(b.module,'') || ' ' || coalesce(b.actor_id,'') || ' ' || "
+                    "coalesce(b.action,'') || ' ' || coalesce(b.worker_id,'') || ' ' || coalesce(b.resource_id,'')) "
+                    "LIKE %s ESCAPE '!'"
+                )
+                sql_params.append(like_pat)
+            where_sql = (" WHERE " + " AND ".join(conds)) if conds else ""
+            sql_parts.append(f"(SELECT * FROM ({b_sql}) b{where_sql} ORDER BY occurred_at DESC LIMIT %s)")
+            sql_params.append(per_branch_limit)
+        full_sql = "SELECT * FROM (" + " UNION ALL ".join(sql_parts) + ") u ORDER BY occurred_at DESC LIMIT %s"
+        sql_params.append(limit)
         with self.transaction() as cur:
-            cur.execute("""
-                SELECT * FROM (
-                    (SELECT occurred_at, 'CORE'::text AS module, actor_kind, actor_id,
-                           action, outcome, worker_id,
-                           coalesce(run_id::text, dispatch_id::text, worker_id, '-') AS resource_id
-                    FROM crawler.audit_events
-                    WHERE action <> 'worker.identity.snapshot_refreshed'
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'RUNS'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, NULL::text AS worker_id,
-                           run_id::text AS resource_id
-                    FROM crawler.management_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'SCHEDULES'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, NULL::text AS worker_id,
-                           schedule_id AS resource_id
-                    FROM crawler.schedule_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'ENVIRONMENTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, worker_id,
-                           profile_id AS resource_id
-                    FROM crawler.environment_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'ALERTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, NULL::text AS worker_id,
-                           coalesce(rule_id, alert_id::text, '-') AS resource_id
-                    FROM crawler.alert_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'GOVERNANCE'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, NULL::text AS worker_id,
-                           resource_id
-                    FROM crawler.platform_governance_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'SETTINGS'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, NULL::text AS worker_id,
-                           resource_id
-                    FROM crawler.system_settings_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'OPERATIONS'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, NULL::text AS worker_id,
-                           resource_id
-                    FROM crawler.operations_hub_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'AUTOMATION'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, NULL::text AS worker_id,
-                           resource_id
-                    FROM crawler.automation_workflow_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT provisioned_at, 'ENVIRONMENTS'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           ('runtime.provision.' || lower(provision_kind)) AS action,
-                           'accepted'::text AS outcome, worker_id, profile_id AS resource_id
-                    FROM crawler.runtime_provision_runs
-                    ORDER BY provisioned_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT rotated_at, 'GOVERNANCE'::text AS module, 'operator'::text AS actor_kind, actor_id,
-                           'credential.rotated'::text AS action, 'accepted'::text AS outcome,
-                           NULL::text AS worker_id, (subject_actor_id || ':' || tenant_scope) AS resource_id
-                    FROM crawler.credential_rotations
-                    ORDER BY rotated_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT processed_at, 'GOVERNANCE'::text AS module,
-                           'operator'::text AS actor_kind, actor_id,
-                           ('notification.retry.' || lower(gateway_status)) AS action,
-                           'accepted'::text AS outcome, NULL::text AS worker_id, channel_id AS resource_id
-                    FROM crawler.notification_retry_jobs
-                    ORDER BY processed_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT occurred_at, 'ENVIRONMENTS'::text AS module,
-                           'operator'::text AS actor_kind, actor_id,
-                           action, 'accepted'::text AS outcome, worker_id,
-                           coalesce(option_id::text, report_id::text, worker_id) AS resource_id
-                    FROM crawler.runtime_install_audit
-                    ORDER BY occurred_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT executed_at, 'ENVIRONMENTS'::text AS module,
-                           'operator'::text AS actor_kind, actor_id,
-                           ('runtime.env.' || lower(action_kind)) AS action,
-                           'accepted'::text AS outcome, worker_id,
-                           (env_name || '@' || target_env_path) AS resource_id
-                    FROM crawler.runtime_env_lifecycle_runs
-                    ORDER BY executed_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT configured_at, 'AUTOMATION'::text AS module,
-                           'operator'::text AS actor_kind, actor_id,
-                           (CASE WHEN enabled THEN 'unattended.patrol.enabled' ELSE 'unattended.patrol.disabled' END) AS action,
-                           'accepted'::text AS outcome, NULL::text AS worker_id,
-                           ('interval=' || interval_seconds::text || 's') AS resource_id
-                    FROM crawler.unattended_patrol_configs
-                    ORDER BY configured_at DESC LIMIT 400)
-                    UNION ALL
-                    (SELECT patrolled_at, 'AUTOMATION'::text AS module,
-                           'operator'::text AS actor_kind, actor_id,
-                           ('unattended.patrol.' || lower(trigger_mode)) AS action,
-                           'accepted'::text AS outcome, NULL::text AS worker_id,
-                           ('due=' || due_triggered_count::text || ',wf=' || workflows_advanced_count::text || ',al=' || alerts_evaluated_count::text) AS resource_id
-                    FROM crawler.unattended_patrol_runs
-                    ORDER BY patrolled_at DESC LIMIT 400)
-                ) u
-                ORDER BY occurred_at DESC
-                LIMIT 400
-            """)
+            cur.execute(full_sql, tuple(sql_params))
             all_rows = [dict(r) for r in cur.fetchall()]
         filtered = []
         for row in all_rows:
@@ -8758,6 +9182,7 @@ class ManagementService:
         base_archive_sha256: str | None = None,
         deleted_paths: list[str] | None = None,
         max_edits: int = 32,
+        auto_deploy: bool = True,
         note: str, key: str,
     ):
         import io
@@ -8895,7 +9320,7 @@ class ManagementService:
             published_at = cur.fetchone()["published_at"]
         deployed_workers = 0
         deployed_worker_ids: set[str] = set()
-        if self.deployments is not None:
+        if auto_deploy and self.deployments is not None:
             for w in self.list_workers():
                 if w.get("online"):
                     try:
@@ -8911,7 +9336,7 @@ class ManagementService:
         try:
             synced_tasks = self._auto_sync_project_tasks_version(
                 actor, project_id, str(ver_res.get("project_version_id") or ""), new_sha, key,
-                deployed_worker_ids=deployed_worker_ids if self.deployments is not None else None,
+                deployed_worker_ids=(deployed_worker_ids if (auto_deploy and self.deployments is not None) else None),
             )
         except Exception:
             synced_tasks = 0
@@ -10985,7 +11410,7 @@ if __name__ == "__main__":
                 raise ManagementError("MANAGEMENT_USER_NOT_FOUND", 404)
             _, cand_dk = self._hash_user_password(current_password if len(current_password) >= 6 else ("invalid-" + current_password), latest["password_salt_hex"])
             if len(current_password) < 6 or not hmac.compare_digest(cand_dk, latest["password_pbkdf2_sha256"]):
-                raise ManagementError("MANAGEMENT_CURRENT_PASSWORD_INCORRECT", 401)
+                raise ManagementError("MANAGEMENT_CURRENT_PASSWORD_INCORRECT", 400)
             paths_j = json.dumps(latest["allowed_paths"] if isinstance(latest["allowed_paths"], list) else json.loads(latest["allowed_paths"]))
             projs_j = json.dumps(latest["allowed_projects"] if isinstance(latest["allowed_projects"], list) else json.loads(latest["allowed_projects"]))
             envs_j = json.dumps(latest["allowed_environments"] if isinstance(latest["allowed_environments"], list) else json.loads(latest["allowed_environments"]))
@@ -11043,11 +11468,21 @@ if __name__ == "__main__":
         clean_desc = (description or "").strip()[:256]
         auto_secret = bool(is_secret) or any(tok in clean_name for tok in ("SECRET", "PASSWORD", "TOKEN", "KEY", "PASS"))
         key_hash = digest(key.encode())
-        req_hash = digest(json.dumps({
-            "op": "upsert-env", "name": clean_name, "val_sha": digest(var_value.encode("utf-8")),
-            "secret": auto_secret, "desc": clean_desc,
-        }, sort_keys=True).encode("utf-8"))
         with self.transaction() as cur:
+            cur.execute("""SELECT var_value, is_secret, action
+                FROM crawler.platform_env_var_revisions
+                WHERE var_name=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (clean_name,))
+            prev_var = cur.fetchone()
+            eff_value = var_value
+            if (prev_var and prev_var.get("action") == "UPSERT"
+                    and (prev_var.get("is_secret") or auto_secret)
+                    and var_value in ("", "••••••••")):
+                eff_value = str(prev_var.get("var_value") or "")
+                auto_secret = True
+            req_hash = digest(json.dumps({
+                "op": "upsert-env", "name": clean_name, "val_sha": digest(eff_value.encode("utf-8")),
+                "secret": auto_secret, "desc": clean_desc,
+            }, sort_keys=True).encode("utf-8"))
             cur.execute("""SELECT revision_id, var_name, var_value, is_secret, description, action, actor_id, recorded_at, request_sha256
                 FROM crawler.platform_env_var_revisions
                 WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
@@ -11061,8 +11496,9 @@ if __name__ == "__main__":
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s,'UPSERT',%s,%s,%s)
                 RETURNING revision_id, var_name, var_value, is_secret, description, action, actor_id, recorded_at""",
-                (uuid4(), clean_name, var_value, auto_secret, clean_desc, actor, key_hash, req_hash))
+                (uuid4(), clean_name, eff_value, auto_secret, clean_desc, actor, key_hash, req_hash))
             saved = cur.fetchone()
+            self._record_settings_audit_safe(cur, actor, "env_var.upserted", clean_name)
         return self._format_env_var(saved)
 
     def delete_global_env_var(self, actor: str, var_name: str, *, key: str) -> dict:
@@ -11093,6 +11529,7 @@ if __name__ == "__main__":
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,'',false,'','DELETE',%s,%s,%s)""",
                 (uuid4(), clean_name, actor, key_hash, req_hash))
+            self._record_settings_audit_safe(cur, actor, "env_var.deleted", clean_name)
         return {"name": clean_name, "deleted": True}
 
     # ------------------------------------------------------------------
@@ -11208,7 +11645,9 @@ if __name__ == "__main__":
                 found = []
         return found
 
-    def _probe_live_pip_packages(self, profile_id: str, rt: dict, *, node_ent_map: dict | None = None) -> list[dict]:
+    def _probe_live_pip_packages(
+        self, profile_id: str, rt: dict, *, node_ent_map: dict | None = None, cold_swr: bool | None = None,
+    ) -> list[dict]:
         now_ts = time.monotonic()
         cache_key = "pip:" + profile_id
         cached = self._cache_get("_live_pkg_cache", cache_key)
@@ -11216,6 +11655,11 @@ if __name__ == "__main__":
             if (now_ts - cached[0]) >= 180.0:
                 self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_pip_probe(rt))
             return list(cached[1])
+        use_cold_swr = bool(getattr(_LIVE_PKG_COLD_SWR, "enabled", False)) if cold_swr is None else bool(cold_swr)
+        wid = str(rt.get("worker_id") or "")
+        if use_cold_swr and self._is_local_master_worker(wid):
+            self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_pip_probe(rt))
+            return []
         found = self._run_live_pip_probe(rt, node_ent_map=node_ent_map)
         self._cache_set("_live_pkg_cache", cache_key, (now_ts, found), self._LIVE_PKG_CACHE_MAX)
         return list(found)
@@ -11254,7 +11698,7 @@ if __name__ == "__main__":
                     found = []
         return found
 
-    def _probe_live_npm_packages(self, profile_id: str, rt: dict) -> list[dict]:
+    def _probe_live_npm_packages(self, profile_id: str, rt: dict, *, cold_swr: bool | None = None) -> list[dict]:
         now_ts = time.monotonic()
         cache_key = "npm:" + profile_id
         cached = self._cache_get("_live_pkg_cache", cache_key)
@@ -11262,6 +11706,11 @@ if __name__ == "__main__":
             if (now_ts - cached[0]) >= 180.0:
                 self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_npm_probe(rt))
             return list(cached[1])
+        use_cold_swr = bool(getattr(_LIVE_PKG_COLD_SWR, "enabled", False)) if cold_swr is None else bool(cold_swr)
+        wid = str(rt.get("worker_id") or "")
+        if use_cold_swr and self._is_local_master_worker(wid):
+            self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_npm_probe(rt))
+            return []
         found = self._run_live_npm_probe(rt)
         self._cache_set("_live_pkg_cache", cache_key, (now_ts, found), self._LIVE_PKG_CACHE_MAX)
         return list(found)
@@ -11282,13 +11731,19 @@ if __name__ == "__main__":
                 WHERE profile_id=%s
                 ORDER BY package_name, recorded_at DESC, revision_id DESC""", (profile_id,))
             rev_rows = [dict(r) for r in cur.fetchall()]
+        def _pep503_key(name: str) -> str:
+            return re.sub(r"[-_.]+", "-", str(name or "").strip().lower())
+
         pkg_map: dict[str, dict] = {
             "pip": {"name": "pip", "version": "24.2", "source": "builtin", "status": "INSTALLED", "sync_run_id": None, "updated_by": "system", "updated_at": rt.get("created_at")},
             "setuptools": {"name": "setuptools", "version": "75.1.0", "source": "builtin", "status": "INSTALLED", "sync_run_id": None, "updated_by": "system", "updated_at": rt.get("created_at")},
             "wheel": {"name": "wheel", "version": "0.44.0", "source": "builtin", "status": "INSTALLED", "sync_run_id": None, "updated_by": "system", "updated_at": rt.get("created_at")},
         }
+        live_by_key: dict[str, dict] = {}
         for lp in self._probe_live_pip_packages(profile_id, rt):
-            pkg_map[lp["name"].lower()] = lp
+            lk = _pep503_key(lp["name"])
+            live_by_key[lk] = lp
+            pkg_map[lk] = lp
         for pr in prov_rows:
             for raw_line in str(pr.get("lock_spec") or "").splitlines():
                 line = raw_line.strip()
@@ -11296,19 +11751,28 @@ if __name__ == "__main__":
                     pn, pv = line.split("==", 1)
                     pn, pv = pn.strip(), pv.strip()
                     if pn and pv:
-                        pkg_map[pn.lower()] = {
-                            "name": pn, "version": pv, "source": "venv_sync",
-                            "status": "SYNCED", "sync_run_id": str(pr["run_id"]) if pr.get("run_id") else None,
-                            "updated_by": "provision", "updated_at": pr.get("provisioned_at"),
-                        }
+                        pk = _pep503_key(pn)
+                        if pk not in live_by_key:
+                            pkg_map[pk] = {
+                                "name": pn, "version": pv, "source": "venv_sync",
+                                "status": "SYNCED", "sync_run_id": str(pr["run_id"]) if pr.get("run_id") else None,
+                                "updated_by": "provision", "updated_at": pr.get("provisioned_at"),
+                            }
         for rv in rev_rows:
-            key_lower = rv["package_name"].lower()
+            key_norm = _pep503_key(rv["package_name"])
             if rv["action"] == "UNINSTALL":
-                pkg_map.pop(key_lower, None)
+                pkg_map.pop(key_norm, None)
             else:
-                pkg_map[key_lower] = {
-                    "name": rv["package_name"],
-                    "version": rv["version_spec"],
+                live_hit = live_by_key.get(key_norm)
+                rv_ver = str(rv.get("version_spec") or "").strip()
+                eff_ver = (
+                    live_hit["version"]
+                    if (live_hit and (rv_ver.lower() in {"", "latest", "installed", "unknown"} or live_hit.get("version") not in {"", "unknown", "installed"}))
+                    else rv_ver
+                )
+                pkg_map[key_norm] = {
+                    "name": live_hit["name"] if live_hit else rv["package_name"],
+                    "version": eff_ver or "latest",
                     "source": "pip",
                     "status": "SYNCED" if rv.get("sync_run_id") else "INSTALLED",
                     "sync_run_id": str(rv["sync_run_id"]) if rv.get("sync_run_id") else None,
@@ -11451,8 +11915,14 @@ if __name__ == "__main__":
         mirror = self._default_mirror_url("pypi")
         if mirror:
             pip_argv.extend(["-i", mirror])
+            if mirror.lower().startswith("http://"):
+                m_host = (urllib.parse.urlparse(mirror).hostname or "").strip()
+                if m_host:
+                    pip_argv.extend(["--trusted-host", m_host])
         pip_argv.extend([sp for _, _, _, sp in parsed])
         exec_res = self._exec_runtime_package_op(actor, rt, "pip", pip_argv, key=key)
+        if not exec_res["executed"] and not self._is_local_master_worker(str(rt.get("worker_id") or "")) and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线或未响应，无法执行 pip install")
         if exec_res["executed"] and exec_res["exit_code"] != 0:
             raise ManagementError(
                 "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -11505,6 +11975,8 @@ if __name__ == "__main__":
                 return {"profile_id": profile_id, "package_name": clean_pkg, "deleted": True}
             rt = self._fetch_runtime(cur, profile_id)
         exec_res = self._exec_runtime_package_op(actor, rt, "pip", ["pip", "uninstall", "-y", clean_pkg], key=key)
+        if not exec_res["executed"] and not self._is_local_master_worker(str(rt.get("worker_id") or "")) and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线或未响应，无法执行 pip uninstall")
         if exec_res["executed"] and exec_res["exit_code"] != 0:
             raise ManagementError(
                 "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -11601,6 +12073,9 @@ if __name__ == "__main__":
             raise ManagementError("MANAGEMENT_MIRROR_INVALID")
         if not clean_url.startswith(("https://", "http://")) or len(clean_url) > 512 or any(c.isspace() for c in clean_url):
             raise ManagementError("MANAGEMENT_MIRROR_INVALID")
+        parsed_m = urllib.parse.urlparse(clean_url)
+        if not (parsed_m.hostname or "").strip():
+            raise ManagementError("MANAGEMENT_MIRROR_INVALID")
         key_hash = digest(key.encode())
         req_hash = digest(json.dumps({
             "eco": clean_eco, "key": clean_key, "url": clean_url, "desc": clean_desc, "def": bool(is_default),
@@ -11684,15 +12159,18 @@ if __name__ == "__main__":
                 "name": "npm", "version": "10.8.2", "source": "builtin",
                 "status": "INSTALLED", "sync_run_id": None, "updated_by": "system", "updated_at": rt.get("created_at"),
             }
+        live_npm_by_key: dict[str, dict] = {}
         for ln in self._probe_live_npm_packages(profile_id, rt):
-            pkg_map[ln["name"].lower()] = ln
+            lk = ln["name"].lower()
+            live_npm_by_key[lk] = ln
+            pkg_map[lk] = ln
         for pr in prov_rows:
             for raw_line in str(pr.get("lock_spec") or "").splitlines():
                 line = raw_line.strip()
                 at_pos = line.rfind("@")
                 if at_pos > 0:
                     pn, pv = line[:at_pos].strip(), line[at_pos + 1:].strip()
-                    if pn and pv:
+                    if pn and pv and pn.lower() not in live_npm_by_key:
                         pkg_map[pn.lower()] = {
                             "name": pn, "version": pv, "source": "npm_ci",
                             "status": "SYNCED", "sync_run_id": str(pr["run_id"]) if pr.get("run_id") else None,
@@ -11703,9 +12181,16 @@ if __name__ == "__main__":
             if rv["action"] == "UNINSTALL":
                 pkg_map.pop(k_low, None)
             else:
+                live_hit = live_npm_by_key.get(k_low)
+                rv_ver = str(rv.get("version_spec") or "").strip()
+                eff_ver = (
+                    live_hit["version"]
+                    if (live_hit and (rv_ver.lower() in {"", "latest", "installed", "unknown"} or live_hit.get("version") not in {"", "unknown", "installed"}))
+                    else rv_ver
+                )
                 pkg_map[k_low] = {
-                    "name": rv["package_name"],
-                    "version": rv["version_spec"],
+                    "name": live_hit["name"] if live_hit else rv["package_name"],
+                    "version": eff_ver or "latest",
                     "source": "npm",
                     "status": "SYNCED" if rv.get("sync_run_id") else "INSTALLED",
                     "sync_run_id": str(rv["sync_run_id"]) if rv.get("sync_run_id") else None,
@@ -11763,6 +12248,8 @@ if __name__ == "__main__":
             npm_argv.append(f"--registry={npm_mirror}")
         npm_argv.extend([f"{pn}@{pv}" if pv and pv != "latest" else pn for pn, pv, _ in parsed])
         exec_res = self._exec_runtime_package_op(actor, rt, "npm", npm_argv, key=key)
+        if not exec_res["executed"] and not self._is_local_master_worker(str(rt.get("worker_id") or "")) and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线或未响应，无法执行 npm install")
         if exec_res["executed"] and exec_res["exit_code"] != 0:
             raise ManagementError(
                 "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -11814,6 +12301,8 @@ if __name__ == "__main__":
                 return {"profile_id": profile_id, "package_name": clean_pkg, "deleted": True}
             rt = self._fetch_runtime(cur, profile_id)
         exec_res = self._exec_runtime_package_op(actor, rt, "npm", ["npm", "uninstall", "-g", clean_pkg], key=key)
+        if not exec_res["executed"] and not self._is_local_master_worker(str(rt.get("worker_id") or "")) and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线或未响应，无法执行 npm uninstall")
         if exec_res["executed"] and exec_res["exit_code"] != 0:
             raise ManagementError(
                 "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -11991,9 +12480,14 @@ if __name__ == "__main__":
         if probe_jobs:
             def _run_probe(job: tuple[str, str, dict]):
                 kind, j_pid, j_rt = job
-                if kind == "pip":
-                    return kind, j_pid, self._probe_live_pip_packages(j_pid, j_rt, node_ent_map=node_ent_map)
-                return kind, j_pid, self._probe_live_npm_packages(j_pid, j_rt)
+                prev_swr = getattr(_LIVE_PKG_COLD_SWR, "enabled", False)
+                _LIVE_PKG_COLD_SWR.enabled = True
+                try:
+                    if kind == "pip":
+                        return kind, j_pid, self._probe_live_pip_packages(j_pid, j_rt, node_ent_map=node_ent_map)
+                    return kind, j_pid, self._probe_live_npm_packages(j_pid, j_rt)
+                finally:
+                    _LIVE_PKG_COLD_SWR.enabled = prev_swr
 
             if len(probe_jobs) == 1:
                 k0, p0, r0 = _run_probe(probe_jobs[0])
@@ -12122,11 +12616,13 @@ if __name__ == "__main__":
             "node_scans": node_scans,
         }
 
-    def _resolve_worker_dirs(self, worker_id: str) -> dict[str, str]:
-        is_win = _infer_os_from_hints(worker_id) == "windows"
+    def _resolve_worker_dirs(self, worker_id: str, *, is_win: bool | None = None) -> dict[str, str]:
+        eff_win = (_infer_os_from_hints(worker_id) == "windows") if is_win is None else bool(is_win)
         reported = {}
         try:
-            reported = (self._latest_entity_map("node").get(f"dirs:{worker_id}") or {}).get("payload") or {}
+            ent = self._latest_entity_map("node").get(f"dirs:{worker_id}")
+            if ent and ent.get("action") != "DELETE":
+                reported = ent.get("payload") or {}
         except Exception:
             reported = {}
         inst = str(reported.get("install_dir") or "").strip()
@@ -12134,13 +12630,14 @@ if __name__ == "__main__":
             for w in self.list_workers():
                 if w.get("worker_id") == worker_id and w.get("install_dir"):
                     cand = str(w["install_dir"]).strip()
-                    if not (is_win and cand.startswith("/")):
+                    if not (eff_win and cand.startswith("/")):
                         inst = cand
                     break
         if not inst:
-            inst = "C:/CrawlerWorker" if is_win else "/opt/crawler-worker"
+            inst = "C:/CrawlerWorker" if eff_win else "/opt/crawler-worker"
         inst_clean = inst.rstrip("/\\")
-        envs_dir = str(reported.get("envs_dir") or "").strip() or os.environ.get("SPIDERPRO_ENVS_DIR", "").strip() or f"{inst_clean}/envs"
+        master_envs = os.environ.get("SPIDERPRO_ENVS_DIR", "").strip() if self._is_local_master_worker(worker_id) else ""
+        envs_dir = str(reported.get("envs_dir") or "").strip() or master_envs or f"{inst_clean}/envs"
         projects_dir = str(reported.get("projects_dir") or "").strip() or f"{inst_clean}/projects"
         return {"install_dir": inst, "envs_dir": envs_dir, "projects_dir": projects_dir}
 
@@ -12170,7 +12667,19 @@ if __name__ == "__main__":
         if not 1 <= len(clean_workers) <= 16:
             raise ManagementError("MANAGEMENT_ENVIRONMENT_WORKERS_REQUIRED")
         existing_rts = {r["profile_id"]: r for r in self.list_environments(100, include_deleted=True).get("runtimes", [])}
+        deleted_rt_ids: set[str] = set()
+        try:
+            with self.transaction() as cur:
+                cur.execute("""SELECT DISTINCT ON (profile_id) profile_id, action
+                    FROM crawler.platform_env_admin_revisions
+                    ORDER BY profile_id, recorded_at DESC, revision_id DESC""")
+                deleted_rt_ids = {r["profile_id"] for r in cur.fetchall() if r["action"] == "DELETE"}
+        except Exception:
+            deleted_rt_ids = set()
         workers_info = {w["worker_id"]: w for w in self.list_workers()}
+        for wid in clean_workers:
+            if wid not in workers_info:
+                raise ManagementError("MANAGEMENT_WORKER_NOT_FOUND", 404, f"目标节点不存在或已移除: {wid}")
         worker_os_map: dict[str, str] = {}
         for rt_row in existing_rts.values():
             if rt_row.get("worker_id") and rt_row.get("os") in ("linux", "windows"):
@@ -12206,9 +12715,11 @@ if __name__ == "__main__":
             else:
                 candidate_pid = f"{clean_name}-{wid}"[:64]
                 pid = candidate_pid if SCHEDULE_ID.fullmatch(candidate_pid) else clean_name
+            if pid in deleted_rt_ids or (pid in existing_rts and existing_rts[pid].get("worker_id") != wid):
+                pid = f"{pid[:55]}-{uuid4().hex[:6]}"[:64]
             py_cfg = None
             if python_enabled:
-                w_dirs = self._resolve_worker_dirs(wid)
+                w_dirs = self._resolve_worker_dirs(wid, is_win=is_win)
                 envs_base = w_dirs["envs_dir"].rstrip("/\\")
                 default_py = (
                     envs_base.replace("/", "\\") + "\\" + pid + "\\Scripts\\python.exe"
@@ -12306,6 +12817,11 @@ if __name__ == "__main__":
                                 resolved_py_ver = str(rem_mk["python_version"])[:32]
                         else:
                             physical_provisioned = False
+                if physical_provisioned is False:
+                    raise ManagementError(
+                        "MANAGEMENT_ENVIRONMENT_PROVISION_FAILED", 409,
+                        f"节点 {wid} 虚拟环境创建失败，请确认节点在线且路径可写",
+                    )
                 self._unexclude_worker_runtime_path(actor, wid, resolved_py_path, key=f"{key[:84]}-unex-{idx}")
                 py_cfg = {
                     "version": resolved_py_ver,
@@ -12352,9 +12868,15 @@ if __name__ == "__main__":
                 except Exception:
                     pass
             if python_enabled and (pip_packages_spec or "").strip() and pid in {r["profile_id"] for r in self.list_environments(100).get("runtimes", [])}:
-                self.install_runtime_package(actor, pid, pip_packages_spec, key=f"{key[:92]}-pip-{idx}")
+                pip_chunks = self._chunk_package_spec(pip_packages_spec, max_lines=32, max_bytes=2048)
+                for c_idx, pip_chunk in enumerate(pip_chunks):
+                    c_key = f"{key[:92]}-pip-{idx}" if len(pip_chunks) == 1 else f"{key[:84]}-pip-{idx}-{c_idx}"
+                    self.install_runtime_package(actor, pid, pip_chunk, key=c_key[:128])
             if node_enabled and (npm_packages_spec or "").strip() and pid in {r["profile_id"] for r in self.list_environments(100).get("runtimes", [])}:
-                self.install_runtime_npm_package(actor, pid, npm_packages_spec, key=f"{key[:92]}-npm-{idx}")
+                npm_chunks = self._chunk_package_spec(npm_packages_spec, max_lines=32, max_bytes=2048)
+                for c_idx, npm_chunk in enumerate(npm_chunks):
+                    c_key = f"{key[:92]}-npm-{idx}" if len(npm_chunks) == 1 else f"{key[:84]}-npm-{idx}-{c_idx}"
+                    self.install_runtime_npm_package(actor, pid, npm_chunk, key=c_key[:128])
             created_profiles.append({
                 "profile_id": pid, "worker_id": wid, "os": os_name,
                 "status": rt_created.get("status", "ACTIVE"),
@@ -12380,6 +12902,28 @@ if __name__ == "__main__":
         flags = [cp["physical_provisioned"] for cp in created_profiles if cp.get("physical_provisioned") is not None]
         physical_all = False if False in flags else (True if flags else None)
         return {"created": created_profiles, "count": len(created_profiles), "physical_provisioned": physical_all}
+
+    @staticmethod
+    def _chunk_package_spec(spec: str, *, max_lines: int = 32, max_bytes: int = 2048) -> list[str]:
+        lines = [ln.strip() for ln in str(spec or "").replace("\r", "\n").split("\n") if ln.strip()]
+        if not lines:
+            return []
+        chunks: list[str] = []
+        cur: list[str] = []
+        cur_bytes = 0
+        for ln in lines:
+            ln_b = len(ln.encode("utf-8"))
+            sep_b = 1 if cur else 0
+            if cur and (len(cur) >= max_lines or (cur_bytes + sep_b + ln_b) > max_bytes):
+                chunks.append("\n".join(cur))
+                cur = [ln]
+                cur_bytes = ln_b
+            else:
+                cur.append(ln)
+                cur_bytes += sep_b + ln_b
+        if cur:
+            chunks.append("\n".join(cur))
+        return chunks
 
     def sync_environment_to_nodes(self, actor: str, source_profile_id: str, target_worker_ids: list[str], *, key: str) -> dict:
         if not isinstance(source_profile_id, str) or not SCHEDULE_ID.fullmatch(source_profile_id):
@@ -12491,6 +13035,24 @@ if __name__ == "__main__":
         if clean_mode in {"linux_bin", "docker"}:
             clean_os = "linux"
         db_deploy_mode = "windows_exe" if clean_mode == "windows_exe" else "docker"
+        key_hash = digest(key.encode())
+        req_hash = digest(json.dumps({"wid": clean_wid, "mode": clean_mode, "os": clean_os}, sort_keys=True).encode("utf-8"))
+        with self.transaction() as cur:
+            cur.execute("""SELECT worker_id, deploy_mode, os_family, host_hint, description, request_sha256
+                FROM crawler.platform_node_join_tokens
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            prev_jt = cur.fetchone()
+            if prev_jt:
+                if prev_jt["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return {
+                    "worker_id": prev_jt["worker_id"],
+                    "deploy_mode": clean_mode,
+                    "os_family": prev_jt["os_family"],
+                    "host_hint": prev_jt["host_hint"],
+                    "description": prev_jt["description"],
+                    "replayed": True,
+                }
         raw_token = "tpjoin_" + secrets.token_urlsafe(28)
         tok_sha = digest(raw_token.encode("ascii"))
         is_win_target = (clean_mode == "windows_exe")
@@ -12501,16 +13063,33 @@ if __name__ == "__main__":
         mtls_win = mtls_primary if resolved_os_fam == "windows" else _maybe_provision_worker_mtls_bundle(clean_wid, "windows", "amd64", 365, sign_cert=False)
         cert_sha = mtls_primary["certificate_sha256"] or digest(f"join-cert:{clean_wid}:{clean_mode}:{clean_os}".encode("utf-8"))
         existing_ob_id = ""
+        has_valid_cert = False
+        host_hint_matches = False
         with self.transaction() as cur:
             cur.execute(
-                "SELECT onboarding_id FROM crawler.worker_onboarding_records "
+                "SELECT onboarding_id, host_label FROM crawler.worker_onboarding_records "
                 "WHERE worker_id=%s AND certificate_sha256=%s ORDER BY onboarded_at DESC LIMIT 1",
                 (clean_wid, cert_sha),
             )
             ob_row = cur.fetchone()
             if ob_row:
                 existing_ob_id = str(ob_row["onboarding_id"])
-        if existing_ob_id:
+                host_hint_matches = (
+                    (str(ob_row.get("host_label") or "").strip() == clean_host)
+                    if "host_label" in ob_row else True
+                )
+                cur.execute(
+                    "SELECT COUNT(*) AS active_certs FROM crawler.worker_certificates WHERE worker_id=%s "
+                    "AND revoked_at IS NULL AND not_before<=clock_timestamp() AND not_after>clock_timestamp()",
+                    (clean_wid,),
+                )
+                cert_row = cur.fetchone()
+                has_valid_cert = (
+                    int(cert_row.get("active_certs") or 0) > 0
+                    if (isinstance(cert_row, dict) and "active_certs" in cert_row)
+                    else True
+                )
+        if existing_ob_id and has_valid_cert and host_hint_matches:
             onboard_id = existing_ob_id
             # Re-adding a previously deleted/disabled worker_id must re-activate crawler.workers.status='ACTIVE'
             # so neither _verify_worker_join_token (HTTP 401) nor Gateway mTLS (WORKER_DISABLED) blocks it.
@@ -12532,11 +13111,13 @@ if __name__ == "__main__":
             )
             onboard_id = onboard_res["onboarding_id"]
         try:
-            self.record_entity_lifecycle(actor, "node", clean_wid, "UPSERT", {"os": resolved_os_fam}, key=f"jt-nd:{key[:40]}"[:128])
+            self.record_entity_lifecycle(
+                actor, "node", clean_wid, "UPSERT",
+                {"os": resolved_os_fam, "deploy_mode": clean_mode},
+                key=f"jt-nd:{key[:40]}"[:128],
+            )
         except Exception:
             pass
-        key_hash = digest(key.encode())
-        req_hash = digest(json.dumps({"wid": clean_wid, "mode": clean_mode, "os": clean_os}, sort_keys=True).encode("utf-8"))
         with self.transaction() as cur:
             cur.execute("""INSERT INTO crawler.platform_node_join_tokens(
                     token_id, worker_id, deploy_mode, os_family, token_sha256,
@@ -13467,13 +14048,19 @@ if __name__ == "__main__":
         if clean_wid in self._deleted_worker_ids():
             raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
         with self.transaction() as cur:
-            cur.execute("""SELECT t.worker_id, t.deploy_mode, t.actor_id
+            cur.execute("""SELECT t.worker_id, t.deploy_mode, t.actor_id, t.created_at
                 FROM crawler.platform_node_join_tokens t
                 JOIN crawler.workers w ON w.worker_id = t.worker_id
                 WHERE t.token_sha256=%s AND t.worker_id=%s
                   AND w.status='ACTIVE'
                   AND t.expires_at > clock_timestamp()
-                LIMIT 1""", (tok_sha, clean_wid))
+                  AND t.created_at > COALESCE(
+                      (SELECT max(er.recorded_at)
+                       FROM crawler.platform_entity_revisions er
+                       WHERE er.entity_type='node' AND er.entity_id=%s AND er.action='DELETE'),
+                      to_timestamp(0)
+                  )
+                LIMIT 1""", (tok_sha, clean_wid, clean_wid))
             tok_row = cur.fetchone()
         if not tok_row:
             raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
@@ -13614,7 +14201,7 @@ if __name__ == "__main__":
         visible_pids = {r["profile_id"] for r in visible_rts}
         existing_pids = {r["profile_id"] for r in existing_rts}
         active_default_pid = default_pid
-        if python_path:
+        if python_path and not self._is_worker_path_excluded(clean_wid, python_path):
             norm_py = python_path.replace("\\", "/").strip().lower()
             w_vis_rts = [r for r in visible_rts if r.get("worker_id") == clean_wid]
             enabled_py_match = next(
@@ -13660,7 +14247,7 @@ if __name__ == "__main__":
                             visible_pids.add(target_pid)
                         except ManagementError:
                             pass
-        if node_path:
+        if node_path and not self._is_worker_path_excluded(clean_wid, node_path):
             norm_np = node_path.replace("\\", "/").strip()
             if os_name == "windows" and norm_np.lower().endswith(".exe"):
                 norm_np = norm_np[:-4] + ".exe"
@@ -13741,12 +14328,45 @@ if __name__ == "__main__":
         head_cmd = tokens[0].lower()
         if head_cmd not in {"pip", "python", "python3", "node", "npm", "env", "pwd", "whoami"}:
             raise ManagementError("MANAGEMENT_SHELL_COMMAND_FORBIDDEN")
+        key_hash = digest(key.encode())
+        req_hash = digest(f"shell:{profile_id}:{cmd_clean}".encode("utf-8"))
         with self.transaction() as cur:
+            cur.execute("""SELECT profile_id, worker_id, command_text, exit_code, output_text, request_sha256
+                FROM crawler.platform_env_shell_executions
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            prev_sh = cur.fetchone()
+            if prev_sh:
+                if prev_sh["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return {
+                    "profile_id": prev_sh["profile_id"],
+                    "worker_id": prev_sh["worker_id"],
+                    "command": prev_sh["command_text"],
+                    "workdir": clean_workdir,
+                    "exit_code": int(prev_sh["exit_code"]),
+                    "output": str(prev_sh["output_text"] or ""),
+                    "execution_mode": "replayed",
+                    "replayed": True,
+                }
             rt = self._fetch_runtime(cur, profile_id)
         wid = rt["worker_id"]
         pip_pkgs = self.list_runtime_packages(profile_id).get("packages", [])
         npm_pkgs = self.list_runtime_npm_packages(profile_id).get("packages", [])
         g_env = self._active_global_env_map()
+        mirror_env: dict[str, str] = {}
+        try:
+            pypi_m = self._default_mirror_url("pypi")
+            if pypi_m:
+                mirror_env["PIP_INDEX_URL"] = pypi_m
+                if pypi_m.lower().startswith("http://"):
+                    mh = (urllib.parse.urlparse(pypi_m).hostname or "").strip()
+                    if mh:
+                        mirror_env["PIP_TRUSTED_HOST"] = mh
+            npm_m = self._default_mirror_url("npm")
+            if npm_m:
+                mirror_env["NPM_CONFIG_REGISTRY"] = npm_m
+        except Exception:
+            pass
         secret_env_keys: set[str] = set()
         try:
             for ev_row in (self.list_global_env_vars().get("env_vars") or []):
@@ -13775,7 +14395,7 @@ if __name__ == "__main__":
                 argv = [real_bin, *tokens[1:]]
             else:
                 argv = tokens
-            sub_env = {**os.environ, **g_env}
+            sub_env = {**os.environ, **mirror_env, **g_env}
             sub_env.setdefault("PYTHONUTF8", "1")
             sub_env.setdefault("PYTHONIOENCODING", "utf-8")
             extra_dirs = [str(Path(p).parent) for p in (rt.get("python_path") or "", rt.get("node_path") or "") if p]
@@ -13794,10 +14414,9 @@ if __name__ == "__main__":
                     )
                     exit_code = int(proc.returncode)
                     out_txt = ((proc.stdout or "") + (proc.stderr or "")).strip()
-                    if out_txt or exit_code != 0 or head_cmd in {"pip", "npm"}:
-                        output_lines.append(out_txt)
-                        executed_realtime = True
-                        execution_mode = "local_realtime"
+                    output_lines.append(out_txt)
+                    executed_realtime = True
+                    execution_mode = "local_realtime"
                 except subprocess.TimeoutExpired:
                     exit_code = 124
                     output_lines.append(f"[TIMEOUT] 命令执行超时 ({eff_timeout}s)")
@@ -13814,6 +14433,7 @@ if __name__ == "__main__":
                     "node_path": rt.get("node_path") or "",
                     "workdir": clean_workdir,
                     "timeout_sec": eff_timeout,
+                    "env_vars": mirror_env,
                 },
             )
             if isinstance(remote_res, dict) and remote_res.get("executed"):
@@ -13830,6 +14450,16 @@ if __name__ == "__main__":
                         output_lines.append(remote_out)
                 elif remote_out:
                     output_lines.append(remote_out)
+            elif (
+                getattr(self, "projects", None) is not None
+                and getattr(self, "deployments", None) is not None
+                and head_cmd in {"pip", "npm"}
+                and len(tokens) > 1
+                and tokens[1].lower() in {"install", "uninstall", "remove", "upgrade"}
+            ):
+                raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {wid} 当前离线或未响应，无法执行远端环境命令")
+        if executed_realtime and head_cmd in {"pip", "npm"}:
+            self._cache_pop("_live_pkg_cache", ("npm:" if head_cmd == "npm" else "pip:") + profile_id)
         if not executed_realtime:
             if head_cmd == "pip":
                 output_lines.append("Package                  Version     Source")
@@ -13856,8 +14486,6 @@ if __name__ == "__main__":
             else:
                 output_lines.append(clean_workdir or f"{wid}:/opt/crawler-envs/{profile_id}")
         final_out = "\n".join(output_lines).strip()[:16000]
-        key_hash = digest(key.encode())
-        req_hash = digest(f"shell:{profile_id}:{cmd_clean}".encode("utf-8"))
         with self.transaction() as cur:
             cur.execute("""INSERT INTO crawler.platform_env_shell_executions(
                     exec_id, profile_id, worker_id, command_text, exit_code, output_text,
@@ -13925,20 +14553,32 @@ if __name__ == "__main__":
         if action == "OFFLINE_PKG":
             if not clean_fname or not clean_fname.endswith((".whl", ".tar.gz", ".tgz", ".zip")):
                 raise ManagementError("MANAGEMENT_OFFLINE_PACKAGE_INVALID")
-            if (offline_content_b64 or "").strip():
-                try:
-                    raw_bytes = base64.b64decode(offline_content_b64.strip().encode("ascii"), validate=True)
-                except Exception:
-                    raise ManagementError("MANAGEMENT_OFFLINE_PACKAGE_INVALID") from None
-                if not 1 <= len(raw_bytes) <= 25 * 1024 * 1024:
-                    raise ManagementError("MANAGEMENT_OFFLINE_PACKAGE_INVALID")
-                has_offline_bytes = True
-            else:
-                raw_bytes = clean_fname.encode("utf-8")
+            if not (offline_content_b64 or "").strip():
+                raise ManagementError("MANAGEMENT_OFFLINE_PACKAGE_INVALID", 400, "离线包内容不能为空")
+            try:
+                raw_bytes = base64.b64decode(offline_content_b64.strip().encode("ascii"), validate=True)
+            except Exception:
+                raise ManagementError("MANAGEMENT_OFFLINE_PACKAGE_INVALID") from None
+            if not 1 <= len(raw_bytes) <= 16 * 1024 * 1024:
+                raise ManagementError("MANAGEMENT_OFFLINE_PACKAGE_INVALID")
+            has_offline_bytes = True
             off_sha = digest(raw_bytes)
         key_hash = digest(key.encode())
         req_hash = digest(f"env-adm:{profile_id}:{action}:{clean_fname}:{clean_proxy}:{off_sha}".encode("utf-8"))
         with self.transaction() as cur:
+            cur.execute("""SELECT profile_id, action, offline_sha256, request_sha256
+                FROM crawler.platform_env_admin_revisions
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            prev_adm = cur.fetchone()
+            if prev_adm:
+                if prev_adm["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return {
+                    "profile_id": prev_adm["profile_id"],
+                    "action": prev_adm["action"],
+                    "offline_sha256": str(prev_adm.get("offline_sha256") or ""),
+                    "replayed": True,
+                }
             rt_target = self._fetch_runtime(cur, profile_id)
         if action == "DELETE":
             return self._execute_true_runtime_uninstall(
@@ -13953,10 +14593,20 @@ if __name__ == "__main__":
                 key=key,
             )
         if action == "OFFLINE_PKG":
-            stem = re.sub(r"(\.whl|\.tar.gz|\.tgz|\.zip)$", "", clean_fname)
-            parts = stem.split("-")
-            pkg_n = re.sub(r"[^A-Za-z0-9._-]", "-", parts[0])[:48] or "offline-pkg"
-            pkg_v = parts[1] if len(parts) > 1 and re.fullmatch(r"[0-9][A-Za-z0-9._+-]{0,31}", parts[1]) else "1.0.0"
+            stem = re.sub(r"(\.whl|\.tar\.gz|\.tgz|\.zip)$", "", clean_fname)
+            if clean_fname.endswith(".whl"):
+                parts = stem.split("-")
+                pkg_n = re.sub(r"[^A-Za-z0-9._-]", "-", parts[0])[:48] or "offline-pkg"
+                pkg_v = parts[1] if len(parts) > 1 and re.fullmatch(r"[0-9][A-Za-z0-9._+-]{0,31}", parts[1]) else "1.0.0"
+            else:
+                m_sd = re.match(r"^(.+?)-([0-9][A-Za-z0-9._+-]{0,31})$", stem)
+                if m_sd:
+                    pkg_n = re.sub(r"[^A-Za-z0-9._-]", "-", m_sd.group(1))[:48] or "offline-pkg"
+                    pkg_v = m_sd.group(2)
+                else:
+                    parts = stem.split("-")
+                    pkg_n = re.sub(r"[^A-Za-z0-9._-]", "-", parts[0])[:48] or "offline-pkg"
+                    pkg_v = "1.0.0"
             if has_offline_bytes:
                 wid_off = str(rt_target["worker_id"])
                 py_off = str(rt_target.get("python_path") or "").strip()
@@ -13984,6 +14634,10 @@ if __name__ == "__main__":
                                 pip_cmd = [real_py, "-m", "pip", "install", "--no-cache-dir"]
                                 if pypi_idx:
                                     pip_cmd.extend(["-i", pypi_idx])
+                                    if pypi_idx.lower().startswith("http://"):
+                                        mh = (urllib.parse.urlparse(pypi_idx).hostname or "").strip()
+                                        if mh:
+                                            pip_cmd.extend(["--trusted-host", mh])
                                 pip_cmd.append(str(pkg_fp))
                                 proc = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=off_env, timeout=180)
                         if proc.returncode != 0:
@@ -14010,7 +14664,9 @@ if __name__ == "__main__":
                         shell_payload={"offline_pkg": off_spec, "timeout_sec": 195},
                         extra_files=extra_f,
                     )
-                    if isinstance(rem_off, dict) and rem_off.get("executed") and int(rem_off.get("exit_code") or 0) != 0:
+                    if not isinstance(rem_off, dict) or not rem_off.get("executed"):
+                        raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {wid_off} 当前离线或未响应，离线包安装失败")
+                    if int(rem_off.get("exit_code") or 0) != 0:
                         raise ManagementError(
                             "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
                             detail=(str(rem_off.get("output") or "") or f"离线包安装退出码 {rem_off.get('exit_code')}")[-600:],
@@ -14037,11 +14693,6 @@ if __name__ == "__main__":
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (uuid4(), profile_id, action, clean_note, clean_proxy, clean_fname, off_sha, actor, key_hash, req_hash))
-        if action == "OFFLINE_PKG" and not has_offline_bytes:
-            if clean_fname.endswith(".tgz"):
-                self.install_runtime_npm_package(actor, profile_id, f"{pkg_n}@{pkg_v}", key=f"{key[:96]}-onpm")
-            else:
-                self.install_runtime_package(actor, profile_id, f"{pkg_n}=={pkg_v}", key=f"{key[:96]}-opip")
         return {"profile_id": profile_id, "action": action, "offline_sha256": off_sha}
 
     def test_mirror_speeds(self, ecosystem: str = "pypi") -> dict:
@@ -14192,14 +14843,39 @@ if __name__ == "__main__":
             stored_secret_ref = raw_secret_in[:128]
             resolved_git_secret = ""
         # Never persist raw plaintext tokens/passwords to PostgreSQL.
+        key_hash = digest(key.encode())
+        req_hash = digest(json.dumps({"pid": clean_pid, "repo": clean_repo, "br": clean_branch, "wd": clean_wdir, "sk": source_kind}, sort_keys=True).encode("utf-8"))
+        with self.transaction() as cur:
+            cur.execute("""SELECT project_id, source_kind, last_version_id, auth_secret, request_sha256
+                FROM crawler.platform_git_project_configs
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            prev_git = cur.fetchone()
+            if prev_git:
+                if prev_git["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                prev_vid = str(prev_git.get("last_version_id") or "")
+                prev_sha = prev_vid.split("@", 1)[1] if "@" in prev_vid else ""
+                return {
+                    "project_id": prev_git["project_id"],
+                    "source_kind": prev_git["source_kind"],
+                    "pull_mode": "replayed",
+                    "project_version_id": prev_vid,
+                    "archive_sha256": prev_sha,
+                    "deployed_workers": 0,
+                    "synced_tasks": 0,
+                    "auth_secret_stored": bool(prev_git.get("auth_secret")),
+                    "replayed": True,
+                }
         pulled_files: list[dict] = []
         pull_mode = "metadata"
         if source_kind == "git":
             with tempfile.TemporaryDirectory(prefix="tp-git-") as tmpd:
                 clone_url = clean_repo
-                if auth_username and resolved_git_secret and clone_url.startswith("https://"):
+                if resolved_git_secret and clone_url.startswith(("https://", "http://")):
                     from urllib.parse import quote
-                    clone_url = "https://" + quote(auth_username, safe="") + ":" + quote(resolved_git_secret, safe="") + "@" + clone_url[8:]
+                    scheme, rest_url = clone_url.split("://", 1)
+                    eff_user = (auth_username or "").strip() or "oauth2"
+                    clone_url = f"{scheme}://{quote(eff_user, safe='')}:{quote(resolved_git_secret, safe='')}@{rest_url}"
                 def _sanitize_git_err(msg: str) -> str:
                     clean_m = str(msg or "")
                     if resolved_git_secret:
@@ -14224,15 +14900,28 @@ if __name__ == "__main__":
                     ".py", ".js", ".mjs", ".cjs", ".ts", ".json", ".yaml", ".yml",
                     ".toml", ".ini", ".cfg", ".sql", ".csv", ".md", ".txt", ".sh", ".ps1",
                 )
-                for root_p, dirs, fnames in os.walk(tmpd):
-                    dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__" and d != "node_modules"]
+                tmp_root = Path(tmpd).resolve()
+                for root_p, dirs, fnames in os.walk(tmpd, followlinks=False):
+                    dirs[:] = [
+                        d for d in dirs
+                        if not d.startswith(".") and d != "__pycache__" and d != "node_modules"
+                        and not (Path(root_p) / d).is_symlink()
+                    ]
                     for fn in fnames:
                         if fn.startswith(".") or not fn.endswith(allowed_exts):
                             continue
                         full_p = Path(root_p) / fn
+                        if full_p.is_symlink():
+                            continue
+                        try:
+                            resolved_p = full_p.resolve(strict=True)
+                        except OSError:
+                            continue
+                        if tmp_root not in resolved_p.parents:
+                            continue
                         rel_p = full_p.relative_to(tmpd).as_posix()
-                        if full_p.stat().st_size <= 262144 and len(pulled_files) < 256:
-                            pulled_files.append({"path": rel_p, "content_text": full_p.read_text("utf-8", errors="ignore")})
+                        if resolved_p.stat().st_size <= 262144 and len(pulled_files) < 256:
+                            pulled_files.append({"path": rel_p, "content_text": resolved_p.read_text("utf-8", errors="ignore")})
             if not pulled_files:
                 raise ManagementError("MANAGEMENT_GIT_REPO_EMPTY", 400, detail=f"Git 仓库拉取成功，但未发现受支持的源码文件: {clean_repo} ({clean_branch})")
         published_ver_id = ""
@@ -14244,6 +14933,7 @@ if __name__ == "__main__":
                 pub = self.publish_project_version_from_edits(
                     actor, clean_pid, pulled_files,
                     max_edits=256,
+                    auto_deploy=auto_deploy,
                     note=f"Git 仓库同步 ({clean_branch})", key=f"{key[:96]}-gpub",
                 )
             except ManagementError as merr:
@@ -14264,8 +14954,6 @@ if __name__ == "__main__":
                     published_sha = existing_vers[0].get("archive_sha256", "")
             except Exception:
                 pass
-        key_hash = digest(key.encode())
-        req_hash = digest(json.dumps({"pid": clean_pid, "repo": clean_repo, "br": clean_branch, "wd": clean_wdir}, sort_keys=True).encode("utf-8"))
         with self.transaction() as cur:
             cur.execute("""INSERT INTO crawler.platform_git_project_configs(
                     revision_id, project_id, source_kind, repo_url, branch, workdir, description, tags_json,
@@ -14348,7 +15036,9 @@ if __name__ == "__main__":
             ent_key = f"{ir['worker_id']}:{ir['version_spec']}"
             pl = py_lifecycle.get(ent_key)
             if pl and pl["action"] == "DELETE":
-                continue
+                del_p = str((pl.get("payload") or {}).get("path") or "").strip()
+                if not del_p or self._norm_exec_key(ir["worker_id"], del_p) == self._norm_exec_key(ir["worker_id"], ir["executable_path"]):
+                    continue
             cand_pid = f"py-{ir['version_spec'].replace('.', '')}-{ir['worker_id']}"[:64]
             if cand_pid in deleted_rt_ids:
                 continue
@@ -14393,8 +15083,10 @@ if __name__ == "__main__":
             ver_str = rt.get("python_version") or "3.10"
             ent_key = f"{rt['worker_id']}:{ver_str}"
             pl = py_lifecycle.get(ent_key)
-            if pl and pl["action"] == "DELETE" and (not pl.get("payload") or not pl["payload"].get("path") or pl["payload"].get("path") == rt["python_path"]):
-                continue
+            if pl and pl["action"] == "DELETE":
+                del_p = str((pl.get("payload") or {}).get("path") or "").strip()
+                if not del_p or self._norm_exec_key(rt["worker_id"], del_p) == self._norm_exec_key(rt["worker_id"], rt["python_path"]):
+                    continue
             k = (rt["worker_id"], rt["python_path"])
             if k in seen:
                 continue
@@ -14422,6 +15114,14 @@ if __name__ == "__main__":
                 "protected": is_prot,
                 "protect_reason": prot_reason,
             })
+        seen_default_nodes: set[str] = set()
+        for it in reversed(items):
+            if it.get("is_default"):
+                wid_d = it["worker_id"]
+                if wid_d in seen_default_nodes:
+                    it["is_default"] = False
+                else:
+                    seen_default_nodes.add(wid_d)
         return {"python_versions": items}
 
     def add_managed_python_version(
@@ -14454,6 +15154,13 @@ if __name__ == "__main__":
         key_hash = digest(key.encode())
         req_hash = digest(f"pyver:{clean_wid}:{clean_ver}:{clean_path}".encode("utf-8"))
         with self.transaction() as cur:
+            cur.execute("""SELECT request_sha256 FROM crawler.platform_python_version_installs
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            prev_pv = cur.fetchone()
+            if prev_pv:
+                if prev_pv["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return self.list_managed_python_versions()
             cur.execute("""INSERT INTO crawler.platform_python_version_installs(
                     install_id, version_spec, worker_id, executable_path, is_default, status,
                     actor_id, idempotency_key_sha256, request_sha256
@@ -14524,6 +15231,19 @@ if __name__ == "__main__":
         key_hash = digest(key.encode())
         req_hash = digest(f"wf-hook:{workflow_id}:{action}".encode("utf-8"))
         with self.transaction() as cur:
+            cur.execute("""SELECT request_sha256 FROM crawler.platform_workflow_webhooks
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            prev_hook = cur.fetchone()
+            if prev_hook:
+                if prev_hook["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return {
+                    **self.get_workflow_webhook_info(workflow_id),
+                    "raw_token": "",
+                    "hook_url": "",
+                    "curl_command": "",
+                    "replayed": True,
+                }
             cur.execute("""INSERT INTO crawler.platform_workflow_webhooks(
                     hook_id, workflow_id, enabled, token_sha256, token_preview, action,
                     actor_id, idempotency_key_sha256, request_sha256
@@ -14558,24 +15278,43 @@ if __name__ == "__main__":
                 raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
             wf_id = row["workflow_id"]
             owner = row["actor_id"]
-            cur.execute("""SELECT enabled FROM crawler.platform_workflow_webhooks
+            cur.execute("""SELECT enabled, action, token_sha256 FROM crawler.platform_workflow_webhooks
                 WHERE workflow_id=%s AND action IN ('ROTATE','DISABLE')
                 ORDER BY recorded_at DESC, hook_id DESC LIMIT 1""", (wf_id,))
             latest = cur.fetchone()
-            if not latest or not latest["enabled"]:
+            if not latest or not latest.get("enabled"):
                 raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
+            if "action" in latest and latest.get("action") != "ROTATE":
+                raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
+            if "token_sha256" in latest and not hmac.compare_digest(str(latest.get("token_sha256") or ""), tok_sha):
+                raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
+            visual_wfs = []
+            try:
+                visual_wfs = self.list_taskpyro_workflows().get("workflows", [])
+            except Exception:
+                visual_wfs = []
+            matched_vis = next((w for w in visual_wfs if w.get("workflow_id") == wf_id), None)
+            if matched_vis is not None:
+                if matched_vis.get("published") is False:
+                    raise ManagementError("MANAGEMENT_WORKFLOW_NOT_PUBLISHED", 409)
+            else:
+                try:
+                    wf_ent = (self._latest_entity_map("workflow") or {}).get(wf_id)
+                except Exception:
+                    wf_ent = None
+                if wf_ent is not None and (
+                    wf_ent.get("action") in {"DELETE", "UNPUBLISH"}
+                    or (wf_ent.get("payload") or {}).get("published") is False
+                ):
+                    raise ManagementError("MANAGEMENT_WORKFLOW_NOT_PUBLISHED", 409)
             cur.execute("""INSERT INTO crawler.platform_workflow_webhooks(
                     hook_id, workflow_id, enabled, token_sha256, token_preview, action,
                     actor_id, idempotency_key_sha256, request_sha256
-                ) VALUES (%s,%s,true,%s,'triggered','TRIGGER',%s,%s,%s)""",
+                ) VALUES (%s,%s,true,%s,'triggered','TRIGGER',%s,%s,%s)
+                ON CONFLICT (actor_id, idempotency_key_sha256) DO NOTHING""",
                 (uuid4(), wf_id, digest(f"trig:{key}".encode("utf-8")), owner,
                  digest(f"whk-trig:{key}".encode("utf-8")), digest(json.dumps({"tr": trace_id, "in": node_inputs or {}}, sort_keys=True).encode("utf-8"))))
-        visual_wfs = []
-        try:
-            visual_wfs = self.list_taskpyro_workflows().get("workflows", [])
-        except Exception:
-            visual_wfs = []
-        if any(w.get("workflow_id") == wf_id for w in visual_wfs):
+        if matched_vis is not None:
             triggered = self.run_taskpyro_workflow_with_inputs(
                 owner, wf_id, node_inputs=node_inputs, trigger_source="WEBHOOK", key=f"whk-{key[:100]}",
             )
@@ -14637,7 +15376,7 @@ if __name__ == "__main__":
                 else:
                     uncached_ids.append(rid)
             if uncached_ids:
-                cur.execute("""SELECT run_id::text AS rid, SUM(octet_length(data))::bigint AS total_bytes
+                cur.execute("""SELECT run_id::text AS rid, SUM(pg_column_size(data))::bigint AS total_bytes
                     FROM crawler.stream_records WHERE run_id = ANY(%s::uuid[]) GROUP BY run_id""", (uncached_ids,))
                 fetched_map = {br["rid"]: int(br["total_bytes"] or 0) for br in cur.fetchall()}
                 max_rb = int(getattr(self, "_run_log_bytes_cache_max", 512) or 512)
@@ -14860,6 +15599,11 @@ if __name__ == "__main__":
                 },
                 key=f"aicust:{key[:96]}"[:128],
             )
+            try:
+                with self.transaction() as cur:
+                    self._record_settings_audit_safe(cur, actor, f"ai.provider.{action.lower()}", "custom")
+            except Exception:
+                pass
             return self.get_ai_and_bot_settings()
         key_hash = digest(key.encode())
         req_hash = digest(f"ai-cfg:{provider}:{model_name}:{action}".encode("utf-8"))
@@ -14876,6 +15620,7 @@ if __name__ == "__main__":
                 ) VALUES (%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)""",
                 (uuid4(), provider, (model_name or "deepseek-chat")[:128], clean_url,
                  eff_ak, bool(thinking_mode), action, actor, key_hash, req_hash))
+            self._record_settings_audit_safe(cur, actor, f"ai.provider.{action.lower()}", provider)
         return self.get_ai_and_bot_settings()
 
     def save_bot_platform_config(
@@ -14889,29 +15634,34 @@ if __name__ == "__main__":
         req_hash = digest(f"bot-cfg:{platform}:{enabled}:{app_id}".encode("utf-8"))
         with self.transaction() as cur:
             cur.execute("""SELECT app_secret, webhook_url FROM crawler.platform_bot_configs
-                WHERE platform=%s ORDER BY recorded_at DESC LIMIT 1""", (platform,))
+                WHERE platform=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (platform,))
             prev = cur.fetchone()
+            in_wh = (webhook_url or "").strip()
+            prev_wh = str(prev["webhook_url"] or "").strip() if prev else ""
+            prev_masked = self._mask_webhook_url(prev_wh) if prev_wh else ""
+            if in_wh == "__CLEAR__":
+                eff_wh = ""
+            elif not in_wh or (prev_masked and in_wh == prev_masked):
+                eff_wh = prev_wh[:512]
+            elif "****" in in_wh:
+                raise ManagementError("MANAGEMENT_BOT_WEBHOOK_INVALID", 400, "检测到脱敏占位符 ****，请粘贴完整的 Webhook URL")
+            else:
+                eff_wh = in_wh[:512]
+            webhook_changed = bool(eff_wh and prev_wh and eff_wh != prev_wh)
             in_sec = (app_secret or "").strip()
             if in_sec == "__CLEAR__":
                 eff_secret = ""
             elif not in_sec or in_sec == "••••••••":
-                eff_secret = (str(prev["app_secret"] or "") if prev else "")[:512]
+                eff_secret = "" if webhook_changed else (str(prev["app_secret"] or "") if prev else "")[:512]
             else:
                 eff_secret = in_sec[:512]
-            in_wh = (webhook_url or "").strip()
-            prev_wh = str(prev["webhook_url"] or "").strip() if prev else ""
-            if in_wh == "__CLEAR__":
-                eff_wh = ""
-            elif not in_wh or ("****" in in_wh and prev_wh):
-                eff_wh = prev_wh[:512]
-            else:
-                eff_wh = in_wh[:512]
             cur.execute("""INSERT INTO crawler.platform_bot_configs(
                     revision_id, platform, enabled, app_id, app_secret, webhook_url, model_provider,
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (uuid4(), platform, bool(enabled), (app_id or "")[:256], eff_secret,
                  eff_wh, db_provider, actor, key_hash, req_hash))
+            self._record_settings_audit_safe(cur, actor, "bot.config.updated", platform)
         return self.get_ai_and_bot_settings()
 
     def _get_ai_provider_secret_cfg(self, provider: str) -> dict | None:
@@ -15035,24 +15785,50 @@ if __name__ == "__main__":
             f"你是 SpiderPro 分布式爬虫管理平台内置智能助手。当前集群实时状态：在线节点 {len(online_w)}/{len(workers)} ({', '.join(online_w) or '暂无'})；"
             f"已发布项目 {len(projs)} 个；运行环境 {len(envs)} 个；最近30次任务成功 {succ} 次、失败 {len(fail_runs)} 次。"
         )
-        ep_base = api_cfg["base_url"].rstrip("/")
-        ep = ep_base if ep_base.endswith("/chat/completions") else (ep_base + "/chat/completions")
-        req_body = json.dumps({
-            "model": api_cfg["model_name"],
-            "messages": [{"role": "system", "content": sys_ctx}, {"role": "user", "content": clean_prompt}],
-            "temperature": 0.4,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            ep, data=req_body, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_cfg["api_key_secret"]},
-        )
+        prior_msgs: list[dict] = []
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
-                msg_obj = data["choices"][0]["message"]
-                reply_text = str(msg_obj.get("content") or msg_obj.get("reasoning_content") or "").strip()
+            hist_res = self.list_ai_chat_messages(clean_sid)
+            for m in (hist_res.get("messages") or [])[-10:]:
+                r_role = str(m.get("role") or "")
+                r_cont = str(m.get("content") or "").strip()
+                if r_role in {"user", "assistant"} and r_cont:
+                    prior_msgs.append({"role": r_role, "content": r_cont[:4000]})
         except Exception:
-            raise ManagementError("MANAGEMENT_AI_PROVIDER_ERROR", 502)
+            prior_msgs = []
+        eff_thinking = bool(thinking_mode) or bool(api_cfg.get("thinking_mode"))
+        req_model = str(api_cfg["model_name"] or "").strip()
+        if eff_thinking and provider == "deepseek" and req_model == "deepseek-chat":
+            req_model = "deepseek-reasoner"
+        payload_obj: dict[str, Any] = {
+            "model": req_model,
+            "messages": [{"role": "system", "content": sys_ctx}, *prior_msgs, {"role": "user", "content": clean_prompt}],
+        }
+        if eff_thinking:
+            if req_model != "deepseek-reasoner":
+                payload_obj["enable_thinking"] = True
+        else:
+            payload_obj["temperature"] = 0.4
+        req_body = json.dumps(payload_obj).encode("utf-8")
+        ep_base = api_cfg["base_url"].rstrip("/")
+        ep_candidates = [ep_base] if ep_base.endswith("/chat/completions") else [ep_base + "/chat/completions"]
+        if not ep_base.endswith("/chat/completions") and not ep_base.endswith("/v1"):
+            ep_candidates.append(ep_base + "/v1/chat/completions")
+        reply_text = ""
+        for ep in ep_candidates:
+            req = urllib.request.Request(
+                ep, data=req_body, method="POST",
+                headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_cfg["api_key_secret"]},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+                    msg_obj = data["choices"][0]["message"]
+                    cand_reply = str(msg_obj.get("content") or msg_obj.get("reasoning_content") or "").strip()
+                    if cand_reply:
+                        reply_text = cand_reply
+                        break
+            except Exception:
+                continue
         if not reply_text:
             raise ManagementError("MANAGEMENT_AI_PROVIDER_ERROR", 502)
         used_provider = provider
@@ -15120,6 +15896,7 @@ if __name__ == "__main__":
                 (uuid4(), bool(enabled), destination["smtp_host"], destination["smtp_port"],
                  destination["smtp_user"], eff_pwd, (from_email or "").strip()[:256],
                  (to_emails or "").strip()[:1024], bool(use_tls), actor, key_hash, req_hash))
+            self._record_settings_audit_safe(cur, actor, "smtp.config.updated", destination["smtp_host"] or "smtp")
         return self.get_smtp_email_config()
 
     # ------------------------------------------------------------------
@@ -15182,6 +15959,20 @@ if __name__ == "__main__":
         if not clean_id:
             raise ManagementError("MANAGEMENT_ENTITY_ID_INVALID")
         clean_payload = dict(payload or {})
+        if entity_type == "workflow" and action in {"UPSERT", "PUBLISH", "UNPUBLISH"}:
+            prev_wf_payload: dict = {}
+            try:
+                prev_wf_ent = self._latest_entity_map("workflow").get(clean_id)
+                if prev_wf_ent and prev_wf_ent.get("action") != "DELETE" and isinstance(prev_wf_ent.get("payload"), dict):
+                    prev_wf_payload = dict(prev_wf_ent["payload"])
+            except Exception:
+                prev_wf_payload = {}
+            if prev_wf_payload:
+                clean_payload = {**prev_wf_payload, **clean_payload}
+            if action == "PUBLISH":
+                clean_payload["published"] = True
+            elif action == "UNPUBLISH":
+                clean_payload["published"] = False
         key_hash = digest(key.encode())
         req_hash = digest(json.dumps({"t": entity_type, "id": clean_id, "a": action, "p": clean_payload}, sort_keys=True).encode("utf-8"))
         prev_task_payload: dict = {}
@@ -15297,6 +16088,65 @@ if __name__ == "__main__":
                         self.set_template_catalog_state(actor, prev_tpl, False, "task deleted", key=f"{key[:88]}-tdis{idx_t}"[:128])
                     except Exception:
                         pass
+        elif entity_type == "project" and action == "DELETE":
+            try:
+                task_map = self._latest_entity_map("task")
+                for idx_pt, (t_id, t_ent) in enumerate(task_map.items()):
+                    if t_ent.get("action") != "DELETE" and str((t_ent.get("payload") or {}).get("project_id") or "") == clean_id:
+                        try:
+                            self.record_entity_lifecycle(actor, "task", t_id, "DELETE", {"reason": "project_deleted"}, key=f"{key[:72]}-pdt{idx_pt}"[:128])
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            try:
+                for idx_ps, sc in enumerate(self.list_schedules(100).get("schedules", [])):
+                    if sc.get("enabled") and str(sc.get("project_version_id") or "").split("@", 1)[0] == clean_id:
+                        try:
+                            self.set_schedule_state(actor, sc["schedule_id"], False, key=f"{key[:72]}-pds{idx_ps}"[:128])
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            try:
+                for idx_ptp, tpl in enumerate(self.list_template_catalog(100).get("templates", [])):
+                    if tpl.get("enabled") and str(tpl.get("project_version_id") or "").split("@", 1)[0] == clean_id:
+                        try:
+                            self.set_template_catalog_state(actor, tpl["template_id"], False, "project deleted", key=f"{key[:72]}-pdtp{idx_ptp}"[:128])
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            if getattr(self, "deployments", None) is not None:
+                try:
+                    with self.transaction() as cur:
+                        cur.execute("""SELECT g.grant_id FROM crawler.project_deployment_grants g
+                            LEFT JOIN crawler.project_deployment_revocations rv ON rv.grant_id = g.grant_id
+                            WHERE g.project_id=%s AND rv.grant_id IS NULL""", (clean_id,))
+                        g_rows = cur.fetchall() or []
+                    for gr in g_rows:
+                        try:
+                            self.deployments.revoke(actor, str(gr["grant_id"]))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            try:
+                with self.transaction() as cur:
+                    cur.execute("""INSERT INTO crawler.platform_git_project_configs(
+                            revision_id, project_id, source_kind, repo_url, branch, workdir, description, tags_json,
+                            auto_pull_enabled, pull_interval_minutes, auth_username, auth_secret, last_version_id,
+                            action, actor_id, idempotency_key_sha256, request_sha256
+                        ) VALUES (%s,%s,'zip','','main','/','','[]'::jsonb,false,60,'','','','DELETE',%s,%s,%s)
+                        ON CONFLICT (actor_id, idempotency_key_sha256) DO NOTHING""",
+                        (uuid4(), clean_id, actor, digest(f"pdelgit:{key}:{clean_id}".encode("utf-8")), req_hash))
+            except Exception:
+                pass
+        elif entity_type == "workflow" and action == "DELETE":
+            try:
+                self.manage_workflow_webhook(actor, clean_id, "DISABLE", key=f"{key[:90]}-whdis"[:128])
+            except Exception:
+                pass
         elif entity_type == "node" and action == "DELETE":
             try:
                 self.set_worker_state(actor, clean_id, "DISABLED", "SpiderPro 节点管理移除", f"{key[:96]}-wdis")
@@ -15812,11 +16662,14 @@ if __name__ == "__main__":
             return local_w, "MASTER"
         if upper_tok == "LINUX_POOL":
             linux_pool = [w for w in workers_ov if _infer_os_from_hints(w["worker_id"], w.get("os")) != "windows"]
-            return pick_best(linux_pool, def_wid, honor_env_pin=False), "LINUX_POOL"
+            if not linux_pool:
+                raise ManagementError("MANAGEMENT_WORKER_UNAVAILABLE", 409, "无可用的 Linux 节点满足 LINUX_POOL 调度策略")
+            return pick_best(linux_pool, linux_pool[0]["worker_id"], honor_env_pin=False), "LINUX_POOL"
         if upper_tok == "WINDOWS_POOL":
             win_pool = [w for w in workers_ov if _infer_os_from_hints(w["worker_id"], w.get("os")) == "windows"]
-            win_fallback = win_pool[0]["worker_id"] if win_pool else def_wid
-            return pick_best(win_pool, win_fallback, honor_env_pin=False), "WINDOWS_POOL"
+            if not win_pool:
+                raise ManagementError("MANAGEMENT_WORKER_UNAVAILABLE", 409, "无可用的 Windows 节点满足 WINDOWS_POOL 调度策略")
+            return pick_best(win_pool, win_pool[0]["worker_id"], honor_env_pin=False), "WINDOWS_POOL"
         return token, "SPECIFIC"
 
     def upsert_taskpyro_task(
@@ -15896,10 +16749,11 @@ if __name__ == "__main__":
             existing_tpl_map = {t["template_id"]: t for t in self.list_template_catalog(100).get("templates", [])}
         except Exception:
             existing_tpl_map = {t["template_id"]: t for t in self.list_templates()}
+        expected_workers = pool_allowed_workers if (pool_allowed_workers and len(pool_allowed_workers) > 1) else [worker_id]
         cur_tpl = existing_tpl_map.get(tpl_id)
         if cur_tpl is not None:
             same_ver = cur_tpl.get("project_version_id") == latest_ver["project_version_id"]
-            same_worker = worker_id in (cur_tpl.get("worker_ids") or [])
+            same_worker = set(cur_tpl.get("worker_ids") or []) == set(expected_workers)
             same_rt = (not cur_tpl.get("runtime_profile_id")) or (cur_tpl.get("runtime_profile_id") == env_id)
             same_script = (not cur_tpl.get("script_path")) or (cur_tpl.get("script_path") == script_candidate)
             same_args = list(cur_tpl.get("script_args") or []) == list(script_args)
@@ -16003,6 +16857,18 @@ if __name__ == "__main__":
                         same_once = (prev_once_dt is not None and parse_once_at(clean_once, "Asia/Shanghai") == prev_once_dt)
                     except Exception:
                         same_once = False
+                prev_first_start = str(prev_tp.get("first_start_at") or "").strip()
+                same_first_start = True
+                if clean_first_start != prev_first_start:
+                    if clean_first_start and prev_first_start:
+                        try:
+                            same_first_start = (
+                                parse_once_at(clean_first_start, "Asia/Shanghai") == parse_once_at(prev_first_start, "Asia/Shanghai")
+                            )
+                        except Exception:
+                            same_first_start = False
+                    else:
+                        same_first_start = False
                 unchanged = (
                     prev_s.get("template_id") == tpl_id
                     and prev_s.get("worker_id") == worker_id
@@ -16011,6 +16877,7 @@ if __name__ == "__main__":
                     and (trigger_kind != "CRON" or (prev_s.get("cron_expr") or "").strip() == clean_cron)
                     and (trigger_kind != "INTERVAL" or int(prev_s.get("interval_seconds") or 0) == interval_secs)
                     and same_once
+                    and same_first_start
                 )
                 if not unchanged:
                     rev_sid = f"{clean_name[:44]}-r{uuid4().hex[:6]}"[:64]
@@ -16054,7 +16921,7 @@ if __name__ == "__main__":
             if cur_bf is not None:
                 same_bf = (
                     cur_bf.get("project_version_id") == latest_ver["project_version_id"]
-                    and worker_id in (cur_bf.get("worker_ids") or [])
+                    and set(cur_bf.get("worker_ids") or []) == set(expected_workers)
                     and ((not cur_bf.get("runtime_profile_id")) or (cur_bf.get("runtime_profile_id") == env_id))
                     and ((not cur_bf.get("script_path")) or (cur_bf.get("script_path") == bf_script))
                     and list(cur_bf.get("script_args") or []) == list(bf_args)
@@ -16190,7 +17057,7 @@ if __name__ == "__main__":
     # and full package deployments. It identifies the *running management build*, not
     # whichever whole-package VERSION file an older installer left on disk. Release
     # tests require this value to match the source archive's VERSION before shipment.
-    MANAGEMENT_BUILD_VERSION = "v1.0.28"
+    MANAGEMENT_BUILD_VERSION = "v1.0.29"
 
     @staticmethod
     def _installed_bundle_version() -> str | None:
@@ -16414,9 +17281,20 @@ if __name__ == "__main__":
                     with urllib.request.urlopen(req_tags, timeout=12) as resp_t:
                         tags = json.loads(resp_t.read().decode("utf-8"))
                     if isinstance(tags, list) and tags:
-                        latest_ver = str(tags[0].get("name") or "").strip()
-                        release_url = f"https://github.com/{repo}/releases/tag/{latest_ver}"
-                        source = "github_tags"
+                        try:
+                            req_tags30 = urllib.request.Request(f"https://api.github.com/repos/{repo}/tags?per_page=30", headers=headers, method="GET")
+                            with urllib.request.urlopen(req_tags30, timeout=12) as resp_t30:
+                                tags30 = json.loads(resp_t30.read().decode("utf-8"))
+                            if isinstance(tags30, list) and tags30:
+                                tags = tags30
+                        except Exception:
+                            pass
+                        tag_names = [str(t.get("name") or "").strip() for t in tags if isinstance(t, dict) and str(t.get("name") or "").strip()]
+                        if tag_names:
+                            semver_tags = [tn for tn in tag_names if any(ch.isdigit() for ch in tn)]
+                            latest_ver = max(semver_tags, key=self._parse_semver_tuple) if semver_tags else tag_names[0]
+                            release_url = f"https://github.com/{repo}/releases/tag/{latest_ver}"
+                            source = "github_tags"
                     else:
                         release_notes = "该 GitHub 仓库暂未发布 Release / Tag。"
                         source = "github_empty"
@@ -16466,14 +17344,20 @@ if __name__ == "__main__":
             return False
 
     def _resolve_runtime_exec(self, runtime_profile_id: str = "", worker_id: str = "") -> dict:
-        eff_wid = (worker_id or "").strip() or self._default_worker_id()
+        explicit_wid = (worker_id or "").strip()
+        eff_wid = explicit_wid or self._default_worker_id()
         runtimes = self.list_environments(100).get("runtimes", [])
         rt = None
         if runtime_profile_id:
             rt = next((r for r in runtimes if r["profile_id"] == runtime_profile_id), None)
+            if rt is not None and explicit_wid and rt.get("worker_id") != explicit_wid:
+                raise ManagementError(
+                    "MANAGEMENT_RUNTIME_WORKER_MISMATCH", 409,
+                    f"运行环境 {runtime_profile_id} 属于节点 {rt.get('worker_id')}，无法在目标节点 {explicit_wid} 上执行",
+                )
         if rt is None and eff_wid:
             rt = next((r for r in runtimes if r["worker_id"] == eff_wid and r.get("enabled")), None)
-        if rt is None and runtimes:
+        if rt is None and not explicit_wid and not runtime_profile_id and runtimes:
             rt = runtimes[0]
         raw_py = str((rt.get("python_path") if rt else "") or "").strip()
         raw_nd = str((rt.get("node_path") if rt else "") or "").strip()
@@ -16495,6 +17379,7 @@ if __name__ == "__main__":
         workdir: str = "/", runtime_profile_id: str = "", worker_id: str = "",
         files: list[dict] | None = None, deleted_paths: list[str] | None = None,
         env_overrides: dict[str, str] | None = None, timeout_sec: int = 25,
+        max_timeout_sec: int = 45,
     ) -> dict:
         import base64
         import io
@@ -16510,7 +17395,8 @@ if __name__ == "__main__":
         if not PROJECT_ID.fullmatch(clean_pid):
             raise ManagementError("MANAGEMENT_PROJECT_REQUEST_INVALID")
         rt_info = self._resolve_runtime_exec(runtime_profile_id, worker_id)
-        bounded_timeout = max(1, min(45, int(timeout_sec or 25)))
+        cap_timeout = max(45, min(600, int(max_timeout_sec or 45)))
+        bounded_timeout = max(1, min(cap_timeout, int(timeout_sec or 25)))
 
         base_files: dict[str, bytes] = {}
         target_sha = (version_sha256 or "").strip()
@@ -16571,7 +17457,12 @@ if __name__ == "__main__":
             else:
                 raise ManagementError("MANAGEMENT_SHELL_COMMAND_FORBIDDEN")
 
-        raw_argv = shlex.split(raw_cmd)
+        if sub_cwd_rel and (".." in sub_cwd_rel.replace("\\", "/").split("/") or "\x00" in sub_cwd_rel):
+            raise ManagementError("MANAGEMENT_PROJECT_FILE_PATH_INVALID", 400)
+        try:
+            raw_argv = shlex.split(raw_cmd)
+        except ValueError:
+            raise ManagementError("MANAGEMENT_REQUEST_INVALID", 400, "入口命令引号未闭合或参数语法错误") from None
         if not raw_argv:
             raw_argv = ["python", "main.py"]
         head = raw_argv[0].lower()
@@ -16726,7 +17617,9 @@ if __name__ == "__main__":
                         raise ManagementError("MANAGEMENT_PROJECT_FILE_PATH_INVALID")
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(content)
-                exec_cwd = root_p / sub_cwd_rel if sub_cwd_rel else root_p
+                exec_cwd = (root_p / sub_cwd_rel).resolve() if sub_cwd_rel else root_p
+                if exec_cwd != root_p and root_p not in exec_cwd.parents:
+                    raise ManagementError("MANAGEMENT_PROJECT_FILE_PATH_INVALID", 400)
                 if not exec_cwd.is_dir():
                     exec_cwd = root_p
                 try:
@@ -16802,19 +17695,34 @@ if __name__ == "__main__":
         published: bool = True, key: str,
     ) -> dict:
         from datetime import datetime, timezone
-        clean_id = (workflow_id or "").strip()
+        wf_map = self._latest_entity_map("workflow")
+        raw_id = (workflow_id or "").strip()
+        if not raw_id or raw_id.startswith("new:"):
+            slug = re.sub(r"[^A-Za-z0-9_-]", "-", (name or "wf").strip().lower()).strip("-")[:32] or "wf"
+            clean_id = f"wf-{slug}-{uuid4().hex[:6]}"[:64]
+            while clean_id in wf_map:
+                clean_id = f"wf-{slug}-{uuid4().hex[:6]}"[:64]
+        else:
+            clean_id = raw_id
         if not SCHEDULE_ID.fullmatch(clean_id):
             raise ManagementError("MANAGEMENT_WORKFLOW_ID_INVALID")
-        prev = self._latest_entity_map("workflow").get(clean_id)
+        clean_cron = (cron_expr or "").strip()[:64]
+        if clean_cron:
+            parse_cron(clean_cron)
+        prev = wf_map.get(clean_id)
         prev_p = (prev or {}).get("payload") or {}
         prev_v = str(prev_p.get("version_tag") or "v0")
         next_v_num = (int(prev_v[1:]) + 1) if prev_v.startswith("v") and prev_v[1:].isdigit() else 1
         ver_tag = f"v{next_v_num}"
         norm_nodes = []
+        seen_nids: set[str] = set()
         for idx, nd in enumerate(canvas_nodes or []):
             if not isinstance(nd, dict):
                 continue
             nid = re.sub(r"[^A-Za-z0-9_-]", "_", str(nd.get("node_id") or f"script_{idx+1}"))[:48]
+            if nid in seen_nids:
+                nid = f"{nid[:40]}_{idx+1}"[:48]
+            seen_nids.add(nid)
             ntype = str(nd.get("node_type") or "script").lower()
             if ntype not in {"start", "script", "end"}:
                 ntype = "script"
@@ -16856,6 +17764,24 @@ if __name__ == "__main__":
         for ed in (canvas_edges or []):
             if isinstance(ed, dict) and ed.get("from") in valid_nids and ed.get("to") in valid_nids and ed["from"] != ed["to"]:
                 norm_edges.append({"from": ed["from"], "to": ed["to"]})
+        # Backend DAG cycle check (Kahn's algorithm)
+        if norm_nodes and norm_edges:
+            indeg_chk = {n["node_id"]: 0 for n in norm_nodes}
+            adj_chk: dict[str, list[str]] = {n["node_id"]: [] for n in norm_nodes}
+            for ed in norm_edges:
+                adj_chk[ed["from"]].append(ed["to"])
+                indeg_chk[ed["to"]] += 1
+            q_chk = [nid for nid, deg in indeg_chk.items() if deg == 0]
+            visited_cnt = 0
+            while q_chk:
+                u_chk = q_chk.pop()
+                visited_cnt += 1
+                for v_chk in adj_chk[u_chk]:
+                    indeg_chk[v_chk] -= 1
+                    if indeg_chk[v_chk] == 0:
+                        q_chk.append(v_chk)
+            if visited_cnt < len(norm_nodes):
+                raise ManagementError("MANAGEMENT_WORKFLOW_CYCLE_DETECTED", 400, "工作流存在循环依赖，请移除成环连线")
 
         now_iso = datetime.now(timezone.utc).isoformat()
         payload = {
@@ -16863,7 +17789,7 @@ if __name__ == "__main__":
             "name": (name or clean_id).strip()[:128],
             "description": (description or "").strip()[:256],
             "exec_mode": "PARALLEL" if exec_mode == "PARALLEL" else "SEQ",
-            "cron_expr": (cron_expr or prev_p.get("cron_expr") or "").strip()[:64],
+            "cron_expr": clean_cron,
             "version_tag": ver_tag,
             "published": bool(published),
             "canvas_nodes": norm_nodes,
@@ -16880,6 +17806,21 @@ if __name__ == "__main__":
     ) -> dict:
         import time as _time
         from datetime import datetime, timezone
+
+        hist_key = f"{key[:96]}-hist"
+        hist_kh = digest(hist_key.encode())
+        try:
+            with self.transaction() as cur:
+                cur.execute("""SELECT payload_json FROM crawler.platform_entity_revisions
+                    WHERE actor_id=%s AND idempotency_key_sha256=%s AND entity_type='workflow' AND entity_id=%s
+                    LIMIT 1""", (actor, hist_kh, workflow_id))
+                prev_run_row = cur.fetchone()
+                if prev_run_row:
+                    prev_hist = list(((prev_run_row.get("payload_json") or {}).get("run_history") or []))
+                    rec0 = prev_hist[0] if prev_hist else {"workflow_id": workflow_id, "status": "success"}
+                    return {"ok": rec0.get("status") == "success", "run_record": rec0, "legacy_triggered": None, "replayed": True}
+        except Exception:
+            pass
 
         wfs = self.list_taskpyro_workflows().get("workflows", [])
         wf = next((w for w in wfs if w["workflow_id"] == workflow_id), None)
@@ -16955,48 +17896,66 @@ if __name__ == "__main__":
             if inline_code.strip():
                 files_override.append({"path": script_p, "content_text": inline_code})
 
-            if nd.get("launch_mode") == "FUNCTION_WRAP":
-                fn_name = nd.get("entry_func") or "main"
-                wrapper_py = (
-                    "import importlib.util, inspect, json, sys\n"
-                    f"spec = importlib.util.spec_from_file_location('tp_node_mod', {script_p!r})\n"
-                    "mod = importlib.util.module_from_spec(spec)\n"
-                    "spec.loader.exec_module(mod)\n"
-                    f"fn = getattr(mod, {fn_name!r})\n"
-                    f"kwargs = json.loads({json.dumps(resolved_kwargs, ensure_ascii=False)!r})\n"
-                    "sig = inspect.signature(fn)\n"
-                    "has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())\n"
-                    "call_kw = kwargs if has_var_kw else {k: v for k, v in kwargs.items() if k in sig.parameters}\n"
-                    "res = fn(**call_kw)\n"
-                    "out_obj = res if isinstance(res, dict) else {'result': res}\n"
-                    "print('__TP_NODE_OUTPUT__=' + json.dumps(out_obj, ensure_ascii=False, default=str))\n"
-                )
-                files_override.append({"path": "__tp_wrap_runner__.py", "content_text": wrapper_py})
-                if not pid and not inline_code.strip():
-                    files_override.append({
-                        "path": script_p,
-                        "content_text": f"def {fn_name}(**kwargs):\n    return {{'result': kwargs, 'node': {nid!r}, 'ok': True}}\n",
-                    })
-                exec_res = self.debug_run_project_code(
-                    actor, pid or "wf-inline-project",
-                    entry_command="python __tp_wrap_runner__.py",
-                    runtime_profile_id=nd.get("env_id") or "",
-                    worker_id=nd.get("worker_id") or self._default_worker_id(),
-                    files=files_override,
-                    timeout_sec=node_timeout,
-                )
-            else:
-                if not pid and not inline_code.strip():
-                    files_override.append({"path": "main.py", "content_text": f"print('Executed node {nid}')\n"})
-                exec_res = self.debug_run_project_code(
-                    actor, pid or "wf-inline-project",
-                    entry_command=nd.get("command") or f"python {script_p}",
-                    runtime_profile_id=nd.get("env_id") or "",
-                    worker_id=nd.get("worker_id") or self._default_worker_id(),
-                    files=files_override,
-                    env_overrides={"TP_NODE_INPUTS_JSON": json.dumps(resolved_kwargs, ensure_ascii=False)},
-                    timeout_sec=node_timeout,
-                )
+            def _call_dbg(*d_args, **d_kwargs):
+                try:
+                    return self.debug_run_project_code(*d_args, max_timeout_sec=600, **d_kwargs)
+                except TypeError as tex:
+                    if "max_timeout_sec" not in str(tex):
+                        raise
+                    return self.debug_run_project_code(*d_args, **d_kwargs)
+
+            try:
+                if nd.get("launch_mode") == "FUNCTION_WRAP":
+                    fn_name = nd.get("entry_func") or "main"
+                    wrapper_py = (
+                        "import importlib.util, inspect, json, sys\n"
+                        f"spec = importlib.util.spec_from_file_location('tp_node_mod', {script_p!r})\n"
+                        "mod = importlib.util.module_from_spec(spec)\n"
+                        "spec.loader.exec_module(mod)\n"
+                        f"fn = getattr(mod, {fn_name!r})\n"
+                        f"kwargs = json.loads({json.dumps(resolved_kwargs, ensure_ascii=False)!r})\n"
+                        "sig = inspect.signature(fn)\n"
+                        "has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())\n"
+                        "call_kw = kwargs if has_var_kw else {k: v for k, v in kwargs.items() if k in sig.parameters}\n"
+                        "res = fn(**call_kw)\n"
+                        "out_obj = res if isinstance(res, dict) else {'result': res}\n"
+                        "print('__TP_NODE_OUTPUT__=' + json.dumps(out_obj, ensure_ascii=False, default=str))\n"
+                    )
+                    files_override.append({"path": "__tp_wrap_runner__.py", "content_text": wrapper_py})
+                    if not pid and not inline_code.strip():
+                        files_override.append({
+                            "path": script_p,
+                            "content_text": f"def {fn_name}(**kwargs):\n    return {{'result': kwargs, 'node': {nid!r}, 'ok': True}}\n",
+                        })
+                    exec_res = _call_dbg(
+                        actor, pid or "wf-inline-project",
+                        entry_command="python __tp_wrap_runner__.py",
+                        runtime_profile_id=nd.get("env_id") or "",
+                        worker_id=nd.get("worker_id") or self._default_worker_id(),
+                        files=files_override,
+                        timeout_sec=node_timeout,
+                    )
+                else:
+                    if not pid and not inline_code.strip():
+                        files_override.append({"path": "main.py", "content_text": f"print('Executed node {nid}')\n"})
+                    exec_res = _call_dbg(
+                        actor, pid or "wf-inline-project",
+                        entry_command=nd.get("command") or f"python {script_p}",
+                        runtime_profile_id=nd.get("env_id") or "",
+                        worker_id=nd.get("worker_id") or self._default_worker_id(),
+                        files=files_override,
+                        env_overrides={"TP_NODE_INPUTS_JSON": json.dumps(resolved_kwargs, ensure_ascii=False)},
+                        timeout_sec=node_timeout,
+                    )
+            except Exception as exec_exc:
+                exec_res = {
+                    "ok": False,
+                    "worker_id": nd.get("worker_id") or self._default_worker_id(),
+                    "exit_code": 1,
+                    "duration_ms": 0,
+                    "stdout": "",
+                    "stderr": str(exec_exc)[:500],
+                }
 
             parsed_out: dict = {"result": (exec_res.get("stdout") or "").strip()}
             clean_stdout_lines = []
@@ -17104,16 +18063,48 @@ if __name__ == "__main__":
             "error_summary": error_summary,
         }
 
-        wm = self._latest_entity_map("workflow").get(workflow_id)
-        wp = dict((wm or {}).get("payload") or {})
-        wp.setdefault("name", wf.get("name") or workflow_id)
-        wp.setdefault("version_tag", wf.get("version_tag") or "v1")
-        wp.setdefault("canvas_nodes", c_nodes)
-        wp.setdefault("canvas_edges", c_edges)
-        hist = [run_record, *list(wp.get("run_history") or [])][:30]
-        wp["run_history"] = hist
-        act_to_keep = "UNPUBLISH" if not wf.get("published", True) else "PUBLISH"
-        self.record_entity_lifecycle(actor, "workflow", workflow_id, act_to_keep, wp, key=f"{key[:96]}-hist")
+        hist_persisted = False
+        try:
+            with self.transaction() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,300011))", ("wf-hist:" + workflow_id,))
+                cur.execute("""SELECT action, payload_json FROM crawler.platform_entity_revisions
+                    WHERE entity_type='workflow' AND entity_id=%s
+                    ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (workflow_id,))
+                latest_wf = cur.fetchone()
+                if latest_wf and latest_wf.get("action") == "DELETE":
+                    hist_persisted = True  # Workflow was deleted mid-run; never revive it.
+                elif latest_wf is not None:
+                    wp = dict(latest_wf.get("payload_json") or {})
+                    wp.setdefault("name", wf.get("name") or workflow_id)
+                    wp.setdefault("version_tag", wf.get("version_tag") or "v1")
+                    wp.setdefault("canvas_nodes", c_nodes)
+                    wp.setdefault("canvas_edges", c_edges)
+                    wp["run_history"] = [run_record, *list(wp.get("run_history") or [])][:30]
+                    act_to_keep = "UNPUBLISH" if latest_wf.get("action") == "UNPUBLISH" else ("UNPUBLISH" if not wf.get("published", True) else "PUBLISH")
+                    req_h = digest(json.dumps({"t": "workflow", "id": workflow_id, "a": act_to_keep, "p": wp}, sort_keys=True).encode("utf-8"))
+                    cur.execute("""INSERT INTO crawler.platform_entity_revisions(
+                            revision_id, entity_type, entity_id, action, payload_json,
+                            actor_id, idempotency_key_sha256, request_sha256
+                        ) VALUES (%s,'workflow',%s,%s,%s::jsonb,%s,%s,%s)
+                        ON CONFLICT (actor_id, idempotency_key_sha256) DO NOTHING""",
+                        (uuid4(), workflow_id, act_to_keep, json.dumps(wp), actor, hist_kh, req_h))
+                    hist_persisted = True
+            if hist_persisted:
+                self._cache_pop("_entity_map_cache", "workflow")
+        except Exception:
+            hist_persisted = False
+        if not hist_persisted:
+            wm = self._latest_entity_map("workflow").get(workflow_id)
+            if not (wm and wm.get("action") == "DELETE"):
+                wp = dict((wm or {}).get("payload") or {})
+                wp.setdefault("name", wf.get("name") or workflow_id)
+                wp.setdefault("version_tag", wf.get("version_tag") or "v1")
+                wp.setdefault("canvas_nodes", c_nodes)
+                wp.setdefault("canvas_edges", c_edges)
+                hist = [run_record, *list(wp.get("run_history") or [])][:30]
+                wp["run_history"] = hist
+                act_to_keep = "UNPUBLISH" if not wf.get("published", True) else "PUBLISH"
+                self.record_entity_lifecycle(actor, "workflow", workflow_id, act_to_keep, wp, key=hist_key)
         return {"ok": overall_status == "success", "run_record": run_record, "legacy_triggered": legacy_trig}
 
     def _get_alert_policy_config(self) -> dict:
@@ -17718,8 +18709,8 @@ if __name__ == "__main__":
             if proj == "sp-node-env-probe":
                 continue
             should_alert = (
-                (st in {"FAILED", "TIMED_OUT", "LOST"} and policy["notify_on_failure"])
-                or (st == "CANCELLED" and policy["notify_on_stopped"])
+                (st in {"FAILED", "LOST"} and policy["notify_on_failure"])
+                or (st in {"CANCELLED", "TIMED_OUT"} and policy["notify_on_stopped"])
                 or (st == "SUCCEEDED" and policy["notify_on_success"])
             )
             if not should_alert:
@@ -18245,19 +19236,34 @@ if __name__ == "__main__":
             return False, ""
         if task_count > 0:
             return True, f"当前有 {task_count} 个任务/脚本绑定此环境运行，受保护不可删除"
-        low_norm = target_p.replace("\\", "/").lower()
-        if any(seg in low_norm for seg in ("/opt/python/", "/crawler-envs/", "/crawlerenvs/", "/data/envs/", "/envs/")):
-            return False, ""
         is_local = self._is_local_master_worker(worker_id)
         if is_local and sys.executable:
             try:
-                self_abs = os.path.normcase(os.path.abspath(sys.executable))
                 targ_abs = os.path.normcase(os.path.abspath(target_p))
-                self_pref = os.path.normcase(os.path.abspath(sys.prefix))
-                if targ_abs == self_abs or targ_abs.startswith(self_pref + os.sep):
-                    return True, "平台主控服务自身正在使用该运行时，受保护不可删除"
+                targ_real = os.path.normcase(os.path.realpath(target_p))
+                for ref_exe in (sys.executable,):
+                    if not ref_exe:
+                        continue
+                    self_abs = os.path.normcase(os.path.abspath(ref_exe))
+                    self_real = os.path.normcase(os.path.realpath(ref_exe))
+                    if targ_abs == self_abs or targ_real == self_real:
+                        return True, "平台主控服务自身正在使用该运行时，受保护不可删除"
+                for ref_pref in (sys.prefix, getattr(sys, "base_prefix", "")):
+                    if not ref_pref:
+                        continue
+                    pref_abs = os.path.normcase(os.path.abspath(ref_pref))
+                    pref_real = os.path.normcase(os.path.realpath(ref_pref))
+                    if (
+                        targ_abs == pref_abs or targ_abs.startswith(pref_abs + os.sep)
+                        or targ_real == pref_real or targ_real.startswith(pref_real + os.sep)
+                        or pref_abs.startswith(targ_abs + os.sep) or pref_real.startswith(targ_real + os.sep)
+                    ):
+                        return True, "平台主控服务自身正在使用该运行时，受保护不可删除"
             except Exception:
                 pass
+        low_norm = target_p.replace("\\", "/").lower()
+        if any(seg in low_norm for seg in ("/opt/python/", "/crawler-envs/", "/crawlerenvs/", "/data/envs/", "/envs/")):
+            return False, ""
         if not enabled:
             return False, ""
         if low_norm.startswith(("/usr/bin/", "/bin/", "/sbin/", "/usr/sbin/")):
@@ -18377,8 +19383,20 @@ if __name__ == "__main__":
                 )
             ) or (len(u_parts) >= 3 and u_parts[-2] == "envs")
             if self._is_local_master_worker(worker_id) and is_managed_isolated:
+                u_target = Path(uninstall_root)
                 try:
-                    u_target = Path(uninstall_root)
+                    u_res = u_target.resolve()
+                    for master_ref in (sys.executable, sys.prefix, getattr(sys, "base_prefix", "")):
+                        if not master_ref:
+                            continue
+                        m_res = Path(master_ref).resolve()
+                        if u_res == m_res or u_res in m_res.parents or m_res in u_res.parents:
+                            raise ManagementError("MANAGEMENT_ENVIRONMENT_PROTECTED", 409)
+                except ManagementError:
+                    raise
+                except Exception:
+                    pass
+                try:
                     if u_target.exists():
                         shutil.rmtree(u_target)
                     physical_removed = not u_target.exists()
@@ -18602,7 +19620,7 @@ if __name__ == "__main__":
                         pass
         except Exception:
             pass
-        # Clear stale per-node environment scan cache & excluded paths so re-adding this worker_id starts clean.
+        # Clear stale per-node environment scan cache, excluded paths, dirs & probe_req so re-adding starts clean.
         try:
             self.record_entity_lifecycle(
                 actor, "node", f"env_excluded:{clean_wid}"[:128], "UPSERT",
@@ -18611,6 +19629,14 @@ if __name__ == "__main__":
             self.record_entity_lifecycle(
                 actor, "node", f"envscan:{clean_wid}"[:128], "DELETE",
                 {}, key=f"delwsc:{key[:48]}"[:128],
+            )
+            self.record_entity_lifecycle(
+                actor, "node", f"dirs:{clean_wid}"[:128], "DELETE",
+                {}, key=f"delwdr:{key[:48]}"[:128],
+            )
+            self.record_entity_lifecycle(
+                actor, "node", f"probe_req:{clean_wid}"[:128], "DELETE",
+                {}, key=f"delwpr:{key[:48]}"[:128],
             )
         except Exception:
             pass
@@ -18696,31 +19722,65 @@ if __name__ == "__main__":
             payload = {}
             wait_seconds = 18.0
         req_id = f"pr_{uuid4().hex[:16]}"
-        self.record_entity_lifecycle(
-            "system", "node", f"probe_req:{worker_id}"[:128], "UPSERT",
-            {
-                "request_id": req_id,
-                "mode": mode,
-                "payload": payload,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            },
-            key=f"preq:{req_id}"[:128],
-        )
-        res_ent_id = f"probe_res:{worker_id}:{req_id}"[:128]
-        deadline = time.monotonic() + wait_seconds
-        while time.monotonic() < deadline:
-            time.sleep(0.35)
-            try:
-                node_ent_map = self._latest_entity_map("node")
-            except Exception:
-                node_ent_map = {}
-            res_rec = node_ent_map.get(res_ent_id)
-            if res_rec and res_rec.get("action") != "DELETE":
-                out = res_rec.get("payload")
-                return out if isinstance(out, dict) else {"raw": out}
+        probe_lock = self._get_portable_probe_lock(worker_id)
+        with probe_lock:
+            self.record_entity_lifecycle(
+                "system", "node", f"probe_req:{worker_id}"[:128], "UPSERT",
+                {
+                    "request_id": req_id,
+                    "mode": mode,
+                    "payload": payload,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+                key=f"preq:{req_id}"[:128],
+            )
+            res_ent_id = f"probe_res:{worker_id}:{req_id}"[:128]
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                time.sleep(0.35)
+                try:
+                    node_ent_map = self._latest_entity_map("node")
+                except Exception:
+                    node_ent_map = {}
+                res_rec = node_ent_map.get(res_ent_id)
+                if res_rec and res_rec.get("action") != "DELETE":
+                    out = res_rec.get("payload")
+                    return out if isinstance(out, dict) else {"raw": out}
         if shell_payload is not None:
             return {"executed": True, "exit_code": 124, "timed_out": True, "output": f"[TIMEOUT] 远端命令执行超时 ({eff_shell_timeout}s)"}
         return None
+
+    def _get_probe_upload_lock(self) -> threading.Lock:
+        lk = getattr(self, "_probe_upload_lock", None)
+        if lk is None:
+            lk = threading.Lock()
+            try:
+                self._probe_upload_lock = lk
+            except Exception:
+                pass
+        return lk
+
+    def _get_portable_probe_lock(self, worker_id: str) -> threading.Lock:
+        guard = getattr(self, "_portable_probe_locks_guard", None)
+        locks = getattr(self, "_portable_probe_locks", None)
+        if guard is None or locks is None:
+            guard = threading.Lock()
+            locks = OrderedDict()
+            try:
+                self._portable_probe_locks_guard = guard
+                self._portable_probe_locks = locks
+            except Exception:
+                return threading.Lock()
+        with guard:
+            lk = locks.get(worker_id)
+            if lk is None:
+                lk = threading.Lock()
+                locks[worker_id] = lk
+            else:
+                locks.move_to_end(worker_id)
+            while len(locks) > 256:
+                locks.popitem(last=False)
+            return lk
 
     def _run_remote_agent_env_discovery(
         self, actor: str, worker_id: str, *, key: str, uninstall_dir: str = "",
@@ -18790,25 +19850,34 @@ if __name__ == "__main__":
         probe_sha = digest(zip_raw)
         probe_ver_id = f"{proj_id}@{probe_sha}"
 
-        with self.transaction() as cur:
-            cur.execute("SELECT 1 FROM crawler.project_versions WHERE project_version_id=%s", (probe_ver_id,))
-            already_pub = cur.fetchone() is not None
-        archive_present = (
-            not hasattr(self.projects, "root")
-            or (Path(self.projects.root) / "archives" / f"{probe_sha}.zip").is_file()
-        )
-        if not already_pub or not archive_present:
-            lease = self.projects.upload(probe_sha)
-            archive_path, stream = lease.__enter__()
-            try:
-                stream.write(zip_raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-                stream.close()
-                pub_meta = self.projects.publish(archive_path, probe_sha)
-                self.register_project_version(actor, proj_id, probe_sha, len(zip_raw), pub_meta)
-            finally:
-                lease.__exit__(None, None, None)
+        with self._get_probe_upload_lock():
+            with self.transaction() as cur:
+                cur.execute("SELECT 1 FROM crawler.project_versions WHERE project_version_id=%s", (probe_ver_id,))
+                already_pub = cur.fetchone() is not None
+            archive_present = (
+                not hasattr(self.projects, "root")
+                or (Path(self.projects.root) / "archives" / f"{probe_sha}.zip").is_file()
+            )
+            if not already_pub or not archive_present:
+                for up_try in range(10):
+                    try:
+                        lease = self.projects.upload(probe_sha)
+                        break
+                    except ManagementError as up_err:
+                        if up_err.code == "MANAGEMENT_UPLOAD_BUSY" and up_try < 9:
+                            time.sleep(0.25)
+                            continue
+                        raise
+                archive_path, stream = lease.__enter__()
+                try:
+                    stream.write(zip_raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    stream.close()
+                    pub_meta = self.projects.publish(archive_path, probe_sha)
+                    self.register_project_version(actor, proj_id, probe_sha, len(zip_raw), pub_meta)
+                finally:
+                    lease.__exit__(None, None, None)
 
         ephemeral_grant_id = ""
         try:
@@ -18955,13 +20024,18 @@ if __name__ == "__main__":
         if clean_wid and not WORKER.fullmatch(clean_wid):
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
 
-        all_workers = [w["worker_id"] for w in self.list_workers()]
+        all_worker_rows = self.list_workers()
+        all_workers = [w["worker_id"] for w in all_worker_rows]
         if clean_wid:
             if clean_wid not in all_workers:
                 raise ManagementError("MANAGEMENT_WORKER_NOT_FOUND", 404)
             targets = [clean_wid]
         else:
-            targets = all_workers
+            targets = [
+                w["worker_id"] for w in all_worker_rows
+                if (w.get("status") is None or str(w.get("status")) == "ACTIVE")
+                and ("online" not in w or bool(w.get("online")) or self._is_local_master_worker(w["worker_id"]))
+            ]
 
         node_ent_map = self._latest_entity_map("node")
         existing_rts = self.list_environments(100, include_deleted=True).get("runtimes", [])
@@ -18976,6 +20050,7 @@ if __name__ == "__main__":
             deleted_rt_ids = set()
 
         scans_out: dict[str, dict] = {}
+        failed_workers: dict[str, str] = {}
         registered_profiles: list[str] = []
 
         for idx_w, wid in enumerate(targets):
@@ -18991,26 +20066,8 @@ if __name__ == "__main__":
                 else:
                     scan_data = self._run_remote_agent_env_discovery(actor, wid, key=f"{key[:88]}-r{idx_w}")
                 if scan_data is None:
-                    known_py = [
-                        {"path": r["python_path"], "version": r.get("python_version") or "3.10", "tag": "system", "kind_label": "节点已登记 Python", "packages": []}
-                        for r in existing_rts
-                        if r["worker_id"] == wid and r.get("python_path") and r["profile_id"] not in deleted_rt_ids
-                    ]
-                    known_nd = [
-                        {"path": r["node_path"], "version": r.get("node_version") or "20.0", "npm_version": ""}
-                        for r in existing_rts
-                        if r["worker_id"] == wid and r.get("node_path") and r["profile_id"] not in deleted_rt_ids
-                    ]
-                    is_w = _infer_os_from_hints(wid) == "windows"
-                    if not known_py and not is_w:
-                        known_py = [{"path": "/usr/bin/python3", "version": "3.10.12", "tag": "system", "kind_label": "系统基础 Python", "packages": []}]
-                    scan_data = {
-                        "os": "windows" if is_w else "linux",
-                        "arch": "amd64",
-                        "hostname": wid,
-                        "pythons": known_py,
-                        "nodes": known_nd,
-                    }
+                    failed_workers[wid] = "PROBE_UNAVAILABLE"
+                    continue
                 scan_data["pythons"] = [
                     p for p in (scan_data.get("pythons") or [])
                     if self._norm_exec_key(wid, p.get("path")) not in excluded_set
@@ -19096,15 +20153,6 @@ if __name__ == "__main__":
                             display_note=str(py_item.get("kind_label") or "自动识别 Python 环境"),
                             key=f"{key[:76]}-note-{idx_w}-{p_idx}",
                         )
-                        for pkg_i, pkg_spec in enumerate((py_item.get("packages") or [])[:8]):
-                            if "==" in str(pkg_spec) or re.fullmatch(r"[A-Za-z0-9._-]+", str(pkg_spec)):
-                                try:
-                                    self.install_runtime_package(
-                                        actor, cand_pid, str(pkg_spec),
-                                        key=f"{key[:70]}-pk-{idx_w}-{p_idx}-{pkg_i}",
-                                    )
-                                except Exception:
-                                    pass
                     except ManagementError:
                         pass
 
@@ -19162,14 +20210,6 @@ if __name__ == "__main__":
                             display_note=note_str,
                             key=f"{key[:76]}-nnote-{idx_w}-{n_idx}",
                         )
-                        if npm_ver:
-                            try:
-                                self.install_runtime_npm_package(
-                                    actor, cand_npid, f"npm@{npm_ver}",
-                                    key=f"{key[:72]}-npm-{idx_w}-{n_idx}",
-                                )
-                            except Exception:
-                                pass
                     except ManagementError:
                         pass
 
@@ -19177,6 +20217,7 @@ if __name__ == "__main__":
         return {
             "worker_id": clean_wid or "ALL",
             "scans": scans_out,
+            "failed_workers": failed_workers,
             "registered_profiles": registered_profiles,
             "environments": dist_now["environments"],
             "node_scans": dist_now.get("node_scans", {}),

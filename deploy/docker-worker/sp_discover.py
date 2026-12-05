@@ -363,7 +363,7 @@ def _infer_worker_install_dir(py_path=""):
 def _exec_debug_bundle(bundle):
     is_win = os.name == "nt"
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_win else 0
-    eff_timeout = max(1, min(60, int(bundle.get("timeout_sec") or 25)))
+    eff_timeout = max(1, min(600, int(bundle.get("timeout_sec") or 25)))
     py_path = str(bundle.get("python_path") or "").strip()
     nd_path = str(bundle.get("node_path") or "").strip()
     raw_argv = [str(x) for x in (bundle.get("argv") or []) if str(x)]
@@ -493,6 +493,10 @@ def _exec_offline_pkg(off_spec):
         return {"executed": False, "reason": "EMPTY_OFFLINE_PKG"}
     inst_dir = _infer_worker_install_dir(py_path)
     sub_env = dict(os.environ)
+    for ek, ev in ((payload or {}).get("env_vars") or {}).items():
+        ks = str(ek).strip()
+        if ks and "\x00" not in ks and "=" not in ks:
+            sub_env[ks] = str(ev)
     sub_env.setdefault("PYTHONUTF8", "1")
     sub_env.setdefault("PYTHONIOENCODING", "utf-8")
     extra_dirs = [os.path.dirname(p) for p in (py_path, nd_path) if p and os.path.isfile(p)]
@@ -520,6 +524,11 @@ def _exec_offline_pkg(off_spec):
         pip_cmd = [real_py, "-m", "pip", "install", "--no-cache-dir"]
         if pypi_index:
             pip_cmd.extend(["-i", pypi_index])
+            if pypi_index.lower().startswith("http://"):
+                from urllib.parse import urlparse as _up
+                _h = (_up(pypi_index).hostname or "").strip()
+                if _h:
+                    pip_cmd.extend(["--trusted-host", _h])
         pip_cmd.append(pkg_path)
         p2 = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout, env=sub_env, creationflags=no_win)
         return {"executed": True, "exit_code": int(p2.returncode), "output": ((p2.stdout or "") + (p2.stderr or "")).strip()[:16000]}
@@ -557,6 +566,10 @@ def run_shell_command(payload):
     py_path = str((payload or {}).get("python_path") or "").strip()
     nd_path = str((payload or {}).get("node_path") or "").strip()
     sub_env = dict(os.environ)
+    for ek, ev in ((payload or {}).get("env_vars") or {}).items():
+        ks = str(ek).strip()
+        if ks and "\x00" not in ks and "=" not in ks:
+            sub_env[ks] = str(ev)
     sub_env.setdefault("PYTHONUTF8", "1")
     sub_env.setdefault("PYTHONIOENCODING", "utf-8")
     extra_dirs = []

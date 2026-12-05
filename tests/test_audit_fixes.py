@@ -19,6 +19,7 @@ CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE / "src"))
 
 from crawler_management.service import (
+    ManagementError,
     ManagementService,
     _build_worker_agent_config,
     _detect_master_http_url,
@@ -414,7 +415,10 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertEqual(paused, [("sch-on-del", False)])
         self.assertNotIn("node-del-1", svc._portable_heartbeats)
         self.assertTrue(any("decommission_worker_node" in s for s in executed_sql))
-        self.assertEqual([c[0][2] for c in lifecycle_calls], ["env_excluded:node-del-1", "envscan:node-del-1", "node-del-1"])
+        self.assertEqual(
+            [c[0][2] for c in lifecycle_calls],
+            ["env_excluded:node-del-1", "envscan:node-del-1", "dirs:node-del-1", "probe_req:node-del-1", "node-del-1"],
+        )
 
     def test_onboard_worker_node_cli_config_matches_go_schema(self):
         spec = importlib.util.spec_from_file_location("onboard_worker_node", CODE / "deploy/scripts/onboard_worker_node.py")
@@ -1462,6 +1466,575 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertFalse(res_zip_meta["auth_secret_stored"])
         self.assertEqual(stored_git_params[-1][11], "")
         self.assertNotIn("PLAINTEXT_DO_NOT_STORE", str(stored_git_params[-1]))
+
+    def test_p0_git_symlink_lfi_rejected(self):
+        import os as _os
+        import subprocess as _subp
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as outer_dir:
+            secret_file = Path(outer_dir) / "outside_secret.txt"
+            secret_file.write_text("TOP_SECRET_HOST_DATA", encoding="utf-8")
+
+            published_edits: list[dict] = []
+            svc = object.__new__(ManagementService)
+            svc.projects = object()
+            svc._latest_entity_map = lambda et: {}
+            svc.list_project_versions = lambda pid: {"versions": []}
+
+            def fake_publish(actor, pid, edits, *, key, auto_deploy=True, **kw):
+                published_edits.extend(edits)
+                return {
+                    "project_version_id": f"{pid}@{'a'*64}",
+                    "archive_sha256": "a" * 64,
+                    "deployed_workers": 0,
+                    "synced_tasks": 0,
+                }
+
+            svc.publish_project_version_from_edits = fake_publish
+
+            class _Cur:
+                def execute(self, sql, params=None):
+                    pass
+
+                def fetchone(self):
+                    return None
+
+            @contextmanager
+            def fake_tx():
+                yield _Cur()
+
+            svc.transaction = fake_tx
+
+            used_real_symlink = False
+
+            def fake_git_run(cmd, **kw):
+                nonlocal used_real_symlink
+                clone_dir = Path(cmd[-1])
+                (clone_dir / "main.py").write_text("print('safe')\n", encoding="utf-8")
+                link_path = clone_dir / "leak.txt"
+                try:
+                    _os.symlink(str(secret_file), str(link_path))
+                    used_real_symlink = True
+                except OSError:
+                    # Windows without SeCreateSymbolicLinkPrivilege: write a file and patch is_symlink below.
+                    link_path.write_text("TOP_SECRET_HOST_DATA", encoding="utf-8")
+                return _subp.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            orig_is_symlink = Path.is_symlink
+
+            def guarded_is_symlink(p_self):
+                if not used_real_symlink and p_self.name == "leak.txt":
+                    return True
+                return orig_is_symlink(p_self)
+
+            with patch.object(_subp, "run", side_effect=fake_git_run), patch.object(
+                Path, "is_symlink", guarded_is_symlink
+            ):
+                svc.upsert_git_project_and_sync(
+                    "admin", "git-symlink-test", "git",
+                    repo_url="https://github.com/org/repo.git", branch="main",
+                    key="k-git-sym-1",
+                )
+
+            paths = [e["path"] for e in published_edits]
+            self.assertIn("main.py", paths)
+            self.assertNotIn("leak.txt", paths)
+            self.assertFalse(any("TOP_SECRET_HOST_DATA" in str(e.get("content") or "") for e in published_edits))
+
+    def test_p0_workflow_unpublish_and_schedule_preserve_canvas_payload(self):
+        svc = object.__new__(ManagementService)
+        prior_wf = {
+            "is_visual_workflow": True,
+            "name": "Daily ETL",
+            "canvas_nodes": [{"id": "n1", "type": "script"}],
+            "canvas_edges": [{"from": "n1", "to": "n2"}],
+            "run_history": [{"run_id": "r1"}],
+            "published": True,
+            "cron_expr": "0 1 * * *",
+        }
+        svc._latest_entity_map = lambda et: (
+            {"wf-vis-1": {"action": "UPSERT", "payload": dict(prior_wf)}} if et == "workflow" else {}
+        )
+        svc._cache_pop = lambda *a, **kw: None
+        inserted_payloads: list[dict] = []
+
+        class _Cur:
+            def execute(self, sql, params=None):
+                if "INSERT INTO crawler.platform_entity_revisions" in sql and params:
+                    inserted_payloads.append(json.loads(params[4]))
+
+            def fetchone(self):
+                return None
+
+        @contextmanager
+        def fake_tx():
+            yield _Cur()
+
+        svc.transaction = fake_tx
+        svc.record_entity_lifecycle("admin", "workflow", "wf-vis-1", "UNPUBLISH", {}, key="k-wf-unpub-1")
+        svc.record_entity_lifecycle("admin", "workflow", "wf-vis-1", "UPSERT", {"cron_expr": "*/15 * * * *"}, key="k-wf-cron-1")
+
+        self.assertEqual(len(inserted_payloads), 2)
+        unpub_doc, sched_doc = inserted_payloads
+        self.assertFalse(unpub_doc["published"])
+        self.assertTrue(unpub_doc["is_visual_workflow"])
+        self.assertEqual(unpub_doc["canvas_nodes"], prior_wf["canvas_nodes"])
+        self.assertEqual(unpub_doc["canvas_edges"], prior_wf["canvas_edges"])
+        self.assertEqual(unpub_doc["run_history"], prior_wf["run_history"])
+        self.assertEqual(sched_doc["cron_expr"], "*/15 * * * *")
+        self.assertEqual(sched_doc["canvas_nodes"], prior_wf["canvas_nodes"])
+
+    def test_p0_webhook_token_revocation_unpublished_and_uuid_idempotency(self):
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+
+        old_tok = "tpwhk_" + "a" * 32
+        new_tok = "tpwhk_" + "b" * 32
+        old_sha = digest(old_tok.encode("ascii"))
+        new_sha = digest(new_tok.encode("ascii"))
+
+        svc = object.__new__(ManagementService)
+        svc.list_taskpyro_workflows = lambda: {"workflows": [{"workflow_id": "wf-1", "published": True}]}
+
+        class _RotatedCur:
+            def __init__(self):
+                self._step = 0
+
+            def execute(self, sql, params=None):
+                self._step += 1
+
+            def fetchone(self):
+                if self._step == 1:
+                    return {"workflow_id": "wf-1", "enabled": True, "action": "ROTATE", "actor_id": "admin"}
+                return {"enabled": True, "action": "ROTATE", "token_sha256": new_sha}
+
+        @contextmanager
+        def rot_tx():
+            yield _RotatedCur()
+
+        svc.transaction = rot_tx
+        with self.assertRaises(ManagementError) as cm_rot:
+            svc.trigger_workflow_by_webhook(old_tok, key="k-wh-old")
+        self.assertEqual(cm_rot.exception.status, 401)
+
+        # Unpublished workflow must be rejected with 409 even when latest token matches
+        svc.list_taskpyro_workflows = lambda: {"workflows": [{"workflow_id": "wf-1", "published": False}]}
+
+        class _UnpubCur:
+            def __init__(self):
+                self._step = 0
+
+            def execute(self, sql, params=None):
+                self._step += 1
+
+            def fetchone(self):
+                if self._step == 1:
+                    return {"workflow_id": "wf-1", "enabled": True, "action": "ROTATE", "actor_id": "admin"}
+                return {"enabled": True, "action": "ROTATE", "token_sha256": old_sha}
+
+        @contextmanager
+        def unpub_tx():
+            yield _UnpubCur()
+
+        svc.transaction = unpub_tx
+        with self.assertRaises(ManagementError) as cm_unpub:
+            svc.trigger_workflow_by_webhook(old_tok, key="k-wh-unpub")
+        self.assertEqual(cm_unpub.exception.status, 409)
+
+        # Omitting Idempotency-Key on HTTP webhook trigger generates distinct UUID keys per request
+        seen_keys: list[str] = []
+
+        class _ApiWebhookSvc:
+            def trigger_workflow_by_webhook(self, raw_token, trace_id="ext-001", node_inputs=None, *, key):
+                seen_keys.append(key)
+                return {"triggered": True, "workflow_id": "wf-1", "key": key}
+
+        client = TestClient(create_app(_ApiWebhookSvc(), [Credential("admin", "operator", digest(b"admin-tok-000000000000000000000000"))]))
+        r1 = client.post(f"/api/v1/workflows/hooks/{new_tok}", json={})
+        r2 = client.post(f"/api/v1/workflows/hooks/{new_tok}", json={})
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(len(seen_keys), 2)
+        self.assertNotEqual(seen_keys[0], seen_keys[1])
+        self.assertNotEqual(seen_keys[0], "webhook-trigger")
+
+    def test_p0_master_python_rmtree_guard_under_envs(self):
+        import shutil
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            env_dir = Path(tmpd) / "envs" / "master-py"
+            bin_dir = env_dir / "bin"
+            bin_dir.mkdir(parents=True)
+            fake_py = bin_dir / "python3"
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            svc = object.__new__(ManagementService)
+            svc._is_local_master_worker = lambda wid: wid == "master-local"
+            svc._compute_env_active_task_count = lambda pid: 0
+            svc.list_distributed_environments = lambda: {"environments": []}
+            svc._is_duplicate_env_alias = lambda *a, **kw: False
+
+            with patch.object(sys, "executable", str(fake_py)), patch.object(
+                sys, "prefix", str(env_dir)
+            ), patch.object(shutil, "rmtree") as mock_rmtree:
+                prot, reason = svc._evaluate_runtime_protection("master-local", str(fake_py), None, 0)
+                self.assertTrue(prot)
+                self.assertIn("主控", reason)
+
+                with self.assertRaises(ManagementError) as cm:
+                    svc._execute_true_runtime_uninstall(
+                        "admin", profile_id="p-master", worker_id="master-local",
+                        python_path=str(fake_py), key="k-rm-master",
+                    )
+                self.assertEqual(cm.exception.status, 409)
+                mock_rmtree.assert_not_called()
+
+    def test_p0_env_sync_chunking_over_32_packages(self):
+        pkgs = [f"pkg-item-{i}==1.0.{i}" for i in range(70)]
+        spec = "\n".join(pkgs)
+        chunks = ManagementService._chunk_package_spec(spec, max_lines=32, max_bytes=2048)
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual([len(c.splitlines()) for c in chunks], [32, 32, 6])
+        for c in chunks:
+            self.assertLessEqual(len(c.encode("utf-8")), 2048)
+        self.assertEqual("\n".join(chunks).splitlines(), pkgs)
+
+        # Verify byte cap also splits long lines cleanly under 2048 bytes
+        big_spec = "\n".join(f"very-long-package-name-{i:03d}-" + ("x" * 180) for i in range(20))
+        byte_chunks = ManagementService._chunk_package_spec(big_spec, max_lines=32, max_bytes=2048)
+        self.assertGreater(len(byte_chunks), 1)
+        for c in byte_chunks:
+            self.assertLessEqual(len(c.encode("utf-8")), 2048)
+
+        # End-to-end create_distributed_environment batches >32 packages with distinct idempotency keys
+        svc = object.__new__(ManagementService)
+        svc._is_local_master_worker = lambda wid: False
+        svc.list_workers = lambda: [{"worker_id": "remote-w1", "online": True, "os": "linux"}]
+        created_rts: list[dict] = []
+        svc.list_environments = lambda limit=100, include_deleted=False: {"runtimes": list(created_rts)}
+        svc._latest_entity_map = lambda et: {}
+        svc._resolve_worker_dirs = lambda wid, is_win=None: {"envs_dir": "/opt/envs", "py_dir": "/opt/py"}
+        svc._default_mirror_url = lambda kind: "https://pypi.org/simple/"
+        svc._unexclude_worker_runtime_path = lambda *a, **kw: None
+        svc._run_remote_agent_env_discovery = lambda *a, **kw: {
+            "created": True,
+            "python_path": "/opt/envs/bulk-env/bin/python",
+            "python_version": "3.11.9",
+        }
+
+        def fake_create_rt(actor, pid, wid, os_name, arch, **kw):
+            rec = {"profile_id": pid, "worker_id": wid, "os": os_name, "enabled": True}
+            created_rts.append(rec)
+            return rec
+
+        svc.create_runtime_profile = fake_create_rt
+        svc.record_entity_lifecycle = lambda *a, **kw: None
+        install_calls: list[tuple[str, str]] = []
+        svc.install_runtime_package = lambda actor, pid, pspec, key, **kw: (
+            install_calls.append((pspec, key)) or {"installed": True}
+        )
+
+        out = svc.create_distributed_environment(
+            "admin", "bulk-env", ["remote-w1"],
+            python_enabled=True, python_version="3.11",
+            pip_packages_spec=spec, key="k-bulk-env-1",
+        )
+        self.assertEqual(len(out["created"]), 1)
+        self.assertEqual(len(install_calls), 3)
+        self.assertEqual([len(c[0].splitlines()) for c in install_calls], [32, 32, 6])
+        self.assertEqual(len({c[1] for c in install_calls}), 3)
+
+    def test_p0_rbac_route_gate_and_scope_enforcement(self):
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+
+        tok_alerts = "tpsess_" + "a" * 32
+        tok_viewer = "tpsess_" + "v" * 32
+
+        class _RbacSvc:
+            def __init__(self):
+                self._users = {
+                    digest(tok_alerts.encode()): {
+                        "username": "alert_user", "role": "operator", "name": "Alert User",
+                        "allowed_paths": ["/alerts"], "allowed_projects": ["p-allowed"], "allowed_environments": ["env-a"],
+                    },
+                    digest(tok_viewer.encode()): {
+                        "username": "ro_user", "role": "readonly", "name": "RO User",
+                        "allowed_paths": ["/tasks"], "allowed_projects": ["*"], "allowed_environments": ["*"],
+                    },
+                }
+
+            def authenticate_session_token(self, tok_sha):
+                return self._users.get(tok_sha)
+
+            def save_bot_platform_config(self, *a, **kw):
+                return {"saved": True}
+
+            def save_smtp_email_config(self, *a, **kw):
+                return {"enabled": True}
+
+            def save_node_schedule_check_config(self, *a, **kw):
+                return {"enabled": True}
+
+            def list_unified_audit(self, **kw):
+                return {"events": []}
+
+            def list_global_env_vars(self):
+                return {"items": []}
+
+            def save_ai_model_setting(self, *a, **kw):
+                return {"saved": True}
+
+            def list_project_versions(self, pid):
+                return {"project_id": pid, "versions": []}
+
+            def list_projects(self):
+                return {"projects": [{"project_id": "p-allowed"}, {"project_id": "p-other"}]}
+
+            def upsert_git_project_and_sync(self, *a, **kw):
+                return {"project_id": "p-allowed"}
+
+        base_creds = [Credential("admin", "operator", digest(b"admin-tok-000000000000000000000000"))]
+        client = TestClient(create_app(_RbacSvc(), base_creds))
+        # /alerts-only operator can mutate schedule-check, ai/bots, settings/email, but NOT /projects
+        self.assertEqual(
+            client.post(
+                "/api/v1/ai/bots",
+                headers={"Authorization": f"Bearer {tok_alerts}", "Idempotency-Key": "k-bot-1"},
+                json={"platform": "dingtalk", "enabled": True, "webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=abc"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.post(
+                "/api/v1/settings/email",
+                headers={"Authorization": f"Bearer {tok_alerts}", "Idempotency-Key": "k-smtp-1"},
+                json={"enabled": True, "smtp_host": "smtp.example.com", "smtp_port": 465, "smtp_user": "a@example.com", "from_email": "a@example.com", "to_emails": "b@example.com"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.post(
+                "/api/v1/workers/schedule-check",
+                headers={"Authorization": f"Bearer {tok_alerts}", "Idempotency-Key": "k-sc-1"},
+                json={"enabled": True, "interval_hours": 1.0},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.post(
+                "/api/v1/projects/git-sync",
+                headers={"Authorization": f"Bearer {tok_alerts}", "Idempotency-Key": "k-proj-deny"},
+                json={"project_id": "p-allowed", "source_kind": "zip"},
+            ).status_code,
+            403,
+        )
+        # Non-admin operator cannot write AI settings (admin-only)
+        self.assertEqual(
+            client.post(
+                "/api/v1/ai/settings",
+                headers={"Authorization": f"Bearer {tok_alerts}", "Idempotency-Key": "k-ai-deny"},
+                json={"provider": "deepseek", "base_url": "https://api.deepseek.com", "model_name": "deepseek-chat"},
+            ).status_code,
+            403,
+        )
+        # Readonly viewer without /audit or /settings cannot read sensitive GETs
+        self.assertEqual(
+            client.get("/api/v1/audit/unified", headers={"Authorization": f"Bearer {tok_viewer}"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.get("/api/v1/settings/env-vars", headers={"Authorization": f"Bearer {tok_viewer}"}).status_code,
+            403,
+        )
+        # Project scope denies unpermitted project_id
+        _svc_scoped = _RbacSvc()
+        _svc_scoped._users[digest(tok_alerts.encode())]["allowed_paths"] = ["/projects"]
+        client_sc = TestClient(create_app(_svc_scoped, base_creds))
+        self.assertEqual(
+            client_sc.get("/api/v1/projects/p-allowed/versions", headers={"Authorization": f"Bearer {tok_alerts}"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            client_sc.get("/api/v1/projects/p-other/versions", headers={"Authorization": f"Bearer {tok_alerts}"}).status_code,
+            403,
+        )
+
+    def test_p1_secret_env_var_preservation_and_password_400(self):
+        svc = object.__new__(ManagementService)
+        inserted_vals: list[str] = []
+
+        class _EnvCur:
+            def __init__(self):
+                self._last = ""
+
+            def execute(self, sql, params=None):
+                self._last = sql
+                if "INSERT INTO crawler.platform_env_var_revisions" in sql and params:
+                    inserted_vals.append(params[2])
+
+            def fetchone(self):
+                if "SELECT var_value, is_secret, action" in self._last:
+                    return {"var_value": "s3cr3t-original", "is_secret": True, "action": "UPSERT"}
+                if "INSERT INTO crawler.platform_env_var_revisions" in self._last:
+                    return {
+                        "revision_id": "11111111-1111-4111-8111-111111111111",
+                        "var_name": "API_TOKEN",
+                        "var_value": inserted_vals[-1],
+                        "is_secret": True,
+                        "description": "updated desc",
+                        "action": "UPSERT",
+                        "actor_id": "admin",
+                        "recorded_at": "2026-01-01T00:00:00Z",
+                    }
+                return None
+
+        @contextmanager
+        def env_tx():
+            yield _EnvCur()
+
+        svc.transaction = env_tx
+        svc.upsert_global_env_var("admin", "API_TOKEN", "", True, "updated desc", key="k-env-keep-1")
+        svc.upsert_global_env_var("admin", "API_TOKEN", "••••••••", True, "updated desc", key="k-env-keep-2")
+        self.assertEqual(inserted_vals, ["s3cr3t-original", "s3cr3t-original"])
+
+        # change_own_password returns HTTP 400 (not 401) on wrong current password
+        real_salt, real_hash = svc._hash_user_password("CorrectPass123!")
+
+        class _PwdCur:
+            def __init__(self):
+                self._last = ""
+
+            def execute(self, sql, params=None):
+                self._last = sql
+
+            def fetchone(self):
+                if "SELECT display_name, tp_role" in self._last:
+                    return {
+                        "display_name": "Alice",
+                        "tp_role": "operator",
+                        "action": "UPSERT",
+                        "password_salt_hex": real_salt,
+                        "password_pbkdf2_sha256": real_hash,
+                        "allowed_paths": ["/tasks"],
+                        "allowed_projects": ["*"],
+                        "allowed_environments": ["*"],
+                    }
+                return None
+
+        @contextmanager
+        def pwd_tx():
+            yield _PwdCur()
+
+        svc.transaction = pwd_tx
+        with self.assertRaises(ManagementError) as cm_pwd:
+            svc.change_own_password("alice", "WrongPass999!", "NewStrongPass123!", key="k-pwd-400")
+        self.assertEqual(cm_pwd.exception.status, 400)
+        self.assertEqual(cm_pwd.exception.code, "MANAGEMENT_CURRENT_PASSWORD_INCORRECT")
+
+    def test_p1_ai_copilot_actor_session_multiturn_thinking_and_v1_fallback(self):
+        import urllib.request
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+
+        # 1) API namespaces session_id per actor so alice and bob never collide on 'default'
+        seen_sids: list[tuple[str, str]] = []
+
+        class _AiApiSvc:
+            def list_ai_chat_messages(self, session_id="default"):
+                seen_sids.append(("list", session_id))
+                return {"session_id": session_id, "messages": []}
+
+            def send_ai_chat_message(self, actor, session_id, prompt, provider="deepseek", thinking_mode=False):
+                seen_sids.append(("send", session_id))
+                return {"session_id": session_id, "messages": []}
+
+            def clear_ai_chat_messages(self, session_id="default"):
+                seen_sids.append(("clear", session_id))
+                return {"session_id": session_id, "cleared": True}
+
+        tok_alice = "tok_alice_" + "a" * 30
+        tok_bob = "tok_bob_" + "b" * 30
+        auth = [
+            Credential("alice", "operator", digest(tok_alice.encode())),
+            Credential("bob", "operator", digest(tok_bob.encode())),
+        ]
+        client = TestClient(create_app(_AiApiSvc(), auth))
+        self.assertEqual(client.get("/api/v1/ai/messages?session_id=default", headers={"Authorization": f"Bearer {tok_alice}"}).status_code, 200)
+        self.assertEqual(client.get("/api/v1/ai/messages?session_id=default", headers={"Authorization": f"Bearer {tok_bob}"}).status_code, 200)
+        self.assertEqual(client.post("/api/v1/ai/messages/clear?session_id=default", headers={"Authorization": f"Bearer {tok_alice}"}).status_code, 200)
+        self.assertEqual(seen_sids[0][1], "alice__default")
+        self.assertEqual(seen_sids[1][1], "bob__default")
+        self.assertEqual(seen_sids[2][1], "alice__default")
+        self.assertNotEqual(seen_sids[0][1], seen_sids[1][1])
+
+        # 2) send_ai_chat_message includes last 10 turns, wires thinking_mode, and falls back to /v1/chat/completions
+        svc = object.__new__(ManagementService)
+        svc._get_ai_provider_secret_cfg = lambda provider: {
+            "action": "UPSERT",
+            "api_key_secret": "sk-real-test-key",
+            "base_url": "https://llm.example.com",
+            "model_name": "deepseek-chat",
+            "thinking_mode": False,
+        }
+        svc.list_workers = lambda: []
+        svc.list_projects = lambda: {"projects": []}
+        svc.list_runs = lambda limit=30: []
+        svc.list_environments = lambda limit=50: {"runtimes": []}
+        history_12 = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"turn-{i}"}
+            for i in range(12)
+        ]
+        svc.list_ai_chat_messages = lambda sid: {"session_id": sid, "messages": history_12}
+
+        class _AiCur:
+            def execute(self, sql, params=None):
+                pass
+
+        @contextmanager
+        def ai_tx():
+            yield _AiCur()
+
+        svc.transaction = ai_tx
+
+        attempted_urls: list[str] = []
+        captured_payloads: list[dict] = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                return json.dumps({
+                    "choices": [{"message": {"content": "hello from v1 fallback"}}]
+                }).encode("utf-8")
+
+        def fake_urlopen(req, timeout=30):
+            attempted_urls.append(req.full_url)
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            if req.full_url.endswith("/v1/chat/completions"):
+                return _FakeResp()
+            raise OSError("404 on bare /chat/completions")
+
+        with patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+            svc.send_ai_chat_message("alice", "alice__default", "current question", provider="deepseek", thinking_mode=True)
+
+        self.assertEqual(
+            attempted_urls,
+            ["https://llm.example.com/chat/completions", "https://llm.example.com/v1/chat/completions"],
+        )
+        sent = captured_payloads[-1]
+        self.assertEqual(sent["model"], "deepseek-reasoner")
+        # 1 system + last 10 prior turns + 1 current user turn = 12 messages
+        self.assertEqual(len(sent["messages"]), 12)
+        self.assertEqual(sent["messages"][1]["content"], "turn-2")
+        self.assertEqual(sent["messages"][-1]["content"], "current question")
 
 
 if __name__ == "__main__":

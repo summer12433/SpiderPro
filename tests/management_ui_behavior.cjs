@@ -3196,6 +3196,7 @@ test("real browser suppresses duplicate throughput titles, Escape hides tooltip,
   for (const match of readFileSync(join(UI, "index.html"), "utf8").matchAll(/<(\w+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
     const node = new Element(match[1]);
     node.id = match[3];
+    node.style = {};
     if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
     if (match[2].includes("data-write")) node.dataset.write = "true";
     const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
@@ -3236,10 +3237,11 @@ test("real browser suppresses duplicate throughput titles, Escape hides tooltip,
       getElementById: (id) => nodes.get(id) || null,
       createElement: (tag) => {
         const el = new Element(tag);
+        el.style = {};
         el.removeAttribute = (k) => { if (k === "title") delete el.title; };
         return el;
       },
-      createElementNS: (_ns, tag) => new Element(tag),
+      createElementNS: (_ns, tag) => { const el = new Element(tag); el.style = {}; return el; },
       createTextNode: (t) => { const n = new Element("#text"); n.textContent = String(t); return n; },
       querySelectorAll: (sel) =>
         sel === ".page[data-view]" ? [dashPage] :
@@ -3566,4 +3568,377 @@ test("Add-Node copy command copies pure executable shell command without YAML co
   await runBtns[0].click();
   assert.equal(postedRuns.length, 1);
   assert.deepEqual(postedRuns[0], { template_id: "tpl-pool-1", worker_id: "worker-linux-a", node_strategy: "LINUX_POOL" });
+});
+
+
+function setupRealBrowserHarness(fetchHandler, extra = {}) {
+  const nodes = new Map();
+  for (const match of readFileSync(join(UI, "index.html"), "utf8").matchAll(/<(\w+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
+    const node = new Element(match[1]);
+    node.id = match[3];
+    node.style = {};
+    if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
+    if (match[2].includes("data-write")) node.dataset.write = "true";
+    const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
+    if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
+    node.hidden = /\shidden\b/.test(match[2]);
+    node.className = (match[2].match(/class="([^"]+)"/) || [, ""])[1];
+    nodes.set(match[3], node);
+  }
+  const sidebarStatus = nodes.get("sidebar-status");
+  if (sidebarStatus) {
+    const dot = new Element("span");
+    dot.className = "status-dot";
+    Object.defineProperty(sidebarStatus, "previousElementSibling", { value: dot, configurable: true });
+  }
+  const docEl = { lang: "zh-CN" };
+  const scheduledTimeouts = [];
+  const clearedTimeouts = [];
+  let timerSeq = 100;
+  const context = vm.createContext({
+    document: {
+      hidden: false,
+      documentElement: docEl,
+      body: new Element("body"),
+      activeElement: null,
+      addEventListener: () => {},
+      querySelector: extra.querySelector || (() => null),
+      getElementById: (id) => nodes.get(id) || null,
+      createElement: (tag) => {
+        const el = new Element(tag);
+        el.style = {};
+        el.removeAttribute = (k) => { if (k === "title") delete el.title; };
+        return el;
+      },
+      createElementNS: (_ns, tag) => { const el = new Element(tag); el.style = {}; return el; },
+      createTextNode: (t) => { const n = new Element("#text"); n.textContent = String(t); return n; },
+      querySelectorAll: extra.querySelectorAll || ((sel) =>
+        sel === "[data-write]" ? [...nodes.values()].filter((n) => n.dataset.write) :
+        sel === ".nav-item" ? [...nodes.values()].filter((n) => n.dataset.page) : []),
+    },
+    window: {
+      location: { origin: "http://127.0.0.1:8080", hash: extra.hash || "#/overview" },
+      history: { replaceState: () => {} },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      scrollTo: () => {},
+    },
+    navigator: {},
+    fetch: async (url, opts) => {
+      if (fetchHandler) {
+        const out = await fetchHandler(url, opts || {});
+        if (out && typeof out === "object" && typeof out.status === "number" && "body" in out) {
+          return {
+            ok: out.status >= 200 && out.status < 300,
+            status: out.status,
+            json: async () => out.body,
+            text: async () => JSON.stringify(out.body),
+            headers: { get: () => "application/json" },
+          };
+        }
+        const payload = out ?? {};
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+          text: async () => JSON.stringify(payload),
+          headers: { get: () => "application/json" },
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}), text: async () => "{}", headers: { get: () => "application/json" } };
+    },
+    Event,
+    CustomEvent: class CustomEvent extends Event {},
+    URL: { createObjectURL: () => "blob:mock", revokeObjectURL: () => {} },
+    Blob: class Blob {},
+    FormData: class FormData {},
+    AbortController,
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    atob: (v) => Buffer.from(v, "base64").toString("binary"),
+    btoa: (v) => Buffer.from(v, "binary").toString("base64"),
+    setTimeout: (fn, ms) => {
+      const id = ++timerSeq;
+      scheduledTimeouts.push({ id, ms, fn });
+      return id;
+    },
+    clearTimeout: (id) => { clearedTimeouts.push(id); },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => fn(),
+    cancelAnimationFrame: () => {},
+    console,
+  });
+  vm.runInContext(readFileSync(join(UI, "app.js"), "utf8"), context);
+  return {
+    nodes,
+    context,
+    docEl,
+    scheduledTimeouts,
+    clearedTimeouts,
+    run: (code) => vm.runInContext(code, context),
+  };
+}
+
+test("real-browser Task filters (node, project, state) filter tasks live without IS_REAL_BROWSER guard", async () => {
+  const h = setupRealBrowserHarness(null, { hash: "#/tasks" });
+  assert.equal(h.run("IS_REAL_BROWSER"), true);
+
+  h.run(`
+    role = "admin";
+    cache.workers = [{ worker_id: "node-a", online: true }, { worker_id: "node-b", online: true }];
+    cache.projects = [{ project_id: "proj-alpha" }, { project_id: "proj-beta" }];
+    tpTasksApiCache = [
+      { id: "t-1", worker_id: "node-a", project_id: "proj-alpha", active: true, has_error: false, is_schedule: true, trigger_kind: "CRON", command: "python a.py" },
+      { id: "t-2", worker_id: "node-b", project_id: "proj-beta", active: false, has_error: false, is_schedule: true, trigger_kind: "CRON", command: "python b.py" },
+      { id: "t-3", worker_id: "node-a", project_id: "proj-beta", active: true, has_error: true, is_schedule: true, trigger_kind: "CRON", command: "python c.py", last_run: { run_id: "r3", state: "FAILED", created_at: new Date().toISOString() } },
+    ];
+    tpPagerStates.tasks.page = 1;
+    renderTpTasksFromCache();
+  `);
+
+  const listBox = h.nodes.get("tp-unified-tasks-list");
+  assert.equal(listBox.children.length, 3);
+
+  const nodeSel = h.nodes.get("tp-task-card-node-filter");
+  assert.ok((nodeSel.events.change || []).length > 0, "node filter must be bound in real browser");
+  nodeSel.value = "node-b";
+  for (const fn of nodeSel.events.change) fn({});
+  assert.equal(listBox.children.length, 1);
+  assert.match(listBox.textContent, /t-2/);
+
+  nodeSel.value = "";
+  const projSel = h.nodes.get("tp-task-card-proj-filter");
+  assert.ok((projSel.events.change || []).length > 0, "project filter must be bound in real browser");
+  projSel.value = "proj-beta";
+  for (const fn of projSel.events.change) fn({});
+  assert.equal(listBox.children.length, 2);
+
+  const stateSel = h.nodes.get("tp-task-card-state-filter");
+  assert.ok((stateSel.events.change || []).length > 0, "state filter must be bound in real browser");
+  stateSel.value = "error";
+  for (const fn of stateSel.events.change) fn({});
+  assert.equal(listBox.children.length, 1);
+  assert.match(listBox.textContent, /t-3/);
+  h.run("resetWorkspaceSessionState();");
+});
+
+
+test("Tab 2 metrics skeleton, SWR 8s TTL, telemetry_hydrating 1.5s refetch, Retry error UI, polling stop, and condDisabled", async () => {
+  let metricsCalls = 0;
+  let nextResolver = null;
+  let nextMode = "deferred";
+
+  const h = setupRealBrowserHarness((url) => {
+    if (url.startsWith("/api/v1/metrics")) {
+      metricsCalls += 1;
+      if (nextMode === "deferred") {
+        return new Promise((resolve) => { nextResolver = resolve; });
+      }
+      if (nextMode === "fail") {
+        return { status: 504, body: { code: "GATEWAY_TIMEOUT", message: "metrics timeout" } };
+      }
+      return {
+        summary: { total_runs: 1, total_requests_succeeded: 10, total_requests_failed: 0, total_bytes_downloaded: 2048 },
+        by_project: [],
+        by_worker: [],
+        by_template: [],
+        recent_runs: [{ run_id: "r-ok", project_id: "p1", worker_id: "w1", state: "SUCCEEDED", requests_succeeded: 10, requests_failed: 0, bytes_crawled: 2048, created_at: new Date().toISOString() }],
+        telemetry_hydrating: false,
+      };
+    }
+    if (url.startsWith("/api/v1/workers/overview")) {
+      return { workers: [{ worker_id: "w1", online: true, status: "ACTIVE" }], host_live: { cpu_percent: 12, mem_percent: 34, disk_percent: 22 } };
+    }
+    return {};
+  });
+
+  h.run('role = "admin"; currentPage = "dashboard"; tpActiveDashTab = "overview";');
+  assert.equal(h.run("isMetricsOrDashboardViewActive()"), false, "Tab 1 overview must NOT poll metrics");
+  h.run('tpActiveDashTab = "perf";');
+  assert.equal(h.run("isMetricsOrDashboardViewActive()"), true, "Tab 2 perf must report metrics active");
+
+  // 1. Cold load renders createElement skeleton bars while request is in flight
+  const coldPromise = h.run("loadMetrics({ force: true })");
+  await new Promise((r) => setTimeout(r, 0));
+  const kpiSkel = h.nodes.get("metric-runs").children.map((c) => c.className).join(" ");
+  assert.match(kpiSkel, /sp-skel/, "cold Tab 2 load must mount .sp-skel bar via createElement");
+  assert.match(h.nodes.get("metrics-status").textContent, /正在聚合采集指标/);
+  assert.equal(typeof nextResolver, "function", "deferred /metrics/overview fetch must be in flight");
+
+  // 2. Resolve with telemetry_hydrating: true -> shows progress badge & schedules 1500ms refetch
+  nextResolver({
+    summary: { total_runs: 2, total_requests_succeeded: 50, total_requests_failed: 1, total_bytes_downloaded: 4096 },
+    by_project: [],
+    by_worker: [],
+    by_template: [],
+    recent_runs: [],
+    telemetry_hydrating: true,
+    telemetry_hydrated_count: 2,
+    telemetry_total_count: 10,
+  });
+  await coldPromise;
+  assert.match(h.nodes.get("metrics-status").textContent, /2\/10/, "hydrating state must surface progress count");
+  assert.ok(h.scheduledTimeouts.some((t) => t.ms === 1500), "telemetry_hydrating must schedule 1500ms refetch");
+
+  // 3. Leaving Tab 2 clears live & hydrate timers
+  h.run('switchTpDashTab("overview")');
+  assert.equal(h.run("metricsHydrateTimer"), null, "leaving Tab 2 must clear metricsHydrateTimer");
+  assert.equal(h.run("metricsLivePollTimer"), null, "leaving Tab 2 must clear metricsLivePollTimer");
+
+  // 4. Returning to Tab 2 within 8s TTL keeps SWR cache and skips redundant fetch
+  h.run('tpActiveDashTab = "perf";');
+  const beforeCalls = metricsCalls;
+  nextMode = "ok";
+  await h.run("loadMetrics({ respectTtl: true })");
+  assert.equal(metricsCalls, beforeCalls, "8s fresh TTL must skip redundant /metrics/overview request");
+
+  // 5. buildGranularityBuckets must NOT fall back to cache.runs when recent_runs is []
+  const emptyBuckets = h.run(`
+    cache.runs = [{ run_id: "stale", state: "SUCCEEDED", created_at: new Date().toISOString() }];
+    buildGranularityBuckets({ recent_runs: [] }, "hour").reduce((acc, b) => acc + (b.total_runs || 0), 0);
+  `);
+  assert.equal(emptyBuckets, 0, "empty recent_runs array must not fall back to unfiltered cache.runs");
+
+  // 6. updatePermissions must preserve dataset.condDisabled on metric-delete buttons
+  h.run('const delBtn = $("metrics-runs-delete"); delBtn.dataset.condDisabled = "true"; delBtn.disabled = true; updatePermissions();');
+  assert.equal(h.nodes.get("metrics-runs-delete").disabled, true, "updatePermissions must respect dataset.condDisabled");
+
+  // 7. Error state renders visible Retry button that retries force load
+  nextMode = "fail";
+  await h.run("loadMetrics({ force: true, swallowError: true })");
+  assert.match(h.nodes.get("metrics-status").textContent, /加载采集指标失败/);
+  const retryBtns = childrenByLabel(h.nodes.get("metrics-status"), "重试");
+  assert.equal(retryBtns.length, 1, "failed metrics load must expose a clickable Retry button");
+  nextMode = "ok";
+  await retryBtns[0].click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.nodes.get("metric-runs").textContent, "1");
+  h.run("resetWorkspaceSessionState();");
+});
+
+
+test("Projects SHA collision fix, Cmd+K RBAC + keyboard nav, EN Settings subpane round-trip, and Workflow DAG cycle + 3-state topology", async () => {
+  const settingsPage = new Element("section");
+  settingsPage.className = "page";
+  settingsPage.dataset.view = "settings";
+  const settingsH2 = new Element("h2");
+  settingsH2.textContent = "全局变量与密钥";
+  const settingsSub = new Element("p");
+  settingsSub.className = "subcopy";
+  settingsSub.textContent = "集中维护跨节点爬虫任务的全局 API 密钥、代理配置与脱敏环境变量。";
+  settingsPage.querySelector = (sel) => (sel === ".page-heading h2" ? settingsH2 : sel === ".page-heading .subcopy" ? settingsSub : null);
+
+  const h = setupRealBrowserHarness(null, {
+    hash: "#/projects",
+    querySelector: (sel) =>
+      sel === '.page[data-view="settings"] .page-heading h2' ? settingsH2 :
+      sel === '.page[data-view="settings"] .page-heading .subcopy' ? settingsSub :
+      sel === ".page.active" ? settingsPage : null,
+    querySelectorAll: (sel) => sel === ".page[data-view]" ? [settingsPage] : [],
+  });
+
+  // 1. Projects SHA collision fix: 64-hex p.latest never leaks into Created/Updated timestamps
+  const sha64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
+  h.run(`
+    role = "admin";
+    tpProjectCardsCache = [{
+      project_id: "sha-proj", description: "SHA guard test", source_kind: "zip", workdir: "/",
+      versions: 2, latest: "${sha64}", created_at: "", updated_at: "", worker_id: "node-1", collaborators: ["admin"], task_count: 1, tags: []
+    }];
+    renderTpProjectCards();
+  `);
+  const projGrid = h.nodes.get("tp-project-cards-grid");
+  assert.doesNotMatch(projGrid.textContent, new RegExp(sha64.slice(0, 16)), "64-hex SHA must never render as timestamp");
+  const collabBtns = childrenByLabel(projGrid, "协作者");
+  assert.equal(collabBtns.length, 1);
+  assert.match(collabBtns[0].className, /secondary-button/, "Collaborator button must use secondary-button");
+
+  // 2. Cmd+K RBAC gating + keyboard ArrowDown/ArrowUp navigation
+  h.run(`
+    role = "viewer";
+    currentAllowedPaths = ["/", "/tasks"];
+    runGlobalCommandSearch("总览");
+  `);
+  const cmdPop = h.nodes.get("global-command-results");
+  assert.match(cmdPop.textContent, /集群概览/);
+  h.run('runGlobalCommandSearch("用户");');
+  assert.doesNotMatch(cmdPop.textContent, /用户角色/, "Cmd+K must hide routes outside currentAllowedPaths");
+  h.run('runGlobalCommandSearch("*");');
+  assert.doesNotMatch(cmdPop.textContent, /系统维护|用户角色|环境管理/, "Cmd+K must gate restricted views");
+
+  // Search a broad token returning >=2 allowed items to test ArrowDown / ArrowUp
+  h.run(`
+    role = "admin";
+    currentAllowedPaths = [];
+    runGlobalCommandSearch("管理");
+  `);
+  const cmdInput = h.nodes.get("global-command-input");
+  const keydownH = (cmdInput.events.keydown || [])[0];
+  assert.ok(keydownH, "Cmd+K input must bind keydown handler");
+  assert.equal(h.run("cmdPaletteSelectedIndex"), 0, "first match is pre-selected");
+  keydownH({ key: "ArrowDown", preventDefault() {} });
+  assert.equal(h.run("cmdPaletteSelectedIndex"), 1);
+  keydownH({ key: "ArrowUp", preventDefault() {} });
+  assert.equal(h.run("cmdPaletteSelectedIndex"), 0);
+
+  // 3. EN / ZH Settings subpane round-trip
+  h.run(`
+    role = "admin";
+    currentAllowedPaths = [];
+    currentPage = "settings";
+    showTpSettingsSubPane("maintenance", { skipLoad: true });
+  `);
+  assert.equal(settingsH2.textContent, "系统维护");
+  assert.equal(h.nodes.get("page-title").textContent, "系统维护");
+  h.nodes.get("tp-lang-toggle").events.click[0](); // -> EN
+  assert.equal(settingsH2.textContent, "System Maintenance");
+  assert.equal(h.nodes.get("page-title").textContent, "System Maintenance");
+  h.run('showTpSettingsSubPane("envvar", { skipLoad: true });');
+  assert.equal(settingsH2.textContent, "Global Env Vars");
+  assert.equal(h.nodes.get("page-title").textContent, "Global Env Vars");
+  h.nodes.get("tp-lang-toggle").events.click[0](); // -> ZH
+  assert.equal(settingsH2.textContent, "全局变量与密钥");
+  assert.equal(h.nodes.get("page-title").textContent, "全局变量与密钥");
+  assert.notEqual(h.nodes.get("page-title").textContent, "个人资料");
+
+  // 4. Workflow DAG cycle detection + monotonic IDs + 3-state topology & detail close
+  h.run("openTpProWorkflowCanvas(null);");
+  assert.match(h.nodes.get("app-shell").className, /sp-wfc-focus-mode/, "opening DAG canvas must toggle focus mode");
+  const cycleBlocked = h.run('wouldCreateWfcCycle("script_2", "script_1")');
+  assert.equal(cycleBlocked, true, "reverse edge script_2 -> script_1 must be rejected as cycle");
+  const seq1 = h.run("nextTpWfcNodeSeq()");
+  const seq2 = h.run("nextTpWfcNodeSeq()");
+  assert.ok(seq2 > seq1 && seq1 >= 3, "monotonic node ID sequence must advance past existing nodes");
+
+  h.run(`
+    openTpWorkflowRunTopologyView(
+      {
+        workflow_id: "wf-demo",
+        canvas_nodes: [
+          { node_id: "start_1", node_type: "start", label: "开始", x: 30, y: 120 },
+          { node_id: "script_1", node_type: "script", label: "抓取", x: 240, y: 120 },
+          { node_id: "script_2", node_type: "script", label: "解析", x: 520, y: 120 },
+          { node_id: "end_1", node_type: "end", label: "结束", x: 800, y: 120 },
+        ],
+        canvas_edges: [
+          { from: "start_1", to: "script_1" },
+          { from: "script_1", to: "script_2" },
+          { from: "script_2", to: "end_1" },
+        ],
+      },
+      { status: "failed", node_results: [{ node_id: "script_1", node_type: "script", status: "failed", duration_ms: 42, error: "boom" }] }
+    );
+  `);
+  const topoLayer = h.nodes.get("tp-wfrt-nodes-layer");
+  assert.equal(topoLayer.children.length, 4);
+  assert.match(topoLayer.children[1].className, /tp-wfc-node-fail/);
+  assert.match(topoLayer.children[2].className, /tp-wfc-node-skip/, "unexecuted downstream node must render skipped state");
+  await topoLayer.children[2].click();
+  assert.equal(h.nodes.get("tp-wfrt-node-detail").hidden, false);
+  assert.match(h.nodes.get("tp-wfrt-detail-pre").textContent, /未被执行/);
+  await h.nodes.get("tp-wfrt-detail-close").click();
+  assert.equal(h.nodes.get("tp-wfrt-node-detail").hidden, true);
+  h.run("resetWorkspaceSessionState();");
 });

@@ -13,6 +13,7 @@ import re
 import os
 import threading
 import time
+from uuid import uuid4
 import anyio
 from typing import Literal
 
@@ -993,7 +994,7 @@ class RuntimeDebugCodeRequest(BaseModel):
 
 class TaskPyroWorkflowSaveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    workflow_id: str
+    workflow_id: str = ""
     name: str
     description: str = ""
     exec_mode: Literal["SEQ", "PARALLEL"] = "SEQ"
@@ -1060,15 +1061,25 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         if not hasattr(service, "execute_unattended_patrol"):
             return
         warm_dist = getattr(service, "list_distributed_environments", None)
+        warm_metrics = getattr(service, "warm_recent_runs_telemetry", None)
         with patrol_lock:
             existing = patrol_state["thread"]
             if existing is not None and existing.is_alive():
                 return
             stop_ev = threading.Event()
             delay = patrol_initial_delay if initial_delay is None else initial_delay
+            if callable(warm_metrics):
+                def _warm_metrics_bg():
+                    if stop_ev.wait(2.0):
+                        return
+                    try:
+                        warm_metrics(limit=100, batch_size=5, stop_event=stop_ev)
+                    except Exception:
+                        pass
+                threading.Thread(target=_warm_metrics_bg, name="sp-metrics-warm", daemon=True).start()
             if callable(warm_dist):
                 def _warm_dist_bg():
-                    if stop_ev.wait(45.0):
+                    if stop_ev.wait(5.0):
                         return
                     try:
                         warm_dist()
@@ -1209,37 +1220,70 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         u_role = session_user["role"]
         mapped_role = "viewer" if u_role == "readonly" else "operator"
         allowed_p = tuple(session_user.get("allowed_paths") or ())
-        # Enforce page-level RBAC on mutating requests for non-admin DB users
+        # Enforce page-level RBAC on mutating requests and sensitive GETs for non-admin DB users
         self_service_paths = {"/api/v1/me", "/api/v1/users/logout", "/api/v1/users/me/password"}
-        if u_role != "admin" and request.method != "GET" and request.url.path not in self_service_paths:
+        if u_role != "admin" and "*" not in allowed_p and request.url.path not in self_service_paths:
             req_path = request.url.path
-            route_gate = (
-                ("/api/v1/users", ("/users",)),
-                ("/api/v1/access", ("/users",)),
-                ("/api/v1/projects", ("/projects",)),
-                ("/api/v1/deployments", ("/projects",)),
-                ("/api/v1/runs", ("/tasks",)),
-                ("/api/v1/schedules", ("/tasks", "/workflows")),
-                ("/api/v1/workflows", ("/tasks", "/workflows")),
-                ("/api/v1/environments", ("/environments",)),
-                ("/api/v1/templates", ("/environments", "/tasks", "/python-versions")),
-                ("/api/v1/workers", ("/distribution",)),
-                ("/api/v1/files", ("/settings", "/settings/persistent-files")),
-                ("/api/v1/alerts", ("/alerts",)),
-                ("/api/v1/spiderpro/tasks", ("/tasks",)),
-                ("/api/v1/spiderpro/workflows", ("/tasks", "/workflows")),
-                ("/api/v1/spiderpro/alerts", ("/alerts",)),
-                ("/api/v1/taskpyro/tasks", ("/tasks",)),
-                ("/api/v1/taskpyro/workflows", ("/tasks", "/workflows")),
-                ("/api/v1/taskpyro/alerts", ("/alerts",)),
-                ("/api/v1/ai", ("/", "/chat", "/settings")),
-                ("/api/v1/logs", ("/settings", "/tasks", "/logs")),
-                ("/api/v1/settings", ("/settings",)),
-                ("/api/v1/audit", ("/users", "/audit")),
-            )
-            for prefix, tp_paths in route_gate:
-                if req_path.startswith(prefix) and not any(tp in allowed_p for tp in tp_paths):
-                    raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+            if request.method != "GET":
+                route_gate = (
+                    ("/api/v1/workers/schedule-check", ("/distribution", "/alerts")),
+                    ("/api/v1/ai/bots", ("/alerts", "/chat", "/settings")),
+                    ("/api/v1/ai/settings", ("/settings",)),
+                    ("/api/v1/ai/models", ("/chat", "/settings")),
+                    ("/api/v1/settings/email", ("/alerts", "/settings")),
+                    ("/api/v1/settings/env-vars", ("/settings", "/settings/env-vars")),
+                    ("/api/v1/users", ("/users",)),
+                    ("/api/v1/access", ("/users",)),
+                    ("/api/v1/projects", ("/projects",)),
+                    ("/api/v1/deployments", ("/projects",)),
+                    ("/api/v1/runs", ("/tasks",)),
+                    ("/api/v1/schedules", ("/tasks", "/workflows")),
+                    ("/api/v1/workflows", ("/tasks", "/workflows")),
+                    ("/api/v1/environments", ("/environments",)),
+                    ("/api/v1/templates", ("/environments", "/tasks", "/python-versions")),
+                    ("/api/v1/workers", ("/distribution",)),
+                    ("/api/v1/files", ("/settings", "/settings/persistent-files")),
+                    ("/api/v1/alerts", ("/alerts",)),
+                    ("/api/v1/notifications", ("/alerts", "/settings")),
+                    ("/api/v1/spiderpro/tasks", ("/tasks",)),
+                    ("/api/v1/spiderpro/workflows", ("/tasks", "/workflows")),
+                    ("/api/v1/spiderpro/alerts", ("/alerts",)),
+                    ("/api/v1/taskpyro/tasks", ("/tasks",)),
+                    ("/api/v1/taskpyro/workflows", ("/tasks", "/workflows")),
+                    ("/api/v1/taskpyro/alerts", ("/alerts",)),
+                    ("/api/v1/ai", ("/", "/chat", "/settings")),
+                    ("/api/v1/logs", ("/settings", "/tasks", "/logs")),
+                    ("/api/v1/settings", ("/settings",)),
+                    ("/api/v1/audit", ("/users", "/audit")),
+                )
+                for prefix, tp_paths in route_gate:
+                    if req_path.startswith(prefix):
+                        if not any(tp in allowed_p for tp in tp_paths):
+                            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+                        break
+            else:
+                sensitive_get_gate = (
+                    ("/api/v1/workers/schedule-check", ("/distribution", "/alerts")),
+                    ("/api/v1/settings/env-vars", ("/settings", "/settings/env-vars")),
+                    ("/api/v1/settings/email", ("/alerts", "/settings")),
+                    ("/api/v1/settings", ("/settings",)),
+                    ("/api/v1/users", ("/users",)),
+                    ("/api/v1/access", ("/users",)),
+                    ("/api/v1/audit", ("/users", "/audit")),
+                    ("/api/v1/ai/settings", ("/alerts", "/chat", "/settings")),
+                    ("/api/v1/ai", ("/chat", "/settings")),
+                    ("/api/v1/notifications", ("/alerts", "/settings")),
+                    ("/api/v1/alerts", ("/alerts",)),
+                    ("/api/v1/spiderpro/alerts", ("/alerts",)),
+                    ("/api/v1/taskpyro/alerts", ("/alerts",)),
+                    ("/api/v1/files", ("/settings", "/settings/persistent-files")),
+                    ("/api/v1/logs", ("/settings", "/tasks", "/logs")),
+                )
+                for prefix, tp_paths in sensitive_get_gate:
+                    if req_path.startswith(prefix):
+                        if not any(tp in allowed_p for tp in tp_paths):
+                            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+                        break
         return Credential(
             actor_id=session_user["username"],
             role=mapped_role,
@@ -1262,19 +1306,72 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
         return p
 
-    def _check_project_scope(p: Credential, project_id: str) -> None:
+    def _is_project_scoped(p: Credential) -> bool:
         eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
-        if eff_tp == "admin":
-            return
-        if p.allowed_projects and "*" not in p.allowed_projects and project_id not in p.allowed_projects:
+        return eff_tp != "admin" and bool(p.allowed_projects) and "*" not in p.allowed_projects
+
+    def _is_env_scoped(p: Credential) -> bool:
+        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
+        return eff_tp != "admin" and bool(p.allowed_environments) and "*" not in p.allowed_environments
+
+    def _is_project_allowed(p: Credential, project_id: str | None) -> bool:
+        if not _is_project_scoped(p):
+            return True
+        return bool(project_id) and str(project_id) in p.allowed_projects
+
+    def _is_env_allowed(p: Credential, profile_id: str | None) -> bool:
+        if not _is_env_scoped(p):
+            return True
+        return bool(profile_id) and str(profile_id) in p.allowed_environments
+
+    def _check_project_scope(p: Credential, project_id: str) -> None:
+        if not _is_project_allowed(p, project_id):
             raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
 
     def _check_env_scope(p: Credential, profile_id: str) -> None:
-        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
-        if eff_tp == "admin":
-            return
-        if p.allowed_environments and "*" not in p.allowed_environments and profile_id not in p.allowed_environments:
+        if not _is_env_allowed(p, profile_id):
             raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+
+    def _enforce_workflow_nodes_scope(p: Credential, nodes: list | None) -> None:
+        if not _is_project_scoped(p) and not _is_env_scoped(p):
+            return
+        for nd in (nodes or []):
+            if not isinstance(nd, dict):
+                continue
+            npid = str(nd.get("project_id") or "").strip()
+            neid = str(nd.get("env_id") or "").strip()
+            if npid:
+                _check_project_scope(p, npid)
+            if neid:
+                _check_env_scope(p, neid)
+
+    def _enforce_workflow_id_scope(p: Credential, workflow_id: str) -> None:
+        if not _is_project_scoped(p) and not _is_env_scoped(p):
+            return
+        nodes = None
+        if hasattr(service, "_latest_entity_map"):
+            try:
+                ent = (service._latest_entity_map("workflow") or {}).get(workflow_id)
+                if isinstance(ent, dict):
+                    nodes = (ent.get("payload") or {}).get("canvas_nodes")
+            except Exception:
+                nodes = None
+        if nodes is None and hasattr(service, "list_taskpyro_workflows"):
+            try:
+                for wf in (service.list_taskpyro_workflows() or {}).get("workflows", []):
+                    if wf.get("workflow_id") == workflow_id:
+                        nodes = wf.get("canvas_nodes")
+                        break
+            except Exception:
+                nodes = None
+        if nodes:
+            _enforce_workflow_nodes_scope(p, nodes)
+
+    def _scoped_ai_session_id(p: Credential, raw_session_id: str) -> str:
+        clean = re.sub(r"[^A-Za-z0-9._-]", "", (raw_session_id or "default"))[:32] or "default"
+        actor_part = re.sub(r"[^A-Za-z0-9._-]", "_", str(p.actor_id or "user"))[:28] or "user"
+        prefix = f"{actor_part}__"
+        return clean if clean.startswith(prefix) else f"{prefix}{clean}"[:64]
 
     _login_rate_lock = threading.Lock()
     _login_failures: dict[str, list[float]] = {}
@@ -1473,6 +1570,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/environments/runtimes/{profile_id}/packages")
     def list_runtime_pip_packages(profile_id: str, p: Credential = Depends(principal)):
+        _check_env_scope(p, profile_id)
         return service.list_runtime_packages(profile_id)
 
     @app.post("/api/v1/environments/runtimes/{profile_id}/packages", status_code=201)
@@ -1501,6 +1599,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/environments/runtimes/{profile_id}/npm-packages")
     def list_runtime_npm_pkgs(profile_id: str, p: Credential = Depends(principal)):
+        _check_env_scope(p, profile_id)
         return service.list_runtime_npm_packages(profile_id)
 
     @app.post("/api/v1/environments/runtimes/{profile_id}/npm-packages", status_code=201)
@@ -1555,7 +1654,10 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/environments/distributed")
     def get_distributed_environments(p: Credential = Depends(principal)):
-        return service.list_distributed_environments()
+        res = service.list_distributed_environments()
+        if _is_env_scoped(p) and isinstance(res, dict) and isinstance(res.get("environments"), list):
+            res = dict(res, environments=[e for e in res["environments"] if _is_env_allowed(p, e.get("profile_id"))])
+        return res
 
     @app.post("/api/v1/environments/discover")
     def discover_node_environments(
@@ -1577,6 +1679,9 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
+        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
+        if body.collaborator_usernames and eff_tp != "admin":
+            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
         return service.create_distributed_environment(
             p.actor_id, body.env_name, body.worker_ids,
             python_enabled=body.python_enabled, python_version=body.python_version, python_path=body.python_path,
@@ -1679,6 +1784,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/environments/runtimes/{profile_id}/install-logs")
     def get_runtime_install_logs(profile_id: str, p: Credential = Depends(principal)):
+        _check_env_scope(p, profile_id)
         return service.get_env_install_logs(profile_id)
 
     @app.post("/api/v1/environments/runtimes/{profile_id}/admin")
@@ -1703,7 +1809,10 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/projects/cards")
     def get_project_cards(p: Credential = Depends(principal)):
-        return service.list_projects_enriched()
+        res = service.list_projects_enriched()
+        if _is_project_scoped(p) and isinstance(res, dict) and isinstance(res.get("projects"), list):
+            res = dict(res, projects=[pr for pr in res["projects"] if _is_project_allowed(p, pr.get("project_id"))])
+        return res
 
     @app.post("/api/v1/projects/git-sync", status_code=201)
     def save_and_sync_git_project(
@@ -1722,23 +1831,25 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             auth_username=body.auth_username, auth_secret=body.auth_secret,
             auto_deploy=body.auto_deploy, key=idempotency_key,
         )
-        if body.auto_deploy and res.get("archive_sha256") and deployment_ledger is not None:
-            deployed_cnt = 0
-            for w in service.list_workers():
-                if w.get("online"):
-                    try:
-                        deployment_ledger.issue(p.actor_id, w["worker_id"], body.project_id, res["archive_sha256"], f"{idempotency_key[:88]}-gd-{w['worker_id']}"[:128], 86400)
-                        deployed_cnt += 1
-                    except Exception:
-                        pass
-            res["deployed_workers"] = deployed_cnt
-        if res.get("project_version_id") and hasattr(service, "_auto_sync_project_tasks_version"):
-            try:
+        if body.source_kind == "zip":
+            deployed_wids: set[str] = set()
+            if body.auto_deploy and res.get("archive_sha256") and deployment_ledger is not None and not int(res.get("deployed_workers") or 0):
+                deployed_cnt = 0
+                for w in service.list_workers():
+                    if w.get("online"):
+                        try:
+                            deployment_ledger.issue(p.actor_id, w["worker_id"], body.project_id, res["archive_sha256"], f"{idempotency_key[:88]}-gd-{w['worker_id']}"[:128], 86400)
+                            deployed_cnt += 1
+                            deployed_wids.add(str(w["worker_id"]))
+                        except Exception:
+                            pass
+                res["deployed_workers"] = deployed_cnt
+            if res.get("project_version_id") and res.get("archive_sha256") and hasattr(service, "_auto_sync_project_tasks_version"):
                 res["synced_tasks"] = service._auto_sync_project_tasks_version(
-                    p.actor_id, project_id, res["project_version_id"], key=f"{idempotency_key[:92]}-gpsync",
+                    p.actor_id, body.project_id, res["project_version_id"], res["archive_sha256"],
+                    f"{idempotency_key[:92]}-gpsync",
+                    deployed_worker_ids=deployed_wids if (body.auto_deploy and deployment_ledger is not None) else None,
                 )
-            except Exception:
-                res["synced_tasks"] = 0
         return res
 
     @app.post("/api/v1/projects/{project_id}/git-pull")
@@ -1751,7 +1862,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         _check_project_scope(p, project_id)
         res = service.pull_git_project_now(p.actor_id, project_id, key=idempotency_key)
-        if res.get("archive_sha256") and deployment_ledger is not None:
+        if res.get("archive_sha256") and deployment_ledger is not None and not int(res.get("deployed_workers") or 0):
             deployed_cnt = 0
             for w in service.list_workers():
                 if w.get("online"):
@@ -1764,13 +1875,6 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                     except Exception:
                         pass
             res["deployed_workers"] = deployed_cnt
-        if res.get("project_version_id") and hasattr(service, "_auto_sync_project_tasks_version"):
-            try:
-                res["synced_tasks"] = service._auto_sync_project_tasks_version(
-                    p.actor_id, project_id, res["project_version_id"], key=f"{idempotency_key[:92]}-gpsync",
-                )
-            except Exception:
-                res["synced_tasks"] = 0
         return res
 
     @app.get("/api/v1/environments/python-versions")
@@ -1810,9 +1914,10 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     @app.post("/api/v1/workflows/hooks/{hook_token}")
     def trigger_wf_by_public_hook(
         hook_token: str, body: WorkflowWebhookPublicTriggerRequest, request: Request,
-        idempotency_key: str = Header(default="hook-auto", alias="Idempotency-Key", min_length=1, max_length=128),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", min_length=1, max_length=128),
     ):
-        return service.trigger_workflow_by_webhook(hook_token, body.trace_id, body.node_inputs, key=idempotency_key)
+        eff_key = idempotency_key or uuid4().hex
+        return service.trigger_workflow_by_webhook(hook_token, body.trace_id, body.node_inputs, key=eff_key)
 
     @app.get("/api/v1/logs/files")
     def get_task_log_files(days: int | None = Query(default=None, ge=1, le=3650), p: Credential = Depends(principal)):
@@ -1838,7 +1943,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     def update_ai_settings(
         body: AIProviderConfigRequest, request: Request,
         idempotency_key: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
-        p: Credential = Depends(operator),
+        p: Credential = Depends(admin_principal),
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
@@ -1862,17 +1967,17 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/ai/messages")
     def get_ai_messages(session_id: str = "default", p: Credential = Depends(principal)):
-        return service.list_ai_chat_messages(session_id)
+        return service.list_ai_chat_messages(_scoped_ai_session_id(p, session_id))
 
     @app.post("/api/v1/ai/chat")
-    def send_ai_chat(body: AIChatSendRequest, p: Credential = Depends(principal)):
+    def send_ai_chat(body: AIChatSendRequest, p: Credential = Depends(operator)):
         return service.send_ai_chat_message(
-            p.actor_id, body.session_id, body.prompt, body.provider, body.thinking_mode,
+            p.actor_id, _scoped_ai_session_id(p, body.session_id), body.prompt, body.provider, body.thinking_mode,
         )
 
     @app.post("/api/v1/ai/messages/clear")
     def clear_ai_messages(session_id: str = "default", p: Credential = Depends(operator)):
-        return service.clear_ai_chat_messages(session_id)
+        return service.clear_ai_chat_messages(_scoped_ai_session_id(p, session_id))
 
     @app.post("/api/v1/ai/models")
     def fetch_ai_models(body: AIModelsFetchRequest, p: Credential = Depends(operator)):
@@ -1916,7 +2021,10 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         if not host:
             raise ManagementError("MANAGEMENT_SMTP_HOST_REQUIRED")
         merged["smtp_password"] = "" if body.clear_password else ManagementService.resolve_smtp_password(raw_saved, merged, body.smtp_password)
-        if merged.get("from_email") and merged.get("to_emails") and hasattr(service, "_deliver_smtp_email"):
+        eff_sender = str(merged.get("from_email") or merged.get("smtp_user") or "").strip()
+        if eff_sender and merged.get("to_emails") and hasattr(service, "_deliver_smtp_email"):
+            if not merged.get("from_email"):
+                merged["from_email"] = eff_sender
             res = service._deliver_smtp_email(
                 merged,
                 "[SpiderPro] SMTP 邮件告警连通性测试",
@@ -1955,10 +2063,26 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
+        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
+        if eff_tp != "admin" and "*" not in (p.allowed_paths or ()):
+            ent_path_map = {
+                "task": ("/tasks",),
+                "workflow": ("/tasks", "/workflows"),
+                "project": ("/projects",),
+                "node": ("/distribution",),
+                "pyver": ("/environments", "/python-versions"),
+                "notification_config": ("/alerts", "/settings"),
+            }
+            req_paths = ent_path_map.get(body.entity_type, ())
+            if req_paths and not any(tp in (p.allowed_paths or ()) for tp in req_paths):
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
         if body.entity_type == "project":
             _check_project_scope(p, body.entity_id)
         elif body.entity_type == "environment":
             _check_env_scope(p, body.entity_id)
+        elif body.entity_type == "workflow":
+            _enforce_workflow_id_scope(p, body.entity_id)
+            _enforce_workflow_nodes_scope(p, (body.payload or {}).get("canvas_nodes"))
         elif body.entity_type == "task":
             target_proj = str((body.payload or {}).get("project_id") or "").strip()
             if not target_proj and hasattr(service, "_latest_entity_map"):
@@ -1976,7 +2100,17 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     @app.get("/api/v1/spiderpro/tasks")
     @app.get("/api/v1/taskpyro/tasks")
     def get_taskpyro_tasks(p: Credential = Depends(principal)):
-        return service.list_taskpyro_tasks()
+        res = service.list_taskpyro_tasks()
+        if (_is_project_scoped(p) or _is_env_scoped(p)) and isinstance(res, dict) and isinstance(res.get("tasks"), list):
+            kept_t = []
+            for t in res["tasks"]:
+                if not _is_project_allowed(p, t.get("project_id")):
+                    continue
+                if t.get("env_id") and not _is_env_allowed(p, t.get("env_id")):
+                    continue
+                kept_t.append(t)
+            res = dict(res, tasks=kept_t)
+        return res
 
     @app.post("/api/v1/spiderpro/tasks", status_code=201)
     @app.post("/api/v1/taskpyro/tasks", status_code=201)
@@ -2004,7 +2138,23 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     @app.get("/api/v1/spiderpro/workflows")
     @app.get("/api/v1/taskpyro/workflows")
     def get_taskpyro_workflows(p: Credential = Depends(principal)):
-        return service.list_taskpyro_workflows()
+        res = service.list_taskpyro_workflows()
+        if (_is_project_scoped(p) or _is_env_scoped(p)) and isinstance(res, dict) and isinstance(res.get("workflows"), list):
+            kept_w = []
+            for wf in res["workflows"]:
+                ok_wf = True
+                for nd in (wf.get("canvas_nodes") or []):
+                    if not isinstance(nd, dict):
+                        continue
+                    npid = str(nd.get("project_id") or "").strip()
+                    neid = str(nd.get("env_id") or "").strip()
+                    if (npid and not _is_project_allowed(p, npid)) or (neid and not _is_env_allowed(p, neid)):
+                        ok_wf = False
+                        break
+                if ok_wf:
+                    kept_w.append(wf)
+            res = dict(res, workflows=kept_w)
+        return res
 
     @app.post("/api/v1/spiderpro/workflows/save", status_code=201)
     @app.post("/api/v1/taskpyro/workflows/save", status_code=201)
@@ -2015,6 +2165,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
+        _enforce_workflow_nodes_scope(p, body.canvas_nodes)
         return service.save_taskpyro_visual_workflow(
             p.actor_id, body.workflow_id, body.name,
             description=body.description, exec_mode=body.exec_mode, cron_expr=body.cron_expr,
@@ -2031,6 +2182,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     ):
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
+        _enforce_workflow_id_scope(p, workflow_id)
         return service.run_taskpyro_workflow_with_inputs(
             p.actor_id, workflow_id,
             node_inputs=body.node_inputs, trigger_source=body.trigger_source, key=idempotency_key,
@@ -2126,7 +2278,10 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/projects")
     def list_projects(p: Credential = Depends(principal)):
-        return service.list_projects()
+        res = service.list_projects()
+        if _is_project_scoped(p) and isinstance(res, dict) and isinstance(res.get("projects"), list):
+            res = dict(res, projects=[pr for pr in res["projects"] if _is_project_allowed(p, pr.get("project_id"))])
+        return res
 
     @app.get("/api/v1/projects/scaffold-template")
     def get_project_scaffold_template(project_id: str = "custom-business-spider", p: Credential = Depends(principal)):
@@ -2134,6 +2289,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/projects/{project_id}/versions")
     def list_project_versions(project_id: str, p: Credential = Depends(principal)):
+        _check_project_scope(p, project_id)
         return service.list_project_versions(project_id)
 
     @app.get("/api/v1/audit")
@@ -2194,16 +2350,19 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/projects/{project_id}/versions/{archive_sha256}")
     def project_version(project_id: str, archive_sha256: str, p: Credential = Depends(principal)):
+        _check_project_scope(p, project_id)
         return service.get_project_version(project_id, archive_sha256)
 
     @app.get("/api/v1/projects/{project_id}/versions/{archive_sha256}/files")
     def project_files(project_id: str, archive_sha256: str, p: Credential = Depends(principal)):
+        _check_project_scope(p, project_id)
         return service.list_project_files(project_id, archive_sha256)
 
     @app.get("/api/v1/projects/{project_id}/versions/{archive_sha256}/file")
     def project_file(project_id: str, archive_sha256: str,
                      path: str = Query(min_length=1, max_length=4096),
                      p: Credential = Depends(principal)):
+        _check_project_scope(p, project_id)
         return service.get_project_file(project_id, archive_sha256, path)
 
     @app.post("/api/v1/projects/{project_id}/versions/{archive_sha256}/deployments", status_code=201)
@@ -2218,11 +2377,19 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/deployments/{grant_id}")
     def deployment_status(grant_id: str, p: Credential = Depends(principal)):
-        return ledger_required().get(grant_id)
+        res = ledger_required().get(grant_id)
+        if _is_project_scoped(p) and isinstance(res, dict) and res.get("project_id"):
+            _check_project_scope(p, str(res["project_id"]))
+        return res
 
     @app.post("/api/v1/deployments/{grant_id}/revoke")
     def revoke_deployment(grant_id: str, p: Credential = Depends(operator)):
-        return ledger_required().revoke(p.actor_id, grant_id)
+        ledger = ledger_required()
+        if _is_project_scoped(p):
+            grant_info = ledger.get(grant_id)
+            if isinstance(grant_info, dict) and grant_info.get("project_id"):
+                _check_project_scope(p, str(grant_info["project_id"]))
+        return ledger.revoke(p.actor_id, grant_id)
 
     @app.post("/internal/v1/deployments/{grant_id}/receipt")
     async def deployment_receipt(grant_id: str, body: DeploymentReceiptRequest, request: Request):
@@ -2372,15 +2539,32 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/runs/{run_id}")
     def run(run_id: str, p: Credential = Depends(principal)):
-        return service.get_run(run_id)
+        res = service.get_run(run_id)
+        if _is_project_scoped(p) and isinstance(res, dict):
+            proj_id = str(res.get("project_version_id") or "").split("@", 1)[0]
+            if proj_id:
+                _check_project_scope(p, proj_id)
+        return res
 
     @app.get("/api/v1/runs")
     def runs_list(limit: int = Query(default=20, ge=1, le=100), p: Credential = Depends(principal)):
-        return {"runs": service.list_runs(limit)}
+        rows = service.list_runs(limit)
+        if _is_project_scoped(p) and isinstance(rows, list):
+            rows = [r for r in rows if _is_project_allowed(p, str(r.get("project_version_id") or "").split("@", 1)[0])]
+        return {"runs": rows}
 
     @app.get("/api/v1/schedules")
     def schedules_list(limit: int = Query(default=50, ge=1, le=100), p: Credential = Depends(principal)):
-        return service.list_schedules(limit)
+        res = service.list_schedules(limit)
+        if _is_project_scoped(p) and isinstance(res, dict) and isinstance(res.get("schedules"), list):
+            res = dict(
+                res,
+                schedules=[
+                    s for s in res["schedules"]
+                    if _is_project_allowed(p, str(s.get("project_version_id") or "").split("@", 1)[0])
+                ],
+            )
+        return res
 
     @app.post("/api/v1/schedules", status_code=201)
     def create_schedule(body: ScheduleCreateRequest, request: Request,
@@ -2402,7 +2586,14 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/schedules/{schedule_id}")
     def schedule_detail(schedule_id: str, p: Credential = Depends(principal)):
-        return service.get_schedule(schedule_id)
+        res = service.get_schedule(schedule_id)
+        if _is_project_scoped(p) and isinstance(res, dict):
+            proj_id = str(res.get("project_version_id") or "").split("@", 1)[0]
+            if proj_id:
+                _check_project_scope(p, proj_id)
+            elif res.get("template_id"):
+                _enforce_template_project_scope(p, str(res["template_id"]))
+        return res
 
     @app.post("/api/v1/schedules/{schedule_id}/state")
     def schedule_state(schedule_id: str, body: ScheduleStateRequest, request: Request,
@@ -2424,10 +2615,14 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
 
     @app.get("/api/v1/environments")
     def environments_list(limit: int = Query(default=50, ge=1, le=100), p: Credential = Depends(principal)):
-        return service.list_environments(limit)
+        res = service.list_environments(limit)
+        if _is_env_scoped(p) and isinstance(res, dict) and isinstance(res.get("runtimes"), list):
+            res = dict(res, runtimes=[r for r in res["runtimes"] if _is_env_allowed(p, r.get("profile_id"))])
+        return res
 
     @app.get("/api/v1/environments/runtimes/{profile_id}")
     def runtime_detail(profile_id: str, p: Credential = Depends(principal)):
+        _check_env_scope(p, profile_id)
         return service.get_runtime_profile(profile_id)
 
     @app.post("/api/v1/environments/browsers", status_code=201)
@@ -2748,6 +2943,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     @app.get("/api/v1/projects/{project_id}/pointers")
     def project_pointers(project_id: str, limit: int = Query(default=50, ge=1, le=100),
                          p: Credential = Depends(principal)):
+        _check_project_scope(p, project_id)
         return service.list_project_pointers(project_id, limit)
 
     @app.post("/api/v1/projects/{project_id}/pointers", status_code=201)

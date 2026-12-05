@@ -632,6 +632,180 @@ class ProxyAllowlistAndLogScopePerfTests(unittest.TestCase):
         self.assertEqual(len(delta_sqls), 1)
         self.assertEqual(delta_sqls[0][1], ("run-att", "att-2", "STDOUT", 0))
 
+    def test_terminal_sealed_telemetry_cache_zero_sql_on_warm_calls(self):
+        from collections import OrderedDict
+        from datetime import datetime, timedelta, timezone
+
+        svc = object.__new__(mgmt_service.ManagementService)
+        svc._telemetry_cache = OrderedDict()
+        svc._telemetry_cache_lock = threading.Lock()
+        svc._telemetry_cache_max = 4096
+
+        old_done = datetime.now(timezone.utc) - timedelta(seconds=30)
+        run_meta = {
+            "run-sealed-1": {"state": "SUCCEEDED", "finished_at": old_done, "attempt_id": "att-1"},
+            "run-sealed-empty": {"state": "FAILED", "finished_at": old_done, "attempt_id": "att-2"},
+        }
+
+        class _ColdCur:
+            def __init__(self):
+                self.sqls = []
+                self._res = []
+
+            def execute(self, sql, params=None):
+                self.sqls.append((sql, params))
+                if "COUNT(*) AS rec_cnt" in sql:
+                    self._res = [{
+                        "run_id": "run-sealed-1",
+                        "attempt_id": "att-1",
+                        "stream": "STDOUT",
+                        "rec_cnt": 1,
+                        "min_seq": 0,
+                        "max_seq": 0,
+                    }]
+                else:
+                    self._res = [{
+                        "run_id": "run-sealed-1",
+                        "stream": "STDOUT",
+                        "seq": 0,
+                        "data": b"progress=3/5\n",
+                    }]
+
+            def fetchall(self):
+                return list(self._res)
+
+        cold_cur = _ColdCur()
+        t1 = svc._get_runs_telemetry_cached(
+            cold_cur, ["run-sealed-1", "run-sealed-empty"], run_meta=run_meta,
+        )
+        self.assertEqual(t1["run-sealed-1"]["progress_current"], 3)
+        self.assertEqual(t1["run-sealed-1"]["progress_total"], 5)
+        self.assertGreaterEqual(len(cold_cur.sqls), 1)
+        # Both runs (with rows and with zero rows) must be sealed without storing _RunTelemetryAccumulator.
+        for rk in ("run-sealed-1", "run-sealed-empty"):
+            entry = svc._telemetry_cache[(rk, ("STDOUT", "STDERR", "EVENT"))]
+            self.assertEqual(entry[0], "SEALED")
+            self.assertFalse(any(isinstance(x, mgmt_service._RunTelemetryAccumulator) for x in entry))
+
+        class _ZeroSqlCur:
+            def execute(self, sql, params=None):
+                raise AssertionError(f"Expected 0 SQL on warm sealed terminal runs, got: {sql}")
+
+            def fetchall(self):
+                return []
+
+        stats = {}
+        t2 = svc._get_runs_telemetry_cached(
+            _ZeroSqlCur(), ["run-sealed-1", "run-sealed-empty"],
+            run_meta=run_meta, stats_out=stats,
+        )
+        self.assertEqual(t2["run-sealed-1"]["progress_current"], 3)
+        self.assertFalse(stats["hydrating"])
+        self.assertEqual(stats["hydrated_count"], 2)
+        self.assertEqual(stats["total_count"], 2)
+
+    def test_bounded_cold_hydration_defers_older_runs_and_schedules_bg(self):
+        from collections import OrderedDict
+        from datetime import datetime, timedelta, timezone
+
+        svc = object.__new__(mgmt_service.ManagementService)
+        svc._telemetry_cache = OrderedDict()
+        svc._telemetry_cache_lock = threading.Lock()
+        svc._telemetry_cache_max = 4096
+        scheduled_batches = []
+        svc._schedule_telemetry_hydration = lambda ids, *, include_stderr=True, run_meta=None: scheduled_batches.append(
+            (list(ids), include_stderr, dict(run_meta or {}))
+        )
+
+        old_done = datetime.now(timezone.utc) - timedelta(seconds=30)
+        run_ids = ["run-cold-1", "run-cold-2", "run-cold-3"]
+        run_meta = {
+            rid: {"state": "SUCCEEDED", "finished_at": old_done, "attempt_id": f"att-{idx}"}
+            for idx, rid in enumerate(run_ids, 1)
+        }
+
+        class _FetchManyCur:
+            def __init__(self):
+                self._res = []
+                self._consumed = False
+
+            def execute(self, sql, params=None):
+                self._consumed = False
+                if "COUNT(*) AS rec_cnt" in sql:
+                    self._res = [
+                        {
+                            "run_id": rid,
+                            "attempt_id": run_meta[rid]["attempt_id"],
+                            "stream": "STDOUT",
+                            "rec_cnt": 1,
+                            "min_seq": 0,
+                            "max_seq": 0,
+                        }
+                        for rid in run_ids
+                    ]
+                else:
+                    rid = params[0]
+                    self._res = [{
+                        "run_id": rid,
+                        "stream": "STDOUT",
+                        "seq": 0,
+                        "data": b"progress=1/2\n",
+                    }]
+
+            def fetchall(self):
+                return list(self._res)
+
+            def fetchmany(self, size=512):
+                if self._consumed:
+                    return []
+                self._consumed = True
+                return list(self._res)
+
+        stats = {}
+        out = svc._get_runs_telemetry_cached(
+            _FetchManyCur(), run_ids,
+            run_meta=run_meta, max_cold_seconds=0.0, stats_out=stats,
+        )
+        # First run parsed immediately; remaining 2 deferred to single-flight background hydrator.
+        self.assertIn("run-cold-1", out)
+        self.assertNotIn("run-cold-2", out)
+        self.assertTrue(stats["hydrating"])
+        self.assertEqual(stats["hydrated_count"], 1)
+        self.assertEqual(stats["total_count"], 3)
+        self.assertEqual(len(scheduled_batches), 1)
+        self.assertEqual([item[0] for item in scheduled_batches[0][0]], ["run-cold-2", "run-cold-3"])
+
+    def test_unified_audit_prunes_branches_and_pushes_sql_filters(self):
+        from contextlib import contextmanager
+
+        svc = object.__new__(mgmt_service.ManagementService)
+        captured = []
+
+        class _AuditCur:
+            def execute(self, sql, params=None):
+                captured.append((sql, params))
+
+            def fetchall(self):
+                return []
+
+        @contextmanager
+        def fake_tx():
+            yield _AuditCur()
+
+        svc.transaction = fake_tx
+        rows = svc.list_unified_audit(limit=20, module="SETTINGS", actor_id="alice", q="smtp_100%")
+        self.assertEqual(rows["events"], [])
+        self.assertEqual(len(captured), 1)
+        sql, params = captured[0]
+        self.assertIn("crawler.system_settings_audit", sql)
+        self.assertNotIn("UNION ALL", sql)
+        self.assertNotIn("crawler.management_audit", sql)
+        self.assertIn("b.actor_id = %s", sql)
+        self.assertIn("LIKE %s ESCAPE '!'", sql)
+        self.assertLess(sql.index("b.actor_id = %s"), sql.index("LIMIT %s"))
+        self.assertIn("alice", params)
+        self.assertIn("%smtp!_100!%%", params)
+
 
 if __name__ == "__main__":
     unittest.main()

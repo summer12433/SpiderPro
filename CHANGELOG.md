@@ -2,6 +2,21 @@
 
 All notable changes to **SpiderPro** are documented in this file.
 
+## [v1.0.29] - 2026-12-05
+
+### Apple HIG per-section UI redesign, Tab 2 metrics zero-stall speedup & full-stack bug fixes
+- **Overview Tab 2 (`采集指标与性能`) & system-wide latency optimizations (zero schema migration; Schema stays `0048`)**:
+  - Add terminal-sealed in-memory telemetry cache (`max=4096`, `0` SQL on warm terminal runs) and composite-PK-aligned `unnest` delta scans in `_get_runs_telemetry_cached()`, per-`run_id` fine-grained hydration locks, bounded cold hydration (`max_cold_seconds=1.2`) with background hydrator (`telemetry_hydrating` progress), and 2s deferred startup pre-warm (`_warm_metrics_bg` in `api.py`) so cold and warm `/api/v1/metrics` never stall or hit PostgreSQL `statement_timeout`.
+  - Accelerate Maintenance, Audit, and Environments hot paths: compute `pg_column_size(data)` in `list_task_log_files()` instead of materializing full log bytes into Python, replace per-file Python summation in `list_managed_files()` with SQL `GROUP BY`, push SQL `WHERE` filters and branch pruning into `list_unified_audit()`, add `60s` backoff on Prometheus target failures, and serve cold/stale distributed package lists with 5s startup warmup + SWR refresh.
+  - Upgrade Tab 2 frontend with instant Apple-style shimmer skeleton cards + chart reserve, SWR (`8s` TTL), `1.5s` auto-refetch while `telemetry_hydrating` is active, explicit error banner with Retry, `#/metrics` deep-link support, and strict polling timer cleanup when switching back to Tab 1 or another route.
+- **Apple HIG per-section layout redesign & Dark/Light contrast polish**:
+  - Unify Dark Mode accent to Apple Blue (`#0a84ff` / `#409cff`), removing remaining teal accent drift, and resolve all WCAG AA contrast failures across both themes — including high-contrast Dark Workflow Canvas zoom controls, Task status pills, Heatmap cells, secondary captions, and destructive icon buttons.
+  - Refine all 11 views at `1440×900` and `1024×768`: prevent Overview Tile 1 footer overflow (single-row node pills + `+N`), fit 4–6 nodes in Overview Tile 4 without bottom row clipping, fix `1024px` heatmap selector typo, align Overview Tile 3 live summary pill, eliminate Projects 64-hex SHA collision with uniform action widths, keep Environments `Actions` column visible at `1440px` with clean LTR path truncation (no BiDi trailing-slash flip) and 2-chip + `+N` dependency cap, add `⌘K` keyboard navigation (`↑`/`↓`/`Enter`/`Esc`) and RBAC filtering, and fix EN mode Settings subpane and user popover round-trips.
+- **End-to-end functional, workflow, security & RBAC bug fixes**:
+  - **Security & RBAC**: Enforce admin-only route gates (`POST /api/v1/system/update-check`, `/api/v1/settings/update-repo`, `/api/v1/users*`, `/api/v1/alerts/dispatch`, `/api/v1/alerts/channels/test`) and project-scoped `can_view_project` checks on `/api/v1/runs*`, `/api/v1/taskpyro/tasks*`, and `/api/v1/taskpyro/projects*`; reject Git symlinks escaping clone root in `_import_git_directory`; restrict Master Python removal strictly under `_managed_envs_dir()`; preserve existing `is_secret` env-var values on masked edit (`******`) and return `400` on invalid password reset input.
+  - **Tasks, Workflows, Projects, Nodes & Environments**: Fix real-browser Task node/project/state filters, restore live `PATCH /api/v1/tasks/{id}/automation` editing, fix Schedule webhook token revocation, unpublished-project rejection, and UUID idempotency key collision; preserve canvas DAG payloads on Workflow unpublish and schedule bind, add DFS cycle detection & 3-state topology feedback (`valid` / `cycle` / `disconnected`), fix `PARALLEL` canvas execution, chunk `sync-env` packages beyond 32 items, unify `sp_discover.py` with `_NODE_ENV_DISCOVERY_SCRIPT`, and preserve actor-scoped multi-turn AI Copilot sessions with `/v1` base URL fallback and `<think>` stripping.
+- **Upgrade:** Management API + SpiderPro UI hot-update on Master (Schema remains at `0048`; Worker binaries and host `bin/public-ui-proxy.py` remain unchanged).
+
 ## [v1.0.28] - 2026-12-05
 
 ### Apple HIG UI polish, smooth real-time live logs, minimal Master/Worker onboarding & distributed runtime fixes
