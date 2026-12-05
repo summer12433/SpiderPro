@@ -493,7 +493,7 @@ def _exec_offline_pkg(off_spec):
         return {"executed": False, "reason": "EMPTY_OFFLINE_PKG"}
     inst_dir = _infer_worker_install_dir(py_path)
     sub_env = dict(os.environ)
-    for ek, ev in ((payload or {}).get("env_vars") or {}).items():
+    for ek, ev in ((off_spec or {}).get("env_vars") or {}).items():
         ks = str(ek).strip()
         if ks and "\x00" not in ks and "=" not in ks:
             sub_env[ks] = str(ev)

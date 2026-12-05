@@ -16,9 +16,20 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
       - name: Run full Python test suite
+        shell: bash
         env:
           PYTHONPATH: src
-        run: python -m unittest discover -s tests -p "test_*.py"
+        run: |
+          log="$RUNNER_TEMP/spiderpro-python-tests.log"
+          if python -m unittest discover -s tests -p "test_*.py" >"$log" 2>&1; then
+            cat "$log"
+          else
+            cat "$log"
+            summary=$(grep -E -- '^(ERROR|FAIL):|AssertionError|Error:|Exception:|File "' "$log" | tail -n 35 | head -c 3000 || :)
+            summary=${summary//%/%25}; summary=${summary//$'\r'/%0D}; summary=${summary//$'\n'/%0A}
+            echo "::error title=Python test regression::${summary:-Python test failed; see job log.}"
+            exit 1
+          fi
 
   go-tests:
     runs-on: ubuntu-latest
