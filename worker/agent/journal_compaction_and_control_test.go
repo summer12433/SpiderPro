@@ -167,6 +167,10 @@ func TestAgentIgnoresUnknownCancelControlWithoutDroppingSession(t *testing.T) {
 	var calls atomic.Int32
 	cfg := sessionConfig()
 	cfg.StreamingEnabled = false
+	cfg.AcceptedTimeout = 2 * time.Second
+	cfg.WriteTimeout = 5 * time.Second
+	cfg.RecvTimeout = 5 * time.Second
+	cfg.HeartbeatInterval = 50 * time.Millisecond
 	a := &Agent{cfg: cfg, journal: j, handler: HandlerFunc(func(_ context.Context, _ *v2.MasterTaskMessage, started func() error) (RunResult, error) {
 		calls.Add(1)
 		if err := started(); err != nil {
@@ -231,6 +235,10 @@ func TestAgentSessionPrunesCommittedAttemptsPastQuotaInSingleSession(t *testing.
 	var calls atomic.Int32
 	cfg := sessionConfig()
 	cfg.StreamingEnabled = false
+	cfg.AcceptedTimeout = 2 * time.Second
+	cfg.WriteTimeout = 5 * time.Second
+	cfg.RecvTimeout = 5 * time.Second
+	cfg.HeartbeatInterval = 50 * time.Millisecond
 	a := &Agent{cfg: cfg, journal: j, handler: HandlerFunc(func(_ context.Context, _ *v2.MasterTaskMessage, started func() error) (RunResult, error) {
 		calls.Add(1)
 		if err := started(); err != nil {

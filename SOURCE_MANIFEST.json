@@ -444,7 +444,7 @@
   "worker/agent/interactive_handler_test.go": "06d82207ff4db89552a7e06d90e50bde054692052980949dd0e99d696cdb6612",
   "worker/agent/interactive_managed_windows_test.go": "8f0fd872b372708031de8d073a5a7f0b4107890df8bc05df6c8e76ed72631635",
   "worker/agent/journal.go": "cdd2805be2b24860f3e8d7a329b5e045eba916db63d317c7e433faa15d089c44",
-  "worker/agent/journal_compaction_and_control_test.go": "dc858ab37e9b5f479d8285acc16b44d1762517779e652a50272827da92bc8c00",
+  "worker/agent/journal_compaction_and_control_test.go": "aa23d844b6df7fb89b49cd94bc4c877566714f9cd41acf024dd4fba5746e05ef",
   "worker/agent/journal_linux.go": "307fbc84f4c778862c3a3bc4bb1579b4d67967bc1649e65c519bb78322be72da",
   "worker/agent/journal_other.go": "f582a3cd1fc9031956200cca6f615d488b27b395adb576419a1b7b65bd05366b",
   "worker/agent/journal_test.go": "42b41ae39da21325d46ca53227e7bf4e7d8d8a7d8114d0755202b17a2294a7fa",
