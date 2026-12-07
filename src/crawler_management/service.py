@@ -909,11 +909,11 @@ def scan_host():
             seen_py_keys.add(dedup_k)
             low_p = c.replace("\\\\", "/").lower()
             is_self_rt = bool(sys.executable and os.path.normcase(os.path.realpath(c)) == os.path.normcase(os.path.realpath(sys.executable)))
-            if "/envs/" in low_p:
+            if "/envs/" in low_p and ("miniconda" in low_p or "anaconda" in low_p or "/conda/" in low_p):
                 env_seg = low_p.split("/envs/", 1)[1].split("/", 1)[0]
                 tag = "conda-" + env_seg
                 kind_label = "Conda 虚拟环境 (" + env_seg + ")"
-            elif "crawlerenvs" in low_p or "crawler-envs" in low_p or "/data/envs/" in low_p:
+            elif "crawlerenvs" in low_p or "crawler-envs" in low_p or "/data/envs/" in low_p or "/envs/" in low_p:
                 tag = "venv"
                 kind_label = "独立虚拟环境"
             elif is_self_rt and low_p not in ("/usr/bin/python3", "/usr/local/bin/python3") and "miniconda" not in low_p:
@@ -1411,11 +1411,177 @@ def run_shell_command(payload):
     except Exception as exc:
         return {"executed": True, "exit_code": 1, "output": f"[ERROR] {exc}"[:16000]}
 
+def _probe_py_maj_min(py_exe, no_win=0):
+    try:
+        r = subprocess.run(
+            [py_exe, "-c", "import sys; print(str(sys.version_info[0]) + '.' + str(sys.version_info[1]))"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, creationflags=no_win,
+        )
+        if r.returncode == 0 and (r.stdout or "").strip():
+            return r.stdout.strip().splitlines()[-1].strip()
+    except Exception:
+        pass
+    return ""
+
+def _find_conda_executable(is_win):
+    c_bin = shutil.which("conda")
+    if c_bin and os.path.isfile(c_bin):
+        return c_bin
+    cands = []
+    home_dir = os.path.expanduser("~")
+    if is_win:
+        prog_data = os.environ.get("ProgramData") or r"C:\\ProgramData"
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        cands.extend([
+            os.path.join(prog_data, "miniconda3", "Scripts", "conda.exe"),
+            os.path.join(prog_data, "anaconda3", "Scripts", "conda.exe"),
+            os.path.join(home_dir, "miniconda3", "Scripts", "conda.exe"),
+            os.path.join(home_dir, "anaconda3", "Scripts", "conda.exe"),
+        ])
+        if local_app:
+            cands.extend([
+                os.path.join(local_app, "miniconda3", "Scripts", "conda.exe"),
+                os.path.join(local_app, "anaconda3", "Scripts", "conda.exe"),
+            ])
+    else:
+        cands.extend([
+            "/opt/miniconda3/bin/conda",
+            "/root/miniconda3/bin/conda",
+            "/opt/conda/bin/conda",
+            os.path.join(home_dir, "miniconda3", "bin", "conda"),
+            os.path.join(home_dir, "anaconda3", "bin", "conda"),
+        ])
+    for cp in cands:
+        if cp and os.path.isfile(cp) and (is_win or os.access(cp, os.X_OK)):
+            return cp
+    return ""
+
+def _collect_python_candidates(req_py_ver, is_win, conda_bin=""):
+    raw_cands = []
+    maj_min = ".".join(req_py_ver.split(".")[:2]) if req_py_ver else ""
+    if maj_min:
+        for nm in (f"python{maj_min}", f"python{req_py_ver}"):
+            wp = shutil.which(nm)
+            if wp:
+                raw_cands.append(wp)
+    if conda_bin:
+        c_dir = os.path.dirname(os.path.abspath(conda_bin))
+        c_root = os.path.dirname(c_dir)
+        if os.path.basename(c_root).lower() == "library":
+            c_root = os.path.dirname(c_root)
+        if is_win:
+            raw_cands.extend(glob.glob(os.path.join(c_root, "envs", "*", "python.exe")))
+            raw_cands.append(os.path.join(c_root, "python.exe"))
+        else:
+            raw_cands.extend(glob.glob(os.path.join(c_root, "envs", "*", "bin", "python")))
+            raw_cands.append(os.path.join(c_root, "bin", "python"))
+    home_dir = os.path.expanduser("~")
+    if is_win:
+        prog_data = os.environ.get("ProgramData") or r"C:\\ProgramData"
+        prog_files = os.environ.get("ProgramFiles") or r"C:\\Program Files"
+        sys_drive = os.environ.get("SystemDrive") or "C:"
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        win_pats = [
+            os.path.join(prog_data, "miniconda3", "envs", "*", "python.exe"),
+            os.path.join(prog_data, "anaconda3", "envs", "*", "python.exe"),
+            os.path.join(home_dir, "miniconda3", "envs", "*", "python.exe"),
+            os.path.join(home_dir, "anaconda3", "envs", "*", "python.exe"),
+            sys_drive + r"\\Python*\\python.exe",
+            os.path.join(prog_files, "Python*", "python.exe"),
+            os.path.join(prog_data, "miniconda3", "python.exe"),
+            os.path.join(prog_data, "anaconda3", "python.exe"),
+            os.path.join(home_dir, "miniconda3", "python.exe"),
+        ]
+        if local_app:
+            win_pats.extend([
+                os.path.join(local_app, "miniconda3", "envs", "*", "python.exe"),
+                os.path.join(local_app, "Programs", "Python", "Python*", "python.exe"),
+                os.path.join(local_app, "miniconda3", "python.exe"),
+            ])
+        for u_dir in glob.glob(os.path.join(sys_drive + "\\\\", "Users", "*")):
+            if os.path.basename(u_dir).lower() in ("all users", "default", "default user", "public"):
+                continue
+            win_pats.extend([
+                os.path.join(u_dir, "miniconda3", "envs", "*", "python.exe"),
+                os.path.join(u_dir, "AppData", "Local", "miniconda3", "envs", "*", "python.exe"),
+                os.path.join(u_dir, "AppData", "Local", "Programs", "Python", "Python*", "python.exe"),
+                os.path.join(u_dir, "miniconda3", "python.exe"),
+            ])
+        for pat in win_pats:
+            raw_cands.extend(glob.glob(pat))
+    else:
+        lin_pats = [
+            "/opt/miniconda3/envs/*/bin/python",
+            "/root/miniconda3/envs/*/bin/python",
+            "/opt/conda/envs/*/bin/python",
+            os.path.join(home_dir, "miniconda3/envs/*/bin/python"),
+            os.path.join(home_dir, "anaconda3/envs/*/bin/python"),
+            "/home/*/miniconda3/envs/*/bin/python",
+            "/opt/python/*/bin/python3",
+            "/opt/python/*/bin/python",
+            "/opt/miniconda3/bin/python",
+            "/root/miniconda3/bin/python",
+            "/opt/conda/bin/python",
+            os.path.join(home_dir, "miniconda3/bin/python"),
+            "/home/crawler-platform-master/runtime/python/bin/python3",
+        ]
+        if maj_min:
+            lin_pats.insert(0, f"/usr/bin/python{maj_min}")
+            lin_pats.insert(1, f"/usr/local/bin/python{maj_min}")
+        for pat in lin_pats:
+            raw_cands.extend(glob.glob(pat))
+    if sys.executable:
+        raw_cands.append(sys.executable)
+    for nm in ("python3", "python"):
+        wp = shutil.which(nm)
+        if wp:
+            raw_cands.append(wp)
+    seen = set()
+    ordered = []
+    for c in raw_cands:
+        if not c or not os.path.isfile(c):
+            continue
+        if is_win and "windowsapps" in c.lower():
+            continue
+        if not is_win and not os.access(c, os.X_OK):
+            continue
+        if c.endswith("-config"):
+            continue
+        nc = os.path.normcase(os.path.normpath(c))
+        if nc not in seen:
+            seen.add(nc)
+            ordered.append(os.path.normpath(c))
+    return ordered
+
+def _resolve_venv_python_bin(venv_dir, is_win):
+    cands = (
+        [os.path.join(venv_dir, "Scripts", "python.exe"), os.path.join(venv_dir, "python.exe")]
+        if is_win
+        else [os.path.join(venv_dir, "bin", "python"), os.path.join(venv_dir, "bin", "python3")]
+    )
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return ""
+
+def _venv_has_pip(py_exe, no_win=0):
+    try:
+        r = subprocess.run(
+            [py_exe, "-m", "pip", "--version"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, creationflags=no_win,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
 def create_managed_venv(payload):
     envs_dir = str((payload or {}).get("envs_dir") or "").strip()
     profile_id = str((payload or {}).get("profile_id") or "").strip()
     req_py_ver = str((payload or {}).get("python_version") or "3.11").strip()
     packages = [str(p).strip() for p in ((payload or {}).get("packages") or []) if str(p).strip()]
+    require_pip = bool(packages or (payload or {}).get("require_pip"))
+    strict_py = bool((payload or {}).get("strict_python_version"))
+    allow_conda = bool((payload or {}).get("allow_conda_create"))
     if not envs_dir or not profile_id or any(c in profile_id for c in ("/", "\\\\", "..")) or ".." in envs_dir.replace("\\\\", "/").split("/"):
         return {"created": False, "reason": "INVALID_ENV_PARAMS"}
     norm_envs = os.path.normpath(os.path.abspath(envs_dir))
@@ -1426,10 +1592,11 @@ def create_managed_venv(payload):
     venv_dir = os.path.join(norm_envs, profile_id)
     is_win = os.name == "nt"
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_win else 0
-    venv_py = os.path.join(venv_dir, "Scripts" if is_win else "bin", "python.exe" if is_win else "python")
+    req_maj_min = ".".join(req_py_ver.split(".")[:2]) if req_py_ver else ""
     try:
         os.makedirs(norm_envs, exist_ok=True)
-        if not os.path.isfile(venv_py):
+        venv_py = _resolve_venv_python_bin(venv_dir, is_win)
+        if not venv_py:
             uv_bin = shutil.which("uv")
             created_ok = False
             if uv_bin:
@@ -1437,39 +1604,89 @@ def create_managed_venv(payload):
                 if req_py_ver:
                     uv_cmd.extend(["--python", req_py_ver])
                 r_uv = subprocess.run(uv_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=no_win)
-                created_ok = (r_uv.returncode == 0 and os.path.isfile(venv_py))
+                cand_vpy = _resolve_venv_python_bin(venv_dir, is_win)
+                if r_uv.returncode == 0 and cand_vpy:
+                    if not req_maj_min or _probe_py_maj_min(cand_vpy, no_win) == req_maj_min:
+                        created_ok = True
+                    else:
+                        shutil.rmtree(venv_dir, ignore_errors=True)
             if not created_ok:
-                base_cands = []
-                if req_py_ver:
-                    maj_min = ".".join(req_py_ver.split(".")[:2])
-                    for nm in (f"python{maj_min}", f"python{req_py_ver}"):
-                        wp = shutil.which(nm)
-                        if wp and "WindowsApps" not in wp and wp not in base_cands:
-                            base_cands.append(wp)
-                for extra_py in (
-                    "/home/crawler-platform-master/runtime/python/bin/python3",
-                    "/root/miniconda3/bin/python",
-                    "/opt/miniconda3/bin/python",
-                    sys.executable,
-                ):
-                    if extra_py and os.path.isfile(extra_py) and extra_py not in base_cands:
-                        base_cands.append(extra_py)
-                for nm in ("python3", "python"):
-                    wp = shutil.which(nm)
-                    if wp and "WindowsApps" not in wp and wp not in base_cands:
-                        base_cands.append(wp)
-                for cand in base_cands:
-                    if os.path.isdir(venv_dir) and not os.path.isfile(venv_py):
+                conda_bin = _find_conda_executable(is_win)
+                all_cands = _collect_python_candidates(req_py_ver, is_win, conda_bin=conda_bin)
+                matching_cands = []
+                fallback_cands = []
+                avail_vers = set()
+                for cand in all_cands:
+                    cm = _probe_py_maj_min(cand, no_win)
+                    if cm:
+                        avail_vers.add(cm)
+                    if req_maj_min and cm == req_maj_min:
+                        matching_cands.append(cand)
+                    else:
+                        fallback_cands.append(cand)
+                for cand in matching_cands:
+                    if os.path.isdir(venv_dir) and not _resolve_venv_python_bin(venv_dir, is_win):
                         shutil.rmtree(venv_dir, ignore_errors=True)
                     r_v = subprocess.run([cand, "-m", "venv", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=no_win)
-                    if r_v.returncode == 0 and os.path.isfile(venv_py):
+                    if r_v.returncode == 0 and _resolve_venv_python_bin(venv_dir, is_win):
                         created_ok = True
                         break
                     shutil.rmtree(venv_dir, ignore_errors=True)
-                if not created_ok and base_cands:
-                    subprocess.run([base_cands[0], "-m", "venv", "--without-pip", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
-        if not os.path.isfile(venv_py):
+                if not created_ok and req_maj_min and conda_bin and (allow_conda or strict_py or packages):
+                    if os.path.isdir(venv_dir):
+                        shutil.rmtree(venv_dir, ignore_errors=True)
+                    r_cc = subprocess.run(
+                        [conda_bin, "create", "-y", "-p", venv_dir, f"python={req_py_ver}", "pip"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240, creationflags=no_win,
+                    )
+                    if r_cc.returncode == 0 and _resolve_venv_python_bin(venv_dir, is_win):
+                        created_ok = True
+                    else:
+                        shutil.rmtree(venv_dir, ignore_errors=True)
+                if not created_ok:
+                    if strict_py and req_maj_min and not matching_cands:
+                        avail_txt = ", ".join(sorted(avail_vers)) if avail_vers else "none"
+                        return {
+                            "created": False,
+                            "reason": "PYTHON_VERSION_UNAVAILABLE",
+                            "error": f"PYTHON_VERSION_UNAVAILABLE: requested {req_py_ver}, available {avail_txt}",
+                            "venv_dir": venv_dir,
+                        }
+                    for cand in fallback_cands:
+                        if os.path.isdir(venv_dir) and not _resolve_venv_python_bin(venv_dir, is_win):
+                            shutil.rmtree(venv_dir, ignore_errors=True)
+                        r_v = subprocess.run([cand, "-m", "venv", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=no_win)
+                        if r_v.returncode == 0 and _resolve_venv_python_bin(venv_dir, is_win):
+                            created_ok = True
+                            break
+                        shutil.rmtree(venv_dir, ignore_errors=True)
+                ordered_wo = matching_cands + ([] if (strict_py and req_maj_min) else fallback_cands)
+                if not created_ok and ordered_wo:
+                    subprocess.run([ordered_wo[0], "-m", "venv", "--without-pip", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
+                    cand_vpy = _resolve_venv_python_bin(venv_dir, is_win)
+                    if cand_vpy:
+                        subprocess.run([cand_vpy, "-m", "ensurepip", "--upgrade"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
+                        if require_pip and not _venv_has_pip(cand_vpy, no_win):
+                            shutil.rmtree(venv_dir, ignore_errors=True)
+                            return {
+                                "created": False,
+                                "reason": "VENV_PIP_UNAVAILABLE",
+                                "error": "VENV_PIP_UNAVAILABLE: venv created without pip and ensurepip failed",
+                                "venv_dir": venv_dir,
+                            }
+        venv_py = _resolve_venv_python_bin(venv_dir, is_win)
+        if not venv_py:
             return {"created": False, "reason": "VENV_CREATION_FAILED", "venv_dir": venv_dir}
+        if require_pip and not _venv_has_pip(venv_py, no_win):
+            subprocess.run([venv_py, "-m", "ensurepip", "--upgrade"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
+            if not _venv_has_pip(venv_py, no_win):
+                shutil.rmtree(venv_dir, ignore_errors=True)
+                return {
+                    "created": False,
+                    "reason": "VENV_PIP_UNAVAILABLE",
+                    "error": "VENV_PIP_UNAVAILABLE: pip is missing from virtual environment",
+                    "venv_dir": venv_dir,
+                }
         try:
             parent_root = os.path.dirname(norm_envs)
             for sdk_cand in (os.path.join(parent_root, "sdk"), "/app/sdk", "/data/sdk"):
@@ -1491,10 +1708,28 @@ def create_managed_venv(payload):
             pip_cmd = [venv_py, "-m", "pip", "install", "--no-cache-dir"]
             if pypi_index:
                 pip_cmd.extend(["-i", pypi_index])
+                if pypi_index.lower().startswith("http://"):
+                    from urllib.parse import urlparse as _up_pip
+                    _h_pip = (_up_pip(pypi_index).hostname or "").strip()
+                    if _h_pip:
+                        pip_cmd.extend(["--trusted-host", _h_pip])
             pip_cmd.extend(packages)
-            subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=no_win)
+            pip_env = dict(os.environ)
+            pip_env.setdefault("PYTHONUTF8", "1")
+            pip_env.setdefault("PYTHONIOENCODING", "utf-8")
+            r_pip = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, env=pip_env, creationflags=no_win)
+            if r_pip.returncode != 0:
+                pip_err = ((r_pip.stderr or "") + "\\n" + (r_pip.stdout or "")).strip()[-1000:]
+                return {
+                    "created": False,
+                    "reason": "PIP_INSTALL_FAILED",
+                    "exit_code": int(r_pip.returncode),
+                    "error": pip_err or f"pip install exited with code {r_pip.returncode}",
+                    "venv_dir": venv_dir,
+                }
         v_out = subprocess.run([venv_py, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=no_win)
-        meta = json.loads(v_out.stdout.strip()) if v_out.returncode == 0 and v_out.stdout.strip() else {}
+        v_lines = [ln for ln in (v_out.stdout or "").strip().splitlines() if ln.strip()]
+        meta = json.loads(v_lines[-1]) if v_out.returncode == 0 and v_lines else {}
         return {
             "created": True,
             "venv_dir": venv_dir,
@@ -1535,6 +1770,13 @@ def _scan_local_host_environments() -> dict:
     exec(_NODE_ENV_DISCOVERY_SCRIPT, ns)
     scan_fn = ns["scan_host"]
     return scan_fn()  # type: ignore[operator]
+
+
+def _create_local_managed_venv(payload: dict) -> dict:
+    ns: dict[str, object] = {"__name__": "__sp_local_venv__"}
+    exec(_NODE_ENV_DISCOVERY_SCRIPT, ns)
+    create_fn = ns["create_managed_venv"]
+    return create_fn(payload)  # type: ignore[operator]
 
 
 _LIVE_PKG_COLD_SWR = threading.local()
@@ -2685,6 +2927,8 @@ class ManagementService:
                     )
             except Exception:
                 pass
+        deploy_failures: list[dict] = []
+        sync_error: str | None = None
         if auto_sync and not replayed and project_id != "sp-node-env-probe" and getattr(self, "deployments", None) is not None:
             try:
                 tp_tasks = self._latest_entity_map("task")
@@ -2705,17 +2949,25 @@ class ManagementService:
                                     86400,
                                 )
                                 dep_wids.add(str(w["worker_id"]))
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                deploy_failures.append({
+                                    "worker_id": str(w["worker_id"]),
+                                    "error": getattr(exc, "code", type(exc).__name__),
+                                })
                     self._auto_sync_project_tasks_version(
                         actor, project_id, version, archive_sha256,
                         f"zip-sync:{project_id[:24]}:{archive_sha256[:16]}"[:128],
                         deployed_worker_ids=dep_wids,
                     )
-            except Exception:
-                pass
-        return dict(project_id=project_id, archive_sha256=archive_sha256, project_version_id=version,
-                    **expected, replayed=replayed, status="MASTER_PUBLISHED", worker_deployed=False)
+            except Exception as exc:
+                sync_error = getattr(exc, "code", type(exc).__name__)
+        reg_out = dict(project_id=project_id, archive_sha256=archive_sha256, project_version_id=version,
+                       **expected, replayed=replayed, status="MASTER_PUBLISHED", worker_deployed=False)
+        if deploy_failures:
+            reg_out["deploy_failures"] = deploy_failures
+        if sync_error:
+            reg_out["sync_error"] = sync_error
+        return reg_out
 
     def get_project_version(self, project_id, archive_sha256):
         from .projects import PROJECT_ID, SHA256
@@ -3270,7 +3522,7 @@ class ManagementService:
                             FROM crawler.schedule_triggers st
                             JOIN crawler.runs r ON r.run_id = st.run_id
                             WHERE st.schedule_id = %s AND st.outcome = 'TRIGGERED'
-                              AND r.state IN ('LEASED', 'RUNNING')""", (schedule_id,))
+                              AND r.state IN ('PENDING', 'QUEUED', 'LEASED', 'RUNNING')""", (schedule_id,))
                         return cur.fetchone()
                     cnt_row = _run_with_savepoint(cur, "sp_sched_active_cnt", _count_sched_active)
                     if cnt_row and int(cnt_row.get("cnt") or 0) >= task_max_concurrency:
@@ -3279,10 +3531,14 @@ class ManagementService:
                     pass
             if active_limit_hit:
                 trigger_id = uuid4()
-                next_run_at = compute_next_run_at(
-                    sched["trigger_kind"], now=now, enabled=sched["enabled"],
-                    cron_expr=sched["cron_expr"], interval_seconds=sched["interval_seconds"],
-                    once_at=sched["once_at"], timezone_name=sched["timezone"], after_trigger=False)
+                if preserve_next_run_at and sched["trigger_kind"] != "ONCE" and sched["next_run_at"] is not None:
+                    next_run_at = sched["next_run_at"]
+                else:
+                    next_run_at = compute_next_run_at(
+                        sched["trigger_kind"], now=now, enabled=sched["enabled"],
+                        cron_expr=sched["cron_expr"], interval_seconds=sched["interval_seconds"],
+                        once_at=sched["once_at"], timezone_name=sched["timezone"],
+                        after_trigger=(sched["trigger_kind"] == "ONCE"))
                 cur.execute("""INSERT INTO crawler.schedule_triggers(
                     trigger_id,schedule_id,trigger_source,outcome,scheduled_for,next_run_at,
                     run_id,attempt_id,dispatch_id,worker_id,fencing_generation,actor_id,
@@ -3476,6 +3732,81 @@ class ManagementService:
         if row is None:
             raise ManagementError("MANAGEMENT_ENVIRONMENT_NOT_FOUND", 404)
         return self._format_runtime(row)
+
+    def _list_all_runtimes(self, *, include_deleted: bool = False) -> list[dict]:
+        """Internal unbounded runtime profile listing (avoids LIMIT 100 truncation)."""
+        if ("list_environments" in getattr(self, "__dict__", {})
+                or type(self).list_environments is not ManagementService.list_environments):
+            try:
+                return list((self.list_environments(100, include_deleted=include_deleted) or {}).get("runtimes", []))
+            except TypeError:
+                return list((self.list_environments(100) or {}).get("runtimes", []))
+        deleted_rt_ids: set[str] = set()
+        with self.transaction() as cur:
+            cur.execute(self._RUNTIME_SELECT + " ORDER BY r.created_at DESC, r.profile_id LIMIT %s", (10000,))
+            runtimes = [self._format_runtime(r) for r in cur.fetchall()]
+            for rt in runtimes:
+                if rt["profile_id"] == f"{rt['worker_id']}-default-env" and rt.get("python_path") and rt.get("node_path"):
+                    rt["node_version"] = None
+                    rt["node_path"] = None
+            if not include_deleted:
+                try:
+                    def _fetch_all_del_rts():
+                        cur.execute("""SELECT DISTINCT ON (profile_id) profile_id, action
+                            FROM crawler.platform_env_admin_revisions
+                            ORDER BY profile_id, recorded_at DESC, revision_id DESC""")
+                        return cur.fetchall()
+                    deleted_rt_ids = {
+                        r["profile_id"] for r in _run_with_savepoint(cur, "sp_list_all_env_del", _fetch_all_del_rts)
+                        if r["action"] == "DELETE"
+                    }
+                except Exception:
+                    deleted_rt_ids = set()
+        if not include_deleted:
+            deleted_wids = self._deleted_worker_ids()
+            if deleted_rt_ids or deleted_wids:
+                runtimes = [
+                    r for r in runtimes
+                    if r["profile_id"] not in deleted_rt_ids and r.get("worker_id") not in deleted_wids
+                ]
+        return runtimes
+
+    def get_template_catalog_scope(self, template_id: str) -> dict | None:
+        """Direct lookup of catalog template project/runtime scope without LIMIT 100 truncation."""
+        if not isinstance(template_id, str) or not SCHEDULE_ID.fullmatch(template_id):
+            return None
+        if ("list_template_catalog" in getattr(self, "__dict__", {})
+                or type(self).list_template_catalog is not ManagementService.list_template_catalog):
+            for row in (self.list_template_catalog(100) or {}).get("templates", []):
+                if row.get("template_id") == template_id:
+                    return dict(row)
+            return None
+        with self.transaction() as cur:
+            cur.execute(
+                """SELECT template_id, project_version_id, runtime_profile_id, worker_id
+                   FROM crawler.task_template_catalog WHERE template_id = %s""",
+                (template_id,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    def get_workflow_scope(self, workflow_id: str) -> dict | None:
+        """Direct lookup of legacy workflow steps without LIMIT 100 truncation."""
+        if not isinstance(workflow_id, str) or not SCHEDULE_ID.fullmatch(workflow_id):
+            return None
+        if ("list_workflows" in getattr(self, "__dict__", {})
+                or type(self).list_workflows is not ManagementService.list_workflows):
+            for wf in (self.list_workflows(100) or {}).get("workflows", []):
+                if wf.get("workflow_id") == workflow_id:
+                    return dict(wf)
+            return None
+        with self.transaction() as cur:
+            cur.execute(
+                """SELECT workflow_id, steps_json FROM crawler.workflows WHERE workflow_id = %s""",
+                (workflow_id,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
 
     def list_environments(self, limit: int = 50, *, include_deleted: bool = False):
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -4006,48 +4337,115 @@ class ManagementService:
                         if not hb_ok:
                             raise ManagementError("MANAGEMENT_WORKER_UNAVAILABLE", 409)
                         is_portable_online = True
-                py_bin = rt.get("python_path") or rt.get("node_path") or "/usr/bin/python3"
-                verified_ver = str(rt.get("python_version") or rt.get("node_version") or "3.10")
-                verified_exec = str(py_bin)
-                if self._is_local_master_worker(worker_id) and Path(str(py_bin)).is_file():
-                    import subprocess
-                    try:
-                        proc = subprocess.run(
-                            [str(py_bin), "-c", "import sys; print(sys.version.split()[0] + '|' + sys.executable)"],
-                            capture_output=True, text=True, timeout=6,
+                is_node_only = bool(rt.get("node_path") and not rt.get("python_path"))
+                exe_bin = str(rt.get("node_path") or "").strip() if is_node_only else str(rt.get("python_path") or "").strip()
+                verified_ver = str(rt.get("node_version") if is_node_only else rt.get("python_version") or "")
+                verified_exec = exe_bin
+                probe_verified = False
+                probe_err = ""
+                has_agent_infra = (
+                    getattr(self, "projects", None) is not None
+                    and getattr(self, "deployments", None) is not None
+                )
+                if self._is_local_master_worker(worker_id):
+                    if exe_bin and self._safe_is_file(exe_bin):
+                        import subprocess
+                        try:
+                            if is_node_only:
+                                proc = subprocess.run(
+                                    [exe_bin, "--version"],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6,
+                                )
+                                out_nd = (proc.stdout or "").strip()
+                                if proc.returncode == 0 and out_nd:
+                                    verified_ver = out_nd.splitlines()[-1].strip().lstrip("vV") or verified_ver
+                                    probe_verified = True
+                                else:
+                                    probe_err = ((proc.stderr or proc.stdout or f"exit={proc.returncode}")).strip()[:200]
+                            else:
+                                proc = subprocess.run(
+                                    [exe_bin, "-c", "import sys; print(sys.version.split()[0] + '|' + sys.executable)"],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=6,
+                                )
+                                if proc.returncode == 0 and "|" in (proc.stdout or ""):
+                                    parts = proc.stdout.strip().splitlines()[-1].split("|", 1)
+                                    verified_ver = parts[0].strip() or verified_ver
+                                    verified_exec = parts[1].strip() or verified_exec
+                                    probe_verified = True
+                                else:
+                                    probe_err = ((proc.stderr or proc.stdout or f"exit={proc.returncode}")).strip()[:200]
+                        except Exception as exc:
+                            probe_err = str(exc)[:200]
+                    else:
+                        probe_err = f"解释器不存在或不可读: {exe_bin or '-'}"
+                    if not probe_verified and has_agent_infra:
+                        try:
+                            probe_cmd = "node --version" if is_node_only else "python --version"
+                            sh_pl = (
+                                {"command": probe_cmd, "node_path": exe_bin, "timeout_sec": 15}
+                                if is_node_only
+                                else {"command": probe_cmd, "python_path": exe_bin, "timeout_sec": 15}
+                            )
+                            probe_res = self._run_remote_agent_env_discovery(
+                                actor, worker_id, key=f"lprobe:{key[:64]}", shell_payload=sh_pl,
+                            )
+                            if isinstance(probe_res, dict) and probe_res.get("executed") and int(probe_res.get("exit_code") or 0) == 0:
+                                out_txt = str(probe_res.get("output") or "").strip()
+                                if is_node_only and out_txt:
+                                    verified_ver = out_txt.splitlines()[-1].strip().lstrip("vV") or verified_ver
+                                elif out_txt.lower().startswith("python "):
+                                    verified_ver = out_txt.split(None, 1)[1].strip() or verified_ver
+                                probe_verified = True
+                            elif isinstance(probe_res, dict):
+                                probe_err = str(probe_res.get("output") or probe_res.get("reason") or probe_err)[:200]
+                        except Exception as exc:
+                            probe_err = str(exc)[:200]
+                    if not probe_verified:
+                        raise ManagementError(
+                            "MANAGEMENT_ENVIRONMENT_PROBE_FAILED", 409,
+                            f"本地节点 {worker_id} 环境探测失败: {probe_err or exe_bin}",
                         )
-                        if proc.returncode == 0 and "|" in (proc.stdout or ""):
-                            parts = proc.stdout.strip().splitlines()[-1].split("|", 1)
-                            verified_ver = parts[0].strip() or verified_ver
-                            verified_exec = parts[1].strip() or verified_exec
-                    except Exception:
-                        pass
-                elif is_portable_online and rt.get("python_path"):
+                elif is_portable_online or has_agent_infra:
                     try:
+                        probe_cmd = "node --version" if is_node_only else "python --version"
+                        sh_pl = (
+                            {"command": probe_cmd, "node_path": exe_bin, "timeout_sec": 15}
+                            if is_node_only
+                            else {"command": probe_cmd, "python_path": exe_bin, "timeout_sec": 15}
+                        )
                         probe_res = self._run_remote_agent_env_discovery(
-                            actor, worker_id, key=f"rprobe:{key[:64]}",
-                            shell_payload={"command": "python --version", "python_path": str(py_bin), "timeout_sec": 15},
+                            actor, worker_id, key=f"rprobe:{key[:64]}", shell_payload=sh_pl,
                         )
-                        if isinstance(probe_res, dict) and probe_res.get("exit_code") == 0:
+                        if isinstance(probe_res, dict) and probe_res.get("executed") and int(probe_res.get("exit_code") or 0) == 0:
                             out_txt = str(probe_res.get("output") or "").strip()
-                            if out_txt.lower().startswith("python "):
+                            if is_node_only and out_txt:
+                                verified_ver = out_txt.splitlines()[-1].strip().lstrip("vV") or verified_ver
+                            elif out_txt.lower().startswith("python "):
                                 verified_ver = out_txt.split(None, 1)[1].strip() or verified_ver
-                    except Exception:
-                        pass
+                            probe_verified = True
+                        elif isinstance(probe_res, dict):
+                            probe_err = str(probe_res.get("output") or probe_res.get("reason") or f"exit={probe_res.get('exit_code')}")[:200]
+                    except Exception as exc:
+                        probe_err = str(exc)[:200]
+                    if not probe_verified:
+                        raise ManagementError(
+                            "MANAGEMENT_ENVIRONMENT_PROBE_FAILED", 409,
+                            f"远端节点 {worker_id} 环境探测失败: {probe_err or exe_bin}",
+                        )
                 now_iso = datetime.now(timezone.utc).isoformat()
                 probe_uid = str(uuid4())
                 return {
                     "probe_id": probe_uid,
                     "profile_id": profile_id,
                     "worker_id": worker_id,
-                    "template_id": "builtin:python-probe",
+                    "template_id": "builtin:node-probe" if is_node_only else "builtin:python-probe",
                     "run_id": None,
                     "attempt_id": None,
                     "dispatch_id": None,
                     "fencing_generation": 1,
                     "probed_at": now_iso,
-                    "verified_version": verified_ver,
-                    "executable_path": verified_exec,
+                    "verified_version": verified_ver or ("20.x" if is_node_only else "3.10"),
+                    "executable_path": verified_exec or ("/usr/bin/node" if is_node_only else "/usr/bin/python3"),
                     "probe_mode": "DIRECT_INTERPRETER",
                     "replayed": False,
                 }
@@ -5654,7 +6052,29 @@ class ManagementService:
                       AND (%s::text IS NULL OR w.worker_id = %s)
                       AND NOT coalesce(p.state='ONLINE' AND p.last_heartbeat_at>clock_timestamp()-interval '60 seconds',false)
                     ORDER BY w.worker_id LIMIT 200""", (wid, wid))
-                matched = cur.fetchall()
+                raw_matched = cur.fetchall()
+                deleted_wids: set[str] = set()
+                node_ent_map: dict = {}
+                try:
+                    deleted_wids = self._deleted_worker_ids()
+                except Exception:
+                    deleted_wids = set()
+                try:
+                    node_ent_map = self._latest_entity_map("node")
+                except Exception:
+                    node_ent_map = {}
+                matched = []
+                for m_row in raw_matched:
+                    m_wid = str(m_row.get("worker_id") or "")
+                    if not m_wid or m_wid in deleted_wids:
+                        continue
+                    try:
+                        hb_ok, _, _ = self._portable_heartbeat_info(node_ent_map, m_wid)
+                    except Exception:
+                        hb_ok = False
+                    if hb_ok:
+                        continue
+                    matched.append(m_row)
                 observed = len(matched)
                 if matched:
                     sample_worker = matched[0]["worker_id"]
@@ -6251,15 +6671,26 @@ class ManagementService:
             run_row = cur.fetchone()
             if run_row is None:
                 raise ManagementError("MANAGEMENT_RUN_NOT_FOUND", 404)
-            cur.execute("""SELECT stream, seq, data FROM crawler.stream_records
-                WHERE run_id = %s AND stream IN ('STDOUT', 'EVENT')
-                ORDER BY stream, seq LIMIT 64""", (run_id,))
+            active_att_id = run_row.get("attempt_id")
+            if active_att_id is not None:
+                cur.execute("""SELECT stream, seq, data FROM crawler.stream_records
+                    WHERE run_id = %s AND attempt_id = %s AND stream IN ('STDOUT', 'EVENT')
+                    ORDER BY stream, seq LIMIT 64""", (run_id, active_att_id))
+            else:
+                cur.execute("""SELECT stream, seq, data FROM crawler.stream_records
+                    WHERE run_id = %s AND stream IN ('STDOUT', 'EVENT')
+                    ORDER BY stream, seq LIMIT 64""", (run_id,))
             records = cur.fetchall()
             tail_stdout_rows = []
             if len(records) >= 64:
-                cur.execute("""SELECT stream, seq, data FROM crawler.stream_records
-                    WHERE run_id = %s AND stream = 'STDOUT'
-                    ORDER BY seq DESC LIMIT 4""", (run_id,))
+                if active_att_id is not None:
+                    cur.execute("""SELECT stream, seq, data FROM crawler.stream_records
+                        WHERE run_id = %s AND attempt_id = %s AND stream = 'STDOUT'
+                        ORDER BY seq DESC LIMIT 4""", (run_id, active_att_id))
+                else:
+                    cur.execute("""SELECT stream, seq, data FROM crawler.stream_records
+                        WHERE run_id = %s AND stream = 'STDOUT'
+                        ORDER BY seq DESC LIMIT 4""", (run_id,))
                 tail_stdout_rows = list(reversed(cur.fetchall() or []))
             tel_map = self._get_runs_telemetry_cached(cur, [run_id], include_stderr=True)
         project_id = str(run_row["project_version_id"] or "").split("@", 1)[0] or "default"
@@ -7136,18 +7567,21 @@ class ManagementService:
                 for row in cur.fetchall():
                     fmt = self._format_catalog_template(row)
                     if fmt["enabled"] and fmt["template_id"] not in self.templates:
-                        s_args = self._get_template_script_args(fmt["template_id"], cur=cur)
+                        s_args, tpl_headed, extra_wids = self._get_template_extras_full(fmt["template_id"], cur=cur)
                         task_spec = {
                             "entrypoint": {"mode": "argv", "argv": [fmt["interpreter_path"], fmt["script_path"], *s_args],
                                            "workdir": fmt["workdir"]},
                             "timeout_sec": fmt["timeout_sec"],
                         }
+                        if tpl_headed:
+                            task_spec["worker_selector"] = {"worker_id": fmt["worker_id"], "os": "windows", "interactive": True}
                         if fmt.get("env_vars"):
                             task_spec["env"] = dict(fmt["env_vars"])
+                        allowed_wids = tuple(dict.fromkeys([fmt["worker_id"], *extra_wids]))
                         out.append(TaskTemplate(
                             fmt["template_id"],
                             fmt["project_version_id"],
-                            (fmt["worker_id"],),
+                            allowed_wids,
                             task_spec,
                         ))
         except Exception:
@@ -7252,13 +7686,25 @@ class ManagementService:
                 if any(s in low_v for s in ("secret://", "password=", "token=", "bearer ", "-----begin")):
                     raise ManagementError("MANAGEMENT_TEMPLATE_ENV_INVALID")
                 clean_env[ek] = ev
+        clean_args: list[str] = []
+        if script_args is not None:
+            if not isinstance(script_args, (list, tuple)) or len(script_args) > 48:
+                raise ManagementError("MANAGEMENT_TEMPLATE_ARGV_REQUIRED")
+            for a in script_args:
+                if not isinstance(a, str) or not 1 <= len(a) <= 256 or any(ord(c) < 32 or ord(c) == 127 for c in a):
+                    raise ManagementError("MANAGEMENT_TEMPLATE_ARGV_REQUIRED")
+                clean_args.append(a)
+        req_allowed_wids = list(dict.fromkeys(
+            str(w).strip() for w in (allowed_worker_ids or []) if isinstance(w, str) and WORKER.fullmatch(w.strip())
+        ))[:64]
         env_bytes = json.dumps(clean_env, sort_keys=True, separators=(",", ":")).encode("utf-8")
         key_hash = digest(key.encode())
         request_hash = digest(json.dumps({
             "template_id": template_id, "project_version_id": project_version_id,
             "runtime_profile_id": runtime_profile_id, "script_path": script_path,
-            "workdir": clean_workdir, "timeout_sec": timeout_sec,
-            "env": clean_env, "enabled": enabled,
+            "script_args": clean_args, "workdir": clean_workdir, "timeout_sec": timeout_sec,
+            "env": clean_env, "headed": headed, "allowed_worker_ids": req_allowed_wids,
+            "enabled": enabled,
         }, sort_keys=True, separators=(",", ":")).encode("utf-8"))
         proj_id, archive_sha = project_version_id.split("@", 1)
         with self.transaction() as cur:
@@ -7291,14 +7737,6 @@ class ManagementService:
             interpreter_path = rt.get("node_path")
         if not interpreter_path:
             raise ManagementError("MANAGEMENT_TEMPLATE_RUNTIME_MISMATCH", 409)
-        clean_args: list[str] = []
-        if script_args is not None:
-            if not isinstance(script_args, (list, tuple)) or len(script_args) > 48:
-                raise ManagementError("MANAGEMENT_TEMPLATE_ARGV_REQUIRED")
-            for a in script_args:
-                if not isinstance(a, str) or not 1 <= len(a) <= 256 or any(ord(c) < 32 or ord(c) == 127 for c in a):
-                    raise ManagementError("MANAGEMENT_TEMPLATE_ARGV_REQUIRED")
-                clean_args.append(a)
         # Validate TaskTemplate shape and verify script_path exists in published version manifest
         validate_task_doc: dict[str, object] = {
             "entrypoint": {"mode": "argv", "argv": [interpreter_path, script_path, *clean_args], "workdir": clean_workdir},
@@ -7306,10 +7744,7 @@ class ManagementService:
         }
         if headed:
             validate_task_doc["worker_selector"] = {"worker_id": rt["worker_id"], "os": "windows", "interactive": True}
-        clean_allowed_wids = list(dict.fromkeys(
-            [rt["worker_id"]]
-            + [str(w).strip() for w in (allowed_worker_ids or []) if isinstance(w, str) and WORKER.fullmatch(w.strip())]
-        ))[:64]
+        clean_allowed_wids = list(dict.fromkeys([rt["worker_id"], *req_allowed_wids]))[:64]
         TaskTemplate(template_id, project_version_id, tuple(clean_allowed_wids), validate_task_doc)
         if self.projects is not None:
             listing = self.list_project_files(proj_id, archive_sha)
@@ -7428,6 +7863,7 @@ class ManagementService:
                 due_backoff.pop(sid, None)
                 results.append(trig)
             except ManagementError as err:
+                reissue_error = ""
                 if err.code == "MANAGEMENT_PROJECT_NOT_DEPLOYED" and self.deployments is not None:
                     try:
                         pvid = str(s.get("project_version_id") or "")
@@ -7437,12 +7873,15 @@ class ManagementService:
                                 actor, s["worker_id"], p_id, p_sha,
                                 f"due-dep:{sid[:24]}:{key[:24]}"[:128], 86400,
                             )
-                    except Exception:
-                        pass
+                    except Exception as re_exc:
+                        reissue_error = getattr(re_exc, "code", type(re_exc).__name__)
                     due_backoff[sid] = now_mono + 60.0
                 elif err.code == "MANAGEMENT_WORKER_UNAVAILABLE":
                     due_backoff[sid] = now_mono + 300.0
-                results.append({"schedule_id": sid, "outcome": "SKIPPED_ERROR", "code": err.code})
+                err_item = {"schedule_id": sid, "outcome": "SKIPPED_ERROR", "code": err.code}
+                if reissue_error:
+                    err_item["reissue_error"] = reissue_error
+                results.append(err_item)
         if audit_when_empty or results:
             with self.transaction() as cur:
                 self.operations_audit(cur, actor, "schedule.due.swept", f"due-sweep:{len(results)}")
@@ -7826,7 +8265,7 @@ class ManagementService:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         if not isinstance(worker_id, str) or not WORKER.fullmatch(worker_id):
             raise ManagementError("MANAGEMENT_WORKER_TELEMETRY_INVALID")
-        resolved_os = os_name or ("windows" if ("win" in worker_id.lower() or "103" in worker_id) else "linux")
+        resolved_os = os_name or _infer_os_from_hints(worker_id)
         if resolved_os not in {"linux", "windows"}:
             raise ManagementError("MANAGEMENT_WORKER_TELEMETRY_INVALID")
         cpu_v = round(float(cpu_percent), 2)
@@ -9334,7 +9773,8 @@ class ManagementService:
                     else:
                         break
             except Exception:
-                pass
+                # Never bypass max_retries cap when trigger history cannot be queried.
+                continue
             if retries_done >= max_ret:
                 continue
             retry_key = f"autoretry:{sid}:{s['last_run_id']}"[:128]
@@ -9505,6 +9945,15 @@ class ManagementService:
         edit_id = uuid4()
         with self.transaction() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,300001))", (actor + ":" + key_hash,))
+            cur.execute("""SELECT edit_id, project_id, base_archive_sha256, new_archive_sha256,
+                    project_version_id, edited_paths, note, published_at, request_sha256
+                FROM crawler.project_online_edits
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            previous_after = cur.fetchone()
+            if previous_after:
+                if previous_after.pop("request_sha256") != request_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return dict(ver_res, **previous_after, replayed=True)
             cur.execute("""INSERT INTO crawler.project_online_edits(
                 edit_id,project_id,base_archive_sha256,new_archive_sha256,
                 project_version_id,edited_paths,note,actor_id,idempotency_key_sha256,request_sha256)
@@ -9516,6 +9965,7 @@ class ManagementService:
             published_at = cur.fetchone()["published_at"]
         deployed_workers = 0
         deployed_worker_ids: set[str] = set()
+        deploy_failures: list[dict] = []
         if auto_deploy and self.deployments is not None:
             for w in self.list_workers():
                 if w.get("online"):
@@ -9526,17 +9976,22 @@ class ManagementService:
                         )
                         deployed_workers += 1
                         deployed_worker_ids.add(str(w["worker_id"]))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        deploy_failures.append({
+                            "worker_id": str(w["worker_id"]),
+                            "error": getattr(exc, "code", type(exc).__name__),
+                        })
         synced_tasks = 0
+        sync_error: str | None = None
         try:
             synced_tasks = self._auto_sync_project_tasks_version(
                 actor, project_id, str(ver_res.get("project_version_id") or ""), new_sha, key,
                 deployed_worker_ids=(deployed_worker_ids if (auto_deploy and self.deployments is not None) else None),
             )
-        except Exception:
+        except Exception as exc:
             synced_tasks = 0
-        return dict(
+            sync_error = getattr(exc, "code", type(exc).__name__)
+        edit_out = dict(
             ver_res,
             edit_id=edit_id,
             base_archive_sha256=base_archive_sha256,
@@ -9547,6 +10002,11 @@ class ManagementService:
             deployed_workers=deployed_workers,
             synced_tasks=synced_tasks,
         )
+        if deploy_failures:
+            edit_out["deploy_failures"] = deploy_failures
+        if sync_error:
+            edit_out["sync_error"] = sync_error
+        return edit_out
 
     def _wait_for_deployment_receipts(
         self, worker_ids: set[str] | list[str], project_version_id: str, *,
@@ -9885,15 +10345,23 @@ class ManagementService:
         wf_advanced = []
         if cfg.get("advance_workflows", True):
             with self.transaction() as cur:
-                cur.execute("""SELECT DISTINCT ON (sr.workflow_run_id)
-                        sr.workflow_run_id, sr.workflow_id, sr.step_index, sr.run_id, r.state AS run_state,
-                        r.finished_at, r.active_attempt_id AS attempt_id,
-                        w.steps_json, jsonb_array_length(w.steps_json) AS total_steps
-                    FROM crawler.workflow_step_runs sr
-                    JOIN crawler.workflows w ON w.workflow_id = sr.workflow_id
-                    JOIN crawler.runs r ON r.run_id = sr.run_id
-                    WHERE w.initial_enabled = true
-                    ORDER BY sr.workflow_run_id, sr.step_index DESC, sr.dispatched_at DESC LIMIT 50""")
+                cur.execute("""SELECT workflow_run_id, workflow_id, step_index, run_id, run_state,
+                        finished_at, attempt_id, steps_json, total_steps
+                    FROM (
+                        SELECT DISTINCT ON (sr.workflow_run_id)
+                            sr.workflow_run_id, sr.workflow_id, sr.step_index, sr.run_id, r.state AS run_state,
+                            r.finished_at, r.active_attempt_id AS attempt_id,
+                            w.steps_json, jsonb_array_length(w.steps_json) AS total_steps,
+                            sr.dispatched_at
+                        FROM crawler.workflow_step_runs sr
+                        JOIN crawler.workflows w ON w.workflow_id = sr.workflow_id
+                        JOIN crawler.runs r ON r.run_id = sr.run_id
+                        WHERE w.initial_enabled = true
+                        ORDER BY sr.workflow_run_id, sr.step_index DESC, sr.dispatched_at DESC
+                    ) latest
+                    WHERE (latest.step_index + 1) < latest.total_steps
+                      AND latest.run_state IN ('SUCCEEDED', 'FAILED', 'TIMED_OUT', 'CANCELLED')
+                    ORDER BY latest.dispatched_at DESC LIMIT 50""")
                 wf_candidates = []
                 for row in cur.fetchall():
                     cand = dict(row)
@@ -10108,6 +10576,7 @@ class ManagementService:
                 p_res = self.pull_git_project_now(actor, pid, key=f"up-git:{pid[:24]}:{key[:24]}"[:128])
                 deployed_cnt = int(p_res.get("deployed_workers") or 0)
                 sha = p_res.get("archive_sha256")
+                deploy_failures: list[dict] = []
                 if deployed_cnt == 0 and sha and self.deployments is not None:
                     for w in self.list_workers():
                         if w.get("online"):
@@ -10117,23 +10586,33 @@ class ManagementService:
                                     f"up-gd:{pid[:18]}:{w['worker_id'][:18]}:{key[:20]}"[:128], 86400,
                                 )
                                 deployed_cnt += 1
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                deploy_failures.append({
+                                    "worker_id": str(w["worker_id"]),
+                                    "error": getattr(exc, "code", type(exc).__name__),
+                                })
                 synced_tasks = int(p_res.get("synced_tasks") or 0)
+                sync_error = str(p_res.get("sync_error") or "")
                 new_ver_id = str(p_res.get("project_version_id") or "")
                 if synced_tasks == 0 and deployed_cnt > 0 and sha and new_ver_id and "synced_tasks" not in p_res:
                     try:
                         synced_tasks = self._auto_sync_project_tasks_version(
                             actor, pid, new_ver_id, sha, f"up-gt:{key[:20]}",
                         )
-                    except Exception:
+                    except Exception as exc:
                         synced_tasks = 0
-                pulled.append({
+                        sync_error = getattr(exc, "code", type(exc).__name__)
+                pulled_item: dict[str, Any] = {
                     "project_id": pid,
                     "archive_sha256": sha or "",
                     "deployed_workers": deployed_cnt,
                     "synced_tasks": synced_tasks,
-                })
+                }
+                if deploy_failures:
+                    pulled_item["deploy_failures"] = deploy_failures
+                if sync_error:
+                    pulled_item["sync_error"] = sync_error
+                pulled.append(pulled_item)
             except Exception:
                 continue
         return pulled
@@ -10182,13 +10661,27 @@ class ManagementService:
                 LEFT JOIN crawler.project_deployment_revocations x
                   ON x.grant_id = g.grant_id
                 WHERE x.grant_id IS NULL
+                  AND g.project_id <> 'sp-node-env-probe'
                   AND r.manifest_sha256 = v.manifest_sha256
                   AND c.revoked_at IS NULL
                   AND c.not_before <= clock_timestamp()
                   AND c.not_after > clock_timestamp()
                 ORDER BY g.worker_id, g.project_id, g.archive_sha256, g.expires_at DESC""",
                 (min_remaining_seconds,))
-            candidates = [dict(r) for r in cur.fetchall()]
+            raw_candidates = [dict(r) for r in cur.fetchall()]
+        deleted_projects: set[str] = set()
+        try:
+            deleted_projects = {
+                pid for pid, ent in (self._latest_entity_map("project") or {}).items()
+                if isinstance(ent, dict) and ent.get("action") == "DELETE"
+            }
+        except Exception:
+            deleted_projects = set()
+        candidates = [
+            c for c in raw_candidates
+            if str(c.get("project_id") or "") != "sp-node-env-probe"
+            and str(c.get("project_id") or "") not in deleted_projects
+        ]
         renewed = []
         for idx, cand in enumerate(candidates):
             if not cand.get("needs_renewal"):
@@ -10261,7 +10754,10 @@ class ManagementService:
                 if res_row and res_row.get("ok"):
                     reconciled.append(str(sr["run_id"]))
             try:
-                self.operations_audit(cur, actor, "worker.journal.maintained", f"journal-maint:{worker_id}:{clean_note[:60]}"[:128])
+                _run_with_savepoint(
+                    cur, "sp_journal_maint_audit",
+                    lambda: self.operations_audit(cur, actor, "worker.journal.maintained", f"journal-maint:{worker_id}:{clean_note[:60]}"[:128]),
+                )
             except Exception:
                 self.operations_audit(cur, actor, "run.expired.reconciled", f"journal-maint:{worker_id}:{clean_note[:60]}"[:128])
         return {
@@ -11056,9 +11552,12 @@ if __name__ == "__main__":
         )
         with self.transaction() as cur:
             try:
-                self.operations_audit(
-                    cur, actor_id, "worker.bootstrap.completed",
-                    f"worker-bootstrap-ok:{worker_id}:{clean_hostname[:24]}:{clean_svc[:16]}"[:128],
+                _run_with_savepoint(
+                    cur, "sp_worker_bootstrap_audit",
+                    lambda: self.operations_audit(
+                        cur, actor_id, "worker.bootstrap.completed",
+                        f"worker-bootstrap-ok:{worker_id}:{clean_hostname[:24]}:{clean_svc[:16]}"[:128],
+                    ),
                 )
             except Exception:
                 self.operations_audit(
@@ -11251,7 +11750,7 @@ if __name__ == "__main__":
                 return ["*"]
             if val not in cleaned:
                 cleaned.append(val)
-        return cleaned or ["*"]
+        return cleaned if cleaned else ["none"]
 
     @staticmethod
     def _format_platform_user(row: dict) -> dict:
@@ -12121,28 +12620,39 @@ if __name__ == "__main__":
                 return "••••••••"
             return ev
         if self._is_local_master_worker(wid):
+            local_argv: list[str] | None = None
             if ecosystem == "pip":
-                if not py_path or not Path(py_path).is_file():
-                    return {"executed": False, "execution_mode": "ledger_fallback", "exit_code": 0, "output": ""}
-                argv = [py_path, "-m", "pip", *raw_argv[1:]]
+                if py_path and self._safe_is_file(py_path):
+                    local_argv = [py_path, "-m", "pip", *raw_argv[1:]]
             else:
-                if not nd_path or not Path(nd_path).is_file():
-                    return {"executed": False, "execution_mode": "ledger_fallback", "exit_code": 0, "output": ""}
-                argv = [self._resolve_local_npm_bin(nd_path), *raw_argv[1:]]
-            sub_env = {**os.environ, **g_env}
-            sub_env.setdefault("PYTHONUTF8", "1")
-            sub_env.setdefault("PYTHONIOENCODING", "utf-8")
-            extra_dirs = [str(Path(p).parent) for p in (py_path, nd_path) if p]
-            if extra_dirs:
-                sub_env["PATH"] = os.pathsep.join(extra_dirs) + os.pathsep + sub_env.get("PATH", "")
-            try:
-                proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec, env=sub_env)
-                out_txt = ((proc.stdout or "") + (proc.stderr or "")).strip()[:8000]
-                return {"executed": True, "execution_mode": "local_realtime", "exit_code": int(proc.returncode), "output": out_txt}
-            except subprocess.TimeoutExpired:
-                return {"executed": True, "execution_mode": "local_realtime", "exit_code": 124, "output": f"[TIMEOUT] 命令超时 ({timeout_sec}s)"}
-            except Exception as exc:
-                return {"executed": True, "execution_mode": "local_realtime", "exit_code": 1, "output": str(exc)[:500]}
+                if nd_path and self._safe_is_file(nd_path):
+                    npm_bin = self._resolve_local_npm_bin(nd_path)
+                    if npm_bin and self._safe_is_file(npm_bin):
+                        local_argv = [npm_bin, *raw_argv[1:]]
+            if local_argv:
+                sub_env = {**os.environ, **g_env}
+                sub_env.setdefault("PYTHONUTF8", "1")
+                sub_env.setdefault("PYTHONIOENCODING", "utf-8")
+                extra_dirs = [str(Path(p).parent) for p in (py_path, nd_path) if p]
+                if extra_dirs:
+                    sub_env["PATH"] = os.pathsep.join(extra_dirs) + os.pathsep + sub_env.get("PATH", "")
+                try:
+                    proc = subprocess.run(local_argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec, env=sub_env)
+                    out_txt = ((proc.stdout or "") + (proc.stderr or "")).strip()[:8000]
+                    low_out = out_txt.lower()
+                    is_fs_perm_fail = (
+                        proc.returncode != 0
+                        and any(tok in low_out for tok in ("read-only file system", "permission denied", "permissionerror", "errno 30", "errno 13"))
+                    )
+                    if not is_fs_perm_fail:
+                        return {"executed": True, "execution_mode": "local_realtime", "exit_code": int(proc.returncode), "output": out_txt}
+                except subprocess.TimeoutExpired:
+                    return {"executed": True, "execution_mode": "local_realtime", "exit_code": 124, "output": f"[TIMEOUT] 命令超时 ({timeout_sec}s)"}
+                except OSError:
+                    # Fall through to local Worker Agent when management-https lacks FS access (e.g. ProtectSystem=strict)
+                    pass
+                except Exception as exc:
+                    return {"executed": True, "execution_mode": "local_realtime", "exit_code": 1, "output": str(exc)[:500]}
         remote_res = self._run_remote_agent_env_discovery(
             actor, wid, key=f"{key[:96]}-pkg"[:128],
             shell_payload={
@@ -12210,8 +12720,8 @@ if __name__ == "__main__":
                     pip_argv.extend(["--trusted-host", m_host])
         pip_argv.extend([sp for _, _, _, sp in parsed])
         exec_res = self._exec_runtime_package_op(actor, rt, "pip", pip_argv, key=key)
-        if not exec_res["executed"] and not self._is_local_master_worker(str(rt.get("worker_id") or "")) and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
-            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线或未响应，无法执行 pip install")
+        if not exec_res["executed"] and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线、解释器不可访问或未响应，无法执行 pip install")
         if exec_res["executed"] and exec_res["exit_code"] != 0:
             raise ManagementError(
                 "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -12264,8 +12774,8 @@ if __name__ == "__main__":
                 return {"profile_id": profile_id, "package_name": clean_pkg, "deleted": True}
             rt = self._fetch_runtime(cur, profile_id)
         exec_res = self._exec_runtime_package_op(actor, rt, "pip", ["pip", "uninstall", "-y", clean_pkg], key=key)
-        if not exec_res["executed"] and not self._is_local_master_worker(str(rt.get("worker_id") or "")) and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
-            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线或未响应，无法执行 pip uninstall")
+        if not exec_res["executed"] and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线、解释器不可访问或未响应，无法执行 pip uninstall")
         if exec_res["executed"] and exec_res["exit_code"] != 0:
             raise ManagementError(
                 "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -12537,8 +13047,8 @@ if __name__ == "__main__":
             npm_argv.append(f"--registry={npm_mirror}")
         npm_argv.extend([f"{pn}@{pv}" if pv and pv != "latest" else pn for pn, pv, _ in parsed])
         exec_res = self._exec_runtime_package_op(actor, rt, "npm", npm_argv, key=key)
-        if not exec_res["executed"] and not self._is_local_master_worker(str(rt.get("worker_id") or "")) and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
-            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线或未响应，无法执行 npm install")
+        if not exec_res["executed"] and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线、解释器不可访问或未响应，无法执行 npm install")
         if exec_res["executed"] and exec_res["exit_code"] != 0:
             raise ManagementError(
                 "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -12590,8 +13100,8 @@ if __name__ == "__main__":
                 return {"profile_id": profile_id, "package_name": clean_pkg, "deleted": True}
             rt = self._fetch_runtime(cur, profile_id)
         exec_res = self._exec_runtime_package_op(actor, rt, "npm", ["npm", "uninstall", "-g", clean_pkg], key=key)
-        if not exec_res["executed"] and not self._is_local_master_worker(str(rt.get("worker_id") or "")) and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
-            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线或未响应，无法执行 npm uninstall")
+        if not exec_res["executed"] and getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+            raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {rt['worker_id']} 当前离线、解释器不可访问或未响应，无法执行 npm uninstall")
         if exec_res["executed"] and exec_res["exit_code"] != 0:
             raise ManagementError(
                 "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -12910,6 +13420,43 @@ if __name__ == "__main__":
             "node_scans": node_scans,
         }
 
+    @staticmethod
+    def _dir_or_parent_writable(path_str: str) -> bool:
+        try:
+            cur = Path(path_str)
+            for _ in range(10):
+                if cur.exists():
+                    return cur.is_dir() and os.access(str(cur), os.W_OK)
+                parent = cur.parent
+                if parent == cur:
+                    break
+                cur = parent
+        except OSError:
+            return False
+        return False
+
+    def _local_writable_envs_candidates(self, primary_envs: str, inst_clean: str, *, is_win: bool) -> list[str]:
+        raw_cands: list[str] = []
+        if primary_envs:
+            raw_cands.append(primary_envs)
+        env_dir = os.environ.get("SPIDERPRO_ENVS_DIR", "").strip()
+        if env_dir:
+            raw_cands.append(env_dir)
+        if not is_win:
+            raw_cands.extend([
+                "/opt/crawler-envs",
+                "/home/crawler-envs",
+                f"{inst_clean}/envs" if inst_clean else "",
+            ])
+        elif inst_clean:
+            raw_cands.append(f"{inst_clean}/envs")
+        dedup: list[str] = []
+        for c in raw_cands:
+            c_clean = str(c or "").strip().rstrip("/\\")
+            if c_clean and c_clean not in dedup:
+                dedup.append(c_clean)
+        return dedup
+
     def _resolve_worker_dirs(self, worker_id: str, *, is_win: bool | None = None) -> dict[str, str]:
         eff_win = (_infer_os_from_hints(worker_id) == "windows") if is_win is None else bool(is_win)
         reported = {}
@@ -12921,17 +13468,38 @@ if __name__ == "__main__":
             reported = {}
         inst = str(reported.get("install_dir") or "").strip()
         if not inst:
-            for w in self.list_workers():
-                if w.get("worker_id") == worker_id and w.get("install_dir"):
-                    cand = str(w["install_dir"]).strip()
-                    if not (eff_win and cand.startswith("/")):
-                        inst = cand
-                    break
+            try:
+                with self.transaction() as cur:
+                    cur.execute("""SELECT install_dir FROM crawler.worker_onboarding_records
+                        WHERE worker_id = %s AND install_dir IS NOT NULL AND install_dir <> ''
+                        ORDER BY onboarded_at DESC, onboarding_id DESC LIMIT 1""", (worker_id,))
+                    ob_row = cur.fetchone()
+                    if ob_row and ob_row.get("install_dir"):
+                        cand_ob = str(ob_row["install_dir"]).strip()
+                        if not (eff_win and cand_ob.startswith("/")):
+                            inst = cand_ob
+            except Exception:
+                pass
+        if not inst:
+            try:
+                for w in self.list_workers():
+                    if w.get("worker_id") == worker_id and w.get("install_dir"):
+                        cand = str(w["install_dir"]).strip()
+                        if not (eff_win and cand.startswith("/")):
+                            inst = cand
+                        break
+            except Exception:
+                pass
         if not inst:
             inst = "C:/CrawlerWorker" if eff_win else "/opt/crawler-worker"
         inst_clean = inst.rstrip("/\\")
+        rep_envs = str(reported.get("envs_dir") or "").strip()
         master_envs = os.environ.get("SPIDERPRO_ENVS_DIR", "").strip() if self._is_local_master_worker(worker_id) else ""
-        envs_dir = str(reported.get("envs_dir") or "").strip() or master_envs or f"{inst_clean}/envs"
+        if self._is_local_master_worker(worker_id) and not eff_win:
+            cands = self._local_writable_envs_candidates(rep_envs or master_envs, inst_clean, is_win=False)
+            envs_dir = next((c for c in cands if self._dir_or_parent_writable(c)), "") or rep_envs or master_envs or "/opt/crawler-envs"
+        else:
+            envs_dir = rep_envs or master_envs or f"{inst_clean}/envs"
         projects_dir = str(reported.get("projects_dir") or "").strip() or f"{inst_clean}/projects"
         return {"install_dir": inst, "envs_dir": envs_dir, "projects_dir": projects_dir}
 
@@ -12960,7 +13528,7 @@ if __name__ == "__main__":
                 clean_workers.append(cw)
         if not 1 <= len(clean_workers) <= 16:
             raise ManagementError("MANAGEMENT_ENVIRONMENT_WORKERS_REQUIRED")
-        existing_rts = {r["profile_id"]: r for r in self.list_environments(100, include_deleted=True).get("runtimes", [])}
+        existing_rts = {r["profile_id"]: r for r in self._list_all_runtimes(include_deleted=True)}
         deleted_rt_ids: set[str] = set()
         try:
             with self.transaction() as cur:
@@ -13025,70 +13593,91 @@ if __name__ == "__main__":
                     protected, _reason = self._evaluate_runtime_protection(wid, resolved_py_path, None)
                     if protected:
                         raise ManagementError("MANAGEMENT_ENVIRONMENT_PROTECTED_PATH", 409)
+                provision_err_detail = ""
                 if not (python_path and len(clean_workers) == 1):
+                    need_pip = bool((pip_packages_spec or "").strip())
                     if self._is_local_master_worker(wid):
-                        venv_dir = Path(envs_base) / pid
-                        if not Path(resolved_py_path).exists():
-                            import subprocess
-                            created_local = False
+                        cand_bases = self._local_writable_envs_candidates(
+                            envs_base, str(w_dirs.get("install_dir") or "").rstrip("/\\"), is_win=is_win,
+                        )
+                        if not cand_bases:
+                            cand_bases = [envs_base]
+                        local_errors: list[str] = []
+                        physical_provisioned = False
+                        for c_base in cand_bases:
+                            cand_py = (
+                                c_base.replace("/", "\\") + "\\" + pid + "\\Scripts\\python.exe"
+                                if is_win else f"{c_base}/{pid}/bin/python"
+                            )
+                            cand_py_alt = (c_base.replace("/", "\\") + "\\" + pid + "\\python.exe") if is_win else ""
+                            if self._safe_is_file(cand_py) or (cand_py_alt and self._safe_is_file(cand_py_alt)):
+                                resolved_py_path = cand_py if self._safe_is_file(cand_py) else cand_py_alt
+                                physical_provisioned = True
+                                break
                             try:
-                                venv_dir.parent.mkdir(parents=True, exist_ok=True)
-                                uv_bin = shutil.which("uv")
-                                if uv_bin:
-                                    uv_cmd = [uv_bin, "venv", "--seed", str(venv_dir)]
-                                    if resolved_py_ver:
-                                        uv_cmd.extend(["--python", resolved_py_ver])
-                                    r_uv = subprocess.run(uv_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-                                    created_local = (r_uv.returncode == 0 and Path(resolved_py_path).is_file())
-                                if not created_local:
-                                    local_cands: list[str] = []
-                                    maj_min = ".".join(resolved_py_ver.split(".")[:2]) if resolved_py_ver else ""
-                                    if maj_min:
-                                        for nm in (f"python{maj_min}", f"python{resolved_py_ver}"):
-                                            wp = shutil.which(nm)
-                                            if wp and "WindowsApps" not in wp and wp not in local_cands:
-                                                local_cands.append(wp)
-                                    for ep in (
-                                        sys.executable,
-                                        "/home/crawler-platform-master/runtime/python/bin/python3",
-                                        "/root/miniconda3/bin/python",
-                                        "/opt/miniconda3/bin/python",
-                                        shutil.which("python3"),
-                                    ):
-                                        if ep and _safe_is_file(ep) and ep not in local_cands:
-                                            local_cands.append(ep)
-                                    for cand in local_cands:
-                                        if venv_dir.exists() and not Path(resolved_py_path).is_file():
-                                            shutil.rmtree(venv_dir, ignore_errors=True)
-                                        r_v = subprocess.run([cand, "-m", "venv", str(venv_dir)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
-                                        if r_v.returncode == 0 and Path(resolved_py_path).is_file():
-                                            created_local = True
-                                            break
-                                        shutil.rmtree(venv_dir, ignore_errors=True)
-                                    if not created_local and local_cands:
-                                        subprocess.run([local_cands[0], "-m", "venv", "--without-pip", str(venv_dir)], capture_output=True, timeout=60, check=False)
+                                Path(c_base).mkdir(parents=True, exist_ok=True)
+                            except OSError as exc:
+                                local_errors.append(f"{c_base}: {exc.strerror or type(exc).__name__}")
+                                continue
+                            mk_res = _create_local_managed_venv({
+                                "envs_dir": c_base,
+                                "profile_id": pid,
+                                "python_version": resolved_py_ver,
+                                "packages": [],
+                                "require_pip": True,
+                                "strict_python_version": True,
+                                "allow_conda_create": True,
+                            })
+                            if isinstance(mk_res, dict) and mk_res.get("created") and mk_res.get("python_path"):
+                                resolved_py_path = str(mk_res["python_path"])
+                                if mk_res.get("python_version"):
+                                    resolved_py_ver = str(mk_res["python_version"])[:32]
+                                physical_provisioned = True
+                                break
+                            mk_reason = str((mk_res or {}).get("error") or (mk_res or {}).get("reason") or "VENV_CREATE_FAILED")
+                            local_errors.append(f"{c_base}: {mk_reason}")
+                            if (mk_res or {}).get("reason") in {"PYTHON_VERSION_UNAVAILABLE", "VENV_PIP_UNAVAILABLE"}:
+                                break
+                        if not physical_provisioned:
+                            # Management service may run under systemd ProtectSystem=strict or unprivileged user;
+                            # fall back to local Worker Agent when available.
+                            rem_mk = self._run_remote_agent_env_discovery(
+                                actor, wid, key=f"{key[:84]}-lmk-{idx}",
+                                create_env_payload={
+                                    "envs_dir": envs_base,
+                                    "profile_id": pid,
+                                    "python_version": resolved_py_ver,
+                                    "packages": [],
+                                    "pypi_index_url": self._default_mirror_url("pypi"),
+                                    "require_pip": True,
+                                    "strict_python_version": True,
+                                    "allow_conda_create": True,
+                                },
+                            )
+                            if isinstance(rem_mk, dict) and rem_mk.get("created"):
+                                physical_provisioned = True
+                                if rem_mk.get("python_path"):
+                                    resolved_py_path = str(rem_mk["python_path"])
+                                if rem_mk.get("python_version"):
+                                    resolved_py_ver = str(rem_mk["python_version"])[:32]
+                            else:
+                                rem_err = str((rem_mk or {}).get("error") or (rem_mk or {}).get("reason") or "")
+                                if rem_err:
+                                    local_errors.append(f"agent: {rem_err}")
+                                provision_err_detail = "; ".join(local_errors)[:400]
+                        elif physical_provisioned:
+                            # Ensure SpiderPro SDK .pth is registered in the locally provisioned venv
+                            try:
+                                venv_dir_ok = Path(resolved_py_path).parent.parent
+                                repo_sdk = Path(__file__).resolve().parents[2] / "sdk"
+                                sdk_dir = next((str(c) for c in (Path("/app/sdk"), repo_sdk) if (c / "spiderpro_telemetry.py").is_file()), "")
+                                if sdk_dir:
+                                    sp_candidates = list((venv_dir_ok / "lib").glob("python*/site-packages")) + [venv_dir_ok / "Lib" / "site-packages"]
+                                    for sp_d in sp_candidates:
+                                        if sp_d.is_dir():
+                                            (sp_d / "spiderpro_sdk.pth").write_text(sdk_dir + "\n", encoding="utf-8")
                             except Exception:
                                 pass
-                            physical_provisioned = Path(resolved_py_path).exists()
-                            if physical_provisioned:
-                                try:
-                                    vp = subprocess.run([resolved_py_path, "-c", "import platform; print(platform.python_version())"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
-                                    if vp.returncode == 0 and vp.stdout.strip():
-                                        resolved_py_ver = vp.stdout.strip()[:32]
-                                except Exception:
-                                    pass
-                                try:
-                                    repo_sdk = Path(__file__).resolve().parents[2] / "sdk"
-                                    sdk_dir = next((str(c) for c in (Path("/app/sdk"), repo_sdk) if (c / "spiderpro_telemetry.py").is_file()), "")
-                                    if sdk_dir:
-                                        sp_candidates = list((venv_dir / "lib").glob("python*/site-packages")) + [venv_dir / "Lib" / "site-packages"]
-                                        for sp_d in sp_candidates:
-                                            if sp_d.is_dir():
-                                                (sp_d / "spiderpro_sdk.pth").write_text(sdk_dir + "\n", encoding="utf-8")
-                                except Exception:
-                                    pass
-                        else:
-                            physical_provisioned = True
                     else:
                         # Create the isolated venv first without pre-installing packages;
                         # install_runtime_package() below performs the single mirror-aware,
@@ -13101,6 +13690,9 @@ if __name__ == "__main__":
                                 "python_version": resolved_py_ver,
                                 "packages": [],
                                 "pypi_index_url": self._default_mirror_url("pypi"),
+                                "require_pip": True,
+                                "strict_python_version": True,
+                                "allow_conda_create": True,
                             },
                         )
                         if isinstance(rem_mk, dict) and rem_mk.get("created"):
@@ -13111,10 +13703,12 @@ if __name__ == "__main__":
                                 resolved_py_ver = str(rem_mk["python_version"])[:32]
                         else:
                             physical_provisioned = False
+                            provision_err_detail = str((rem_mk or {}).get("error") or (rem_mk or {}).get("reason") or "")[:400]
                 if physical_provisioned is False:
+                    err_suffix = f" ({provision_err_detail})" if provision_err_detail else ""
                     raise ManagementError(
                         "MANAGEMENT_ENVIRONMENT_PROVISION_FAILED", 409,
-                        f"节点 {wid} 虚拟环境创建失败，请确认节点在线且路径可写",
+                        f"节点 {wid} 虚拟环境创建失败，请确认节点在线且路径可写{err_suffix}",
                     )
                 self._unexclude_worker_runtime_path(actor, wid, resolved_py_path, key=f"{key[:84]}-unex-{idx}")
                 py_cfg = {
@@ -13161,12 +13755,13 @@ if __name__ == "__main__":
                     )
                 except Exception:
                     pass
-            if python_enabled and (pip_packages_spec or "").strip() and pid in {r["profile_id"] for r in self.list_environments(100).get("runtimes", [])}:
+            active_rt_pids = {r["profile_id"] for r in self._list_all_runtimes(include_deleted=False)}
+            if python_enabled and (pip_packages_spec or "").strip() and pid in active_rt_pids:
                 pip_chunks = self._chunk_package_spec(pip_packages_spec, max_lines=32, max_bytes=2048)
                 for c_idx, pip_chunk in enumerate(pip_chunks):
                     c_key = f"{key[:92]}-pip-{idx}" if len(pip_chunks) == 1 else f"{key[:84]}-pip-{idx}-{c_idx}"
                     self.install_runtime_package(actor, pid, pip_chunk, key=c_key[:128])
-            if node_enabled and (npm_packages_spec or "").strip() and pid in {r["profile_id"] for r in self.list_environments(100).get("runtimes", [])}:
+            if node_enabled and (npm_packages_spec or "").strip() and pid in active_rt_pids:
                 npm_chunks = self._chunk_package_spec(npm_packages_spec, max_lines=32, max_bytes=2048)
                 for c_idx, npm_chunk in enumerate(npm_chunks):
                     c_key = f"{key[:92]}-npm-{idx}" if len(npm_chunks) == 1 else f"{key[:84]}-npm-{idx}-{c_idx}"
@@ -13219,14 +13814,26 @@ if __name__ == "__main__":
             chunks.append("\n".join(cur))
         return chunks
 
+    _SYNC_SKIP_BUILTIN_PIPS = frozenset({"pip", "setuptools", "wheel", "distribute"})
+    _SYNC_WIN_ONLY_PIPS = frozenset({
+        "pywin32", "pypiwin32", "pywinpty", "wmi", "comtypes", "win-inet-pton", "pywin32-ctypes",
+    })
+    _SYNC_LINUX_ONLY_PIPS = frozenset({
+        "uvloop", "pyinotify", "fcntl", "python-prctl", "inotify-simple",
+    })
+
     def sync_environment_to_nodes(self, actor: str, source_profile_id: str, target_worker_ids: list[str], *, key: str) -> dict:
         if not isinstance(source_profile_id, str) or not SCHEDULE_ID.fullmatch(source_profile_id):
             raise ManagementError("MANAGEMENT_ENVIRONMENT_ID_INVALID")
         with self.transaction() as cur:
             src = self._fetch_runtime(cur, source_profile_id)
+        def _norm_pip_name(name: str) -> str:
+            return re.sub(r"[-_.]+", "-", str(name or "").strip().lower())
         pip_list = [
             p for p in self.list_runtime_packages(source_profile_id).get("packages", [])
-            if p.get("source") != "builtin" and str(p.get("version") or "").strip().lower() not in {"removed", ""}
+            if p.get("source") != "builtin"
+            and str(p.get("version") or "").strip().lower() not in {"removed", ""}
+            and _norm_pip_name(str(p.get("name") or "")) not in self._SYNC_SKIP_BUILTIN_PIPS
         ]
         npm_list = [
             p for p in self.list_runtime_npm_packages(source_profile_id).get("packages", [])
@@ -13239,7 +13846,12 @@ if __name__ == "__main__":
             if ver_s[0] in "=><~!":
                 return f"{p_item['name']}{ver_s}"
             return f"{p_item['name']}=={ver_s}"
-        pip_spec = "\n".join(_fmt_pip_sync(p) for p in pip_list)
+        def _build_pip_spec_for_os(target_os: str) -> str:
+            skip_set = self._SYNC_WIN_ONLY_PIPS if target_os == "linux" else (self._SYNC_LINUX_ONLY_PIPS if target_os == "windows" else frozenset())
+            return "\n".join(
+                _fmt_pip_sync(p) for p in pip_list
+                if _norm_pip_name(str(p.get("name") or "")) not in skip_set
+            )
         npm_spec = "\n".join(
             f"{p['name']}@{p['version']}" if str(p.get("version") or "").strip() not in {"", "latest", "installed"} else str(p["name"])
             for p in npm_list
@@ -13247,15 +13859,67 @@ if __name__ == "__main__":
         targets = [w for w in (target_worker_ids or []) if w != src["worker_id"]]
         if not targets:
             raise ManagementError("MANAGEMENT_ENVIRONMENT_WORKERS_REQUIRED")
+        target_os_map: dict[str, str] = {}
+        try:
+            for w_row in (self.list_workers() or []):
+                if w_row.get("worker_id") and w_row.get("os") in ("linux", "windows"):
+                    target_os_map[str(w_row["worker_id"])] = str(w_row["os"])
+        except Exception:
+            pass
+        try:
+            with self.transaction() as cur:
+                cur.execute("""SELECT DISTINCT ON (worker_id) worker_id, os
+                    FROM crawler.worker_onboarding_records
+                    ORDER BY worker_id, onboarded_at DESC, onboarding_id DESC""")
+                for r in cur.fetchall():
+                    if r.get("os") in ("linux", "windows"):
+                        target_os_map[str(r["worker_id"])] = str(r["os"])
+        except Exception:
+            pass
+        lin_targets: list[str] = []
+        win_targets: list[str] = []
+        for tw in targets:
+            t_os = target_os_map.get(tw) or _infer_os_from_hints(tw)
+            if t_os == "windows":
+                win_targets.append(tw)
+            else:
+                lin_targets.append(tw)
+        py_en = bool(src.get("python_path") or src.get("python_version"))
+        py_ver = src.get("python_version") or "3.11"
+        nd_en = bool(src.get("node_path") or src.get("node_version"))
+        nd_ver = src.get("node_version") or "20.11"
+        if lin_targets and win_targets:
+            res_lin = self.create_distributed_environment(
+                actor, source_profile_id[:42], lin_targets,
+                python_enabled=py_en, python_version=py_ver,
+                pip_packages_spec=_build_pip_spec_for_os("linux"),
+                node_enabled=nd_en, node_version=nd_ver, npm_packages_spec=npm_spec,
+                key=f"{key[:110]}-lin"[:128],
+            )
+            res_win = self.create_distributed_environment(
+                actor, source_profile_id[:42], win_targets,
+                python_enabled=py_en, python_version=py_ver,
+                pip_packages_spec=_build_pip_spec_for_os("windows"),
+                node_enabled=nd_en, node_version=nd_ver, npm_packages_spec=npm_spec,
+                key=f"{key[:110]}-win"[:128],
+            )
+            merged_created = list(res_lin.get("created") or []) + list(res_win.get("created") or [])
+            flags = [cp.get("physical_provisioned") for cp in merged_created if cp.get("physical_provisioned") is not None]
+            return {
+                "created": merged_created,
+                "count": len(merged_created),
+                "physical_provisioned": False if False in flags else (True if flags else None),
+            }
+        single_os = "windows" if win_targets else "linux"
         return self.create_distributed_environment(
             actor,
             source_profile_id[:42],
             targets,
-            python_enabled=bool(src.get("python_path") or src.get("python_version")),
-            python_version=src.get("python_version") or "3.11",
-            pip_packages_spec=pip_spec,
-            node_enabled=bool(src.get("node_path") or src.get("node_version")),
-            node_version=src.get("node_version") or "20.11",
+            python_enabled=py_en,
+            python_version=py_ver,
+            pip_packages_spec=_build_pip_spec_for_os(single_os),
+            node_enabled=nd_en,
+            node_version=nd_ver,
             npm_packages_spec=npm_spec,
             key=key,
         )
@@ -13445,9 +14109,9 @@ if __name__ == "__main__":
             "done\n"
             "chmod 0700 /data /data/etc /data/tls /data/state /data/projects /data/runs /data/data /data/data/staging\n"
             "chmod 0600 /data/tls/worker-key.pem 2>/dev/null || true\n"
-            "if [ -f /app/etc/worker.json ]; then cp /app/etc/worker.json /data/etc/worker.json; fi\n"
+            "if [ ! -f /data/etc/worker.json ] && [ -f /app/etc/worker.json ]; then cp /app/etc/worker.json /data/etc/worker.json; fi\n"
             "if [ -f /data/etc/worker.json ]; then\n"
-            "  python3 -c \"import json,os; p='/data/etc/worker.json'; c=json.load(open(p)); ex=[x for x in ('/usr/local/bin/python3','/usr/bin/python3','/usr/bin/node','/usr/local/bin/node') if os.path.isfile(x)]; c['runtime_executables']=ex or c.get('runtime_executables',[]); open(p,'w').write(json.dumps(c,indent=2)+'\\n')\"\n"
+            "  python3 -c \"import json,os; p='/data/etc/worker.json'; c=json.load(open(p)); ex=[x for x in ('/usr/local/bin/python3','/usr/bin/python3','/usr/bin/node','/usr/local/bin/node') if os.path.isfile(x)]; c['runtime_executables']=ex or c.get('runtime_executables',[]); ep=(os.environ.get('MASTER_TLS_ENDPOINT') or '').strip(); ep=(ep.split('://',1)[-1].rstrip('/')) if ep else ''; (c.__setitem__('gateway_address', ep) or c.setdefault('project_sync', {}).__setitem__('base_url', 'https://' + ep)) if ep else None; open(p,'w').write(json.dumps(c,indent=2)+'\\n')\"\n"
             "  chmod 0600 /data/etc/worker.json\n"
             "fi\n"
             "AGENT_BIN='/app/bin/worker-agent'\n"
@@ -13461,9 +14125,9 @@ if __name__ == "__main__":
             "  python3 -u /app/worker_daemon.py &\n"
             "  DAEMON_PID=$!\n"
             "  trap 'kill $AGENT_PID $DAEMON_PID 2>/dev/null || true; wait' TERM INT\n"
-            "  wait -n $AGENT_PID $DAEMON_PID\n"
-            "  EXIT_RC=$?\n"
-            "  kill $AGENT_PID $DAEMON_PID 2>/dev/null || true\n"
+            "  EXIT_RC=0\n"
+            "  wait -n \"$AGENT_PID\" \"$DAEMON_PID\" || EXIT_RC=$?\n"
+            "  kill \"$AGENT_PID\" \"$DAEMON_PID\" 2>/dev/null || true\n"
             "  wait || true\n"
             "  exit $EXIT_RC\n"
             "else\n"
@@ -13649,6 +14313,18 @@ if __name__ == "__main__":
             "  $cfg.run_root = Join-Path $dir 'runs'\n"
             "  $cfg.managed_runtime_dir = Join-Path $dir 'envs'\n"
             "  $cfg.project_sync.staging_root = Join-Path $dir 'data\\staging'\n"
+            "  $envEp = [string]$env:MASTER_TLS_ENDPOINT\n"
+            "  if (-not $envEp -and (Test-Path -LiteralPath (Join-Path $dir '.env') -PathType Leaf)) {\n"
+            "    $epLineCfg = Get-Content (Join-Path $dir '.env') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^MASTER_TLS_ENDPOINT=' } | Select-Object -First 1\n"
+            "    if ($epLineCfg) { $envEp = ($epLineCfg -replace '^MASTER_TLS_ENDPOINT=', '').Trim().Trim('\"').Trim(\"'\") }\n"
+            "  }\n"
+            "  if ($envEp) {\n"
+            "    $envEpClean = ($envEp -replace '^https?://', '').Trim().TrimEnd('/')\n"
+            "    if ($envEpClean) {\n"
+            "      $cfg.gateway_address = $envEpClean\n"
+            "      $cfg.project_sync.base_url = ('https://' + $envEpClean)\n"
+            "    }\n"
+            "  }\n"
             "  $exes = New-Object System.Collections.ArrayList\n"
             "  [void]$exes.Add($py.Replace('/', '\\'))\n"
             "  if ($node) { [void]$exes.Add($node.Replace('/', '\\')) }\n"
@@ -13779,7 +14455,7 @@ if __name__ == "__main__":
             "$dpId = Start-DetachedWorkerProcess -PyExe $py -WorkDir $dir -OutPath $outLog -ErrPath $errLog -Cmd @($py, '-u', (Join-Path $dir 'worker_daemon.py')) -BreakawayViaWmi:$useWmiDetached\n"
             "$joinedOk = $false\n"
             "$lastDiag = ''\n"
-            "for ($w = 0; $w -lt 12; $w++) {\n"
+            "for ($w = 0; $w -lt 30; $w++) {\n"
             "  Start-Sleep -Milliseconds 500\n"
             "  if (-not (Get-Process -Id $dpId -ErrorAction SilentlyContinue)) {\n"
             "    $dErr = (Get-Content $errLog -Tail 20 -ErrorAction SilentlyContinue) -join \"`n\"\n"
@@ -13898,6 +14574,18 @@ if __name__ == "__main__":
             "    c['run_root'] = os.path.join(base, 'runs')\n"
             "    c['managed_runtime_dir'] = os.path.join(base, 'envs')\n"
             "    c['project_sync']['staging_root'] = os.path.join(base, 'data', 'staging')\n"
+            "    ep_val = (os.environ.get('MASTER_TLS_ENDPOINT') or '').strip()\n"
+            "    env_fp = os.path.join(base, '.env')\n"
+            "    if not ep_val and os.path.isfile(env_fp):\n"
+            "        for _ln in open(env_fp, 'r', encoding='utf-8', errors='replace'):\n"
+            "            if _ln.startswith('MASTER_TLS_ENDPOINT='):\n"
+            "                ep_val = _ln.split('=', 1)[1].strip().strip('\"').strip(\"'\")\n"
+            "                break\n"
+            "    if ep_val:\n"
+            "        ep_clean = ep_val.split('://', 1)[-1].strip().rstrip('/')\n"
+            "        if ep_clean:\n"
+            "            c['gateway_address'] = ep_clean\n"
+            "            c.setdefault('project_sync', {})['base_url'] = 'https://' + ep_clean\n"
             "    exes = []\n"
             "    raw_cands = [sys.executable, shutil.which('python3'), '/usr/local/bin/python3', '/usr/bin/python3', shutil.which('node'), '/usr/local/bin/node', '/usr/bin/node']\n"
             "    if os.path.isfile(os.path.join(base, 'sp_discover.py')):\n"
@@ -14490,8 +15178,8 @@ if __name__ == "__main__":
             except Exception:
                 pass
         default_pid = f"{clean_wid}-default-env"[:64]
-        visible_rts = self.list_environments(100, include_deleted=False).get("runtimes", [])
-        existing_rts = self.list_environments(100, include_deleted=True).get("runtimes", [])
+        visible_rts = self._list_all_runtimes(include_deleted=False)
+        existing_rts = self._list_all_runtimes(include_deleted=True)
         visible_pids = {r["profile_id"] for r in visible_rts}
         existing_pids = {r["profile_id"] for r in existing_rts}
         active_default_pid = default_pid
@@ -14712,16 +15400,17 @@ if __name__ == "__main__":
                                 pass
                     if not any(resolved_wd == sr or sr in resolved_wd.parents for sr in safe_roots):
                         raise ManagementError("MANAGEMENT_FORBIDDEN", 403, "受限用户仅可在受控工作目录内执行环境命令")
+            local_exec_err = ""
             if head_cmd == "pip":
-                real_py = rt.get("python_path") or "/usr/bin/python3"
-                argv = [real_py, "-m", "pip", *tokens[1:]] if Path(real_py).is_file() else []
+                real_py = str(rt.get("python_path") or "").strip()
+                argv = [real_py, "-m", "pip", *tokens[1:]] if (real_py and self._safe_is_file(real_py)) else []
             elif head_cmd == "npm":
-                real_nd = rt.get("node_path") or ""
-                npm_bin = self._resolve_local_npm_bin(real_nd) if (not real_nd or Path(real_nd).is_file()) else ""
-                argv = [npm_bin, *tokens[1:]] if npm_bin and Path(npm_bin).is_file() else []
+                real_nd = str(rt.get("node_path") or "").strip()
+                npm_bin = self._resolve_local_npm_bin(real_nd) if (not real_nd or self._safe_is_file(real_nd)) else ""
+                argv = [npm_bin, *tokens[1:]] if (npm_bin and self._safe_is_file(npm_bin)) else []
             elif head_cmd in {"python", "python3", "node"}:
-                real_bin = (rt.get("python_path") or "/usr/bin/python3") if head_cmd.startswith("python") else (rt.get("node_path") or "/usr/bin/node")
-                argv = [real_bin, *tokens[1:]]
+                real_bin = str(rt.get("python_path") or "").strip() if head_cmd.startswith("python") else str(rt.get("node_path") or "").strip()
+                argv = [real_bin, *tokens[1:]] if (real_bin and self._safe_is_file(real_bin)) else []
             else:
                 argv = tokens
             safe_g_env = {
@@ -14747,19 +15436,30 @@ if __name__ == "__main__":
                         argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout,
                         cwd=eff_cwd, env=sub_env,
                     )
-                    exit_code = int(proc.returncode)
                     out_txt = ((proc.stdout or "") + (proc.stderr or "")).strip()
-                    output_lines.append(out_txt)
-                    executed_realtime = True
-                    execution_mode = "local_realtime"
+                    low_out = out_txt.lower()
+                    is_fs_perm_fail = (
+                        proc.returncode != 0
+                        and any(tok in low_out for tok in ("read-only file system", "permission denied", "permissionerror", "errno 30", "errno 13"))
+                    )
+                    if is_fs_perm_fail:
+                        local_exec_err = out_txt[:300]
+                    else:
+                        exit_code = int(proc.returncode)
+                        output_lines.append(out_txt)
+                        executed_realtime = True
+                        execution_mode = "local_realtime"
                 except subprocess.TimeoutExpired:
                     exit_code = 124
                     output_lines.append(f"[TIMEOUT] 命令执行超时 ({eff_timeout}s)")
                     executed_realtime = True
                     execution_mode = "local_realtime"
-                except Exception:
+                except Exception as exc:
+                    local_exec_err = str(exc)[:300]
                     output_lines = []
-        elif not self._is_local_master_worker(wid):
+            else:
+                local_exec_err = "目标环境解释器在本地不可访问"
+        if not executed_realtime:
             remote_res = self._run_remote_agent_env_discovery(
                 actor, wid, key=key,
                 shell_payload={
@@ -14792,7 +15492,17 @@ if __name__ == "__main__":
                 and len(tokens) > 1
                 and tokens[1].lower() in {"install", "uninstall", "remove", "upgrade"}
             ):
-                raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {wid} 当前离线或未响应，无法执行远端环境命令")
+                raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {wid} 当前离线、解释器不可访问或未响应，无法执行环境命令")
+            elif (
+                self._is_local_master_worker(wid)
+                and head_cmd in {"pip", "npm", "python", "python3", "node", "pwd", "whoami"}
+                and getattr(self, "projects", None) is not None
+                and getattr(self, "deployments", None) is not None
+            ):
+                exit_code = 1
+                execution_mode = "local_error"
+                output_lines.append(f"[ERROR] 本地执行失败且 Worker Agent 未响应: {local_exec_err or 'EXECUTABLE_UNAVAILABLE'}")
+                executed_realtime = True
         if executed_realtime and head_cmd in {"pip", "npm"}:
             self._invalidate_live_pkg_cache(("npm:" if head_cmd == "npm" else "pip:") + profile_id)
         if not executed_realtime:
@@ -14915,6 +15625,16 @@ if __name__ == "__main__":
                     "replayed": True,
                 }
             rt_target = self._fetch_runtime(cur, profile_id)
+            try:
+                def _check_latest_env_adm():
+                    cur.execute("""SELECT action FROM crawler.platform_env_admin_revisions
+                        WHERE profile_id=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (profile_id,))
+                    return cur.fetchone()
+                latest_adm = _run_with_savepoint(cur, "sp_check_env_del", _check_latest_env_adm)
+            except Exception:
+                latest_adm = None
+            if latest_adm and latest_adm.get("action") == "DELETE":
+                raise ManagementError("MANAGEMENT_ENVIRONMENT_NOT_FOUND", 404)
         if action == "DELETE":
             return self._execute_true_runtime_uninstall(
                 actor,
@@ -14947,40 +15667,58 @@ if __name__ == "__main__":
                 py_off = str(rt_target.get("python_path") or "").strip()
                 nd_off = str(rt_target.get("node_path") or "").strip()
                 pypi_idx = self._default_mirror_url("pypi")
+                local_off_done = False
                 if self._is_local_master_worker(wid_off):
                     import subprocess
                     import tempfile
-                    with tempfile.TemporaryDirectory(prefix="tp-local-offpkg-") as tmpd:
-                        pkg_fp = Path(tmpd) / clean_fname
-                        pkg_fp.write_bytes(raw_bytes)
-                        off_env = dict(os.environ)
-                        off_env.setdefault("PYTHONUTF8", "1")
-                        off_env.setdefault("PYTHONIOENCODING", "utf-8")
-                        if clean_fname.endswith(".tgz"):
-                            npm_bin = self._resolve_local_npm_bin(nd_off)
-                            proc = subprocess.run([npm_bin, "install", "-g", str(pkg_fp)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=off_env, timeout=180)
-                        else:
-                            real_py = py_off if (py_off and self._safe_is_file(py_off)) else (sys.executable or shutil.which("python3") or "python3")
-                            proc = subprocess.run(
-                                [real_py, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--find-links", tmpd, str(pkg_fp)],
-                                capture_output=True, text=True, encoding="utf-8", errors="replace", env=off_env, timeout=180,
-                            )
-                            if proc.returncode != 0:
-                                pip_cmd = [real_py, "-m", "pip", "install", "--no-cache-dir"]
-                                if pypi_idx:
-                                    pip_cmd.extend(["-i", pypi_idx])
-                                    if pypi_idx.lower().startswith("http://"):
-                                        mh = (urllib.parse.urlparse(pypi_idx).hostname or "").strip()
-                                        if mh:
-                                            pip_cmd.extend(["--trusted-host", mh])
-                                pip_cmd.append(str(pkg_fp))
-                                proc = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=off_env, timeout=180)
-                        if proc.returncode != 0:
-                            raise ManagementError(
-                                "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
-                                detail=((proc.stdout or "") + (proc.stderr or "") or f"离线包安装退出码 {proc.returncode}")[-600:],
-                            )
-                else:
+                    can_run_local = False
+                    if clean_fname.endswith(".tgz"):
+                        npm_bin = self._resolve_local_npm_bin(nd_off) if (nd_off and self._safe_is_file(nd_off)) else ""
+                        can_run_local = bool(npm_bin and self._safe_is_file(npm_bin))
+                    else:
+                        can_run_local = bool(py_off and self._safe_is_file(py_off))
+                    if can_run_local:
+                        try:
+                            with tempfile.TemporaryDirectory(prefix="tp-local-offpkg-") as tmpd:
+                                pkg_fp = Path(tmpd) / clean_fname
+                                pkg_fp.write_bytes(raw_bytes)
+                                off_env = dict(os.environ)
+                                off_env.setdefault("PYTHONUTF8", "1")
+                                off_env.setdefault("PYTHONIOENCODING", "utf-8")
+                                if clean_fname.endswith(".tgz"):
+                                    proc = subprocess.run([npm_bin, "install", "-g", str(pkg_fp)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=off_env, timeout=180)
+                                else:
+                                    proc = subprocess.run(
+                                        [py_off, "-m", "pip", "install", "--no-cache-dir", "--no-index", "--find-links", tmpd, str(pkg_fp)],
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace", env=off_env, timeout=180,
+                                    )
+                                    if proc.returncode != 0:
+                                        pip_cmd = [py_off, "-m", "pip", "install", "--no-cache-dir"]
+                                        if pypi_idx:
+                                            pip_cmd.extend(["-i", pypi_idx])
+                                            if pypi_idx.lower().startswith("http://"):
+                                                mh = (urllib.parse.urlparse(pypi_idx).hostname or "").strip()
+                                                if mh:
+                                                    pip_cmd.extend(["--trusted-host", mh])
+                                        pip_cmd.append(str(pkg_fp))
+                                        proc = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=off_env, timeout=180)
+                                out_comb = ((proc.stdout or "") + (proc.stderr or "")).strip()
+                                low_comb = out_comb.lower()
+                                is_fs_perm_fail = (
+                                    proc.returncode != 0
+                                    and any(tok in low_comb for tok in ("read-only file system", "permission denied", "permissionerror", "errno 30", "errno 13"))
+                                )
+                                if not is_fs_perm_fail:
+                                    if proc.returncode != 0:
+                                        raise ManagementError(
+                                            "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
+                                            detail=(out_comb or f"离线包安装退出码 {proc.returncode}")[-600:],
+                                        )
+                                    local_off_done = True
+                        except OSError:
+                            # Fall back to local Worker Agent; never fall back to Master sys.executable
+                            local_off_done = False
+                if not local_off_done:
                     off_spec: dict[str, Any] = {
                         "filename": clean_fname,
                         "python_path": py_off,
@@ -15000,7 +15738,7 @@ if __name__ == "__main__":
                         extra_files=extra_f,
                     )
                     if not isinstance(rem_off, dict) or not rem_off.get("executed"):
-                        raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {wid_off} 当前离线或未响应，离线包安装失败")
+                        raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {wid_off} 解释器不可访问且 Agent 未响应，离线包安装失败")
                     if int(rem_off.get("exit_code") or 0) != 0:
                         raise ManagementError(
                             "MANAGEMENT_PACKAGE_OPERATION_FAILED", 400,
@@ -15141,6 +15879,7 @@ if __name__ == "__main__":
         description: str = "", tags: list[str] | None = None,
         auto_pull_enabled: bool = False, pull_interval_minutes: int = 60,
         auth_username: str = "", auth_secret: str = "", auto_deploy: bool = True, key: str,
+        is_admin: bool = True, allow_saved_env_ref: bool = False,
     ) -> dict:
         import subprocess
         import tempfile
@@ -15157,6 +15896,9 @@ if __name__ == "__main__":
             raise ManagementError("MANAGEMENT_GIT_REPO_URL_INVALID")
         clean_branch = re.sub(r"[^A-Za-z0-9._/-]", "", (branch or "main").strip()).lstrip("-")[:64] or "main"
         clean_wdir = (workdir or "/").strip()[:128] or "/"
+        wdir_norm_parts = [p for p in clean_wdir.replace("\\", "/").split("/") if p and p != "."]
+        if any(p == ".." or "\x00" in p for p in wdir_norm_parts):
+            raise ManagementError("MANAGEMENT_GIT_WORKDIR_INVALID", 400, "Git 子目录路径非法")
         clean_desc = (description or "").strip()[:512]
         clean_tags = [str(t).strip()[:32] for t in (tags or []) if str(t).strip()][:12]
         raw_secret_in = (auth_secret or "").strip()
@@ -15165,13 +15907,35 @@ if __name__ == "__main__":
         if raw_secret_in.startswith("env://"):
             env_var_name = raw_secret_in[6:].strip()
             if ENV_VAR_NAME_RE.fullmatch(env_var_name):
+                # Never read Master process os.environ for user-supplied env:// references.
+                # Only resolve from platform global env vars, and block non-admin access to secret vars.
+                secret_env_keys: set[str] = set()
+                non_secret_keys: set[str] = set()
+                try:
+                    for ev_row in (self.list_global_env_vars().get("env_vars") or []):
+                        ev_n = str(ev_row.get("name") or "").strip()
+                        if not ev_n:
+                            continue
+                        if ev_row.get("is_secret"):
+                            secret_env_keys.add(ev_n)
+                        else:
+                            non_secret_keys.add(ev_n)
+                except Exception:
+                    pass
+                is_secret_var = (
+                    env_var_name in secret_env_keys
+                    or any(tok in env_var_name.upper() for tok in ("SECRET", "PASSWORD", "TOKEN", "KEY", "PASS"))
+                )
+                if not is_admin and not allow_saved_env_ref:
+                    if is_secret_var or env_var_name not in non_secret_keys:
+                        raise ManagementError("MANAGEMENT_FORBIDDEN", 403, "仅管理员可在 Git 同步中引用受保护的全局环境变量")
                 stored_secret_ref = f"env://{env_var_name}"
                 g_env_map = {}
                 try:
                     g_env_map = self._active_global_env_map()
                 except Exception:
                     g_env_map = {}
-                resolved_git_secret = str(os.environ.get(env_var_name) or g_env_map.get(env_var_name) or "").strip()
+                resolved_git_secret = str(g_env_map.get(env_var_name) or "").strip()
             else:
                 resolved_git_secret = ""
         elif SECRET_REF_RE.fullmatch(raw_secret_in):
@@ -15241,7 +16005,15 @@ if __name__ == "__main__":
                     ".toml", ".ini", ".cfg", ".sql", ".csv", ".md", ".txt", ".sh", ".ps1",
                 )
                 tmp_root = Path(tmpd).resolve()
-                for root_p, dirs, fnames in os.walk(tmpd, followlinks=False):
+                walk_root = tmp_root
+                if wdir_norm_parts:
+                    cand_walk = (tmp_root.joinpath(*wdir_norm_parts)).resolve()
+                    if cand_walk != tmp_root and tmp_root not in cand_walk.parents:
+                        raise ManagementError("MANAGEMENT_GIT_WORKDIR_INVALID", 400, "Git 子目录越界")
+                    if not cand_walk.is_dir():
+                        raise ManagementError("MANAGEMENT_GIT_WORKDIR_NOT_FOUND", 400, f"Git 仓库子目录不存在: {clean_wdir}")
+                    walk_root = cand_walk
+                for root_p, dirs, fnames in os.walk(str(walk_root), followlinks=False):
                     dirs[:] = [
                         d for d in dirs
                         if not d.startswith(".") and d != "__pycache__" and d != "node_modules"
@@ -15257,11 +16029,19 @@ if __name__ == "__main__":
                             resolved_p = full_p.resolve(strict=True)
                         except OSError:
                             continue
-                        if tmp_root not in resolved_p.parents:
+                        if walk_root not in resolved_p.parents:
                             continue
-                        rel_p = full_p.relative_to(tmpd).as_posix()
+                        rel_p = full_p.relative_to(walk_root).as_posix()
                         if resolved_p.stat().st_size <= 262144 and len(pulled_files) < 256:
-                            pulled_files.append({"path": rel_p, "content_text": resolved_p.read_text("utf-8", errors="ignore")})
+                            raw_bytes_f = resolved_p.read_bytes()
+                            if b"\x00" in raw_bytes_f:
+                                continue
+                            raw_txt = raw_bytes_f.decode("utf-8", errors="ignore")
+                            clean_txt = "".join(
+                                ch for ch in raw_txt
+                                if ch in "\r\n\t" or (ord(ch) >= 32 and ord(ch) != 127)
+                            )
+                            pulled_files.append({"path": rel_p, "content_text": clean_txt})
             if not pulled_files:
                 raise ManagementError("MANAGEMENT_GIT_REPO_EMPTY", 400, detail=f"Git 仓库拉取成功，但未发现受支持的源码文件: {clean_repo} ({clean_branch})")
         published_ver_id = ""
@@ -15321,7 +16101,9 @@ if __name__ == "__main__":
             "auth_secret_stored": bool(stored_secret_ref),
         }
 
-    def pull_git_project_now(self, actor: str, project_id: str, *, auth_secret: str = "", key: str) -> dict:
+    def pull_git_project_now(
+        self, actor: str, project_id: str, *, auth_secret: str = "", key: str, is_admin: bool = True,
+    ) -> dict:
         try:
             proj_ent = self._latest_entity_map("project").get(project_id)
         except Exception:
@@ -15338,7 +16120,8 @@ if __name__ == "__main__":
         if not cfg or cfg.get("action") == "DELETE" or cfg["source_kind"] != "git":
             raise ManagementError("MANAGEMENT_GIT_PROJECT_NOT_CONFIGURED", 404)
         stored_sec = str(cfg.get("auth_secret") or "").strip()
-        eff_secret = (auth_secret or "").strip() or (stored_sec if stored_sec.startswith(("env://", "secret://")) else "")
+        user_supplied_secret = (auth_secret or "").strip()
+        eff_secret = user_supplied_secret or (stored_sec if stored_sec.startswith(("env://", "secret://")) else "")
         return self.upsert_git_project_and_sync(
             actor, project_id, "git",
             repo_url=cfg["repo_url"], branch=cfg["branch"], workdir=cfg["workdir"],
@@ -15347,6 +16130,8 @@ if __name__ == "__main__":
             pull_interval_minutes=int(cfg["pull_interval_minutes"]),
             auth_username=cfg["auth_username"], auth_secret=eff_secret,
             auto_deploy=True, key=key,
+            is_admin=is_admin,
+            allow_saved_env_ref=(not user_supplied_secret and stored_sec.startswith("env://")),
         )
 
     # --- Python Version Install & Default Manager (#6) ---
@@ -15497,20 +16282,100 @@ if __name__ == "__main__":
         if not re.fullmatch(r"3\.[0-9]{1,2}(\.[0-9]{1,2})?", clean_ver) or not WORKER.fullmatch(clean_wid):
             raise ManagementError("MANAGEMENT_PYTHON_VERSION_INVALID")
         is_win = _infer_os_from_hints(clean_wid, executable_path) == "windows"
-        clean_path = (executable_path or "").strip() or (
-            f"C:/ProgramData/Miniconda3/envs/py{clean_ver.replace('.', '')}/python.exe"
-            if is_win else f"/opt/python/{clean_ver}/bin/python3"
+        w_dirs = self._resolve_worker_dirs(clean_wid, is_win=is_win)
+        envs_base = w_dirs["envs_dir"].rstrip("/\\")
+        py_slug = f"py-{clean_ver.replace('.', '')}"
+        explicit_exe = (executable_path or "").strip()
+        clean_path = explicit_exe or (
+            envs_base.replace("/", "\\") + "\\" + py_slug + "\\Scripts\\python.exe"
+            if is_win else f"{envs_base}/{py_slug}/bin/python"
         )
         self._unexclude_worker_runtime_path(actor, clean_wid, clean_path, key=f"{key[:84]}-pyunex")
-        if self._is_local_master_worker(clean_wid) and not (executable_path or "").strip() and not Path(clean_path).exists():
-            import subprocess
-            base_interp = shutil.which("python3") or sys.executable
-            venv_root = Path(f"/opt/python/{clean_ver}")
-            try:
-                venv_root.parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run([base_interp, "-m", "venv", "--without-pip", str(venv_root)], capture_output=True, timeout=15, check=False)
-            except Exception:
-                pass
+        if not explicit_exe:
+            if self._is_local_master_worker(clean_wid):
+                cand_bases = self._local_writable_envs_candidates(
+                    envs_base, str(w_dirs.get("install_dir") or "").rstrip("/\\"), is_win=is_win,
+                ) or [envs_base]
+                py_provisioned = False
+                py_errs: list[str] = []
+                for c_base in cand_bases:
+                    cand_p = (
+                        c_base.replace("/", "\\") + "\\" + py_slug + "\\Scripts\\python.exe"
+                        if is_win else f"{c_base}/{py_slug}/bin/python"
+                    )
+                    cand_p_alt = (c_base.replace("/", "\\") + "\\" + py_slug + "\\python.exe") if is_win else ""
+                    if self._safe_is_file(cand_p) or (cand_p_alt and self._safe_is_file(cand_p_alt)):
+                        clean_path = cand_p if self._safe_is_file(cand_p) else cand_p_alt
+                        py_provisioned = True
+                        break
+                    try:
+                        Path(c_base).mkdir(parents=True, exist_ok=True)
+                    except OSError as exc:
+                        py_errs.append(f"{c_base}: {exc.strerror or type(exc).__name__}")
+                        continue
+                    mk_res = _create_local_managed_venv({
+                        "envs_dir": c_base,
+                        "profile_id": py_slug,
+                        "python_version": clean_ver,
+                        "packages": [],
+                        "require_pip": True,
+                        "strict_python_version": True,
+                        "allow_conda_create": True,
+                    })
+                    if isinstance(mk_res, dict) and mk_res.get("created") and mk_res.get("python_path"):
+                        clean_path = str(mk_res["python_path"])
+                        py_provisioned = True
+                        break
+                    py_errs.append(f"{c_base}: {(mk_res or {}).get('error') or (mk_res or {}).get('reason') or 'FAILED'}")
+                    if (mk_res or {}).get("reason") in {"PYTHON_VERSION_UNAVAILABLE", "VENV_PIP_UNAVAILABLE"}:
+                        break
+                if not py_provisioned:
+                    rem_mk = self._run_remote_agent_env_discovery(
+                        actor, clean_wid, key=f"{key[:84]}-pymk",
+                        create_env_payload={
+                            "envs_dir": envs_base,
+                            "profile_id": py_slug,
+                            "python_version": clean_ver,
+                            "packages": [],
+                            "pypi_index_url": self._default_mirror_url("pypi"),
+                            "require_pip": True,
+                            "strict_python_version": True,
+                            "allow_conda_create": True,
+                        },
+                    )
+                    if isinstance(rem_mk, dict) and rem_mk.get("created") and rem_mk.get("python_path"):
+                        clean_path = str(rem_mk["python_path"])
+                        py_provisioned = True
+                    else:
+                        rem_e = str((rem_mk or {}).get("error") or (rem_mk or {}).get("reason") or "")
+                        if rem_e:
+                            py_errs.append(f"agent: {rem_e}")
+                if not py_provisioned:
+                    raise ManagementError(
+                        "MANAGEMENT_ENVIRONMENT_PROVISION_FAILED", 409,
+                        f"节点 {clean_wid} Python {clean_ver} 环境创建失败: {'; '.join(py_errs)[:400]}",
+                    )
+            elif getattr(self, "projects", None) is not None and getattr(self, "deployments", None) is not None:
+                rem_mk = self._run_remote_agent_env_discovery(
+                    actor, clean_wid, key=f"{key[:84]}-pymk",
+                    create_env_payload={
+                        "envs_dir": envs_base,
+                        "profile_id": py_slug,
+                        "python_version": clean_ver,
+                        "packages": [],
+                        "pypi_index_url": self._default_mirror_url("pypi"),
+                        "require_pip": True,
+                        "strict_python_version": True,
+                        "allow_conda_create": True,
+                    },
+                )
+                if not isinstance(rem_mk, dict) or not rem_mk.get("created") or not rem_mk.get("python_path"):
+                    rem_e = str((rem_mk or {}).get("error") or (rem_mk or {}).get("reason") or "AGENT_UNAVAILABLE")
+                    raise ManagementError(
+                        "MANAGEMENT_ENVIRONMENT_PROVISION_FAILED", 409,
+                        f"远端节点 {clean_wid} Python {clean_ver} 环境创建失败: {rem_e[:400]}",
+                    )
+                clean_path = str(rem_mk["python_path"])
         key_hash = digest(key.encode())
         req_hash = digest(f"pyver:{clean_wid}:{clean_ver}:{clean_path}".encode("utf-8"))
         with self.transaction() as cur:
@@ -15527,7 +16392,10 @@ if __name__ == "__main__":
                 ) VALUES (%s,%s,%s,%s,%s,'READY',%s,%s,%s)""",
                 (uuid4(), clean_ver, clean_wid, clean_path, bool(is_default), actor, key_hash, req_hash))
         pid = f"py-{clean_ver.replace('.', '')}-{clean_wid}"[:64]
-        existing_pids = {r["profile_id"] for r in self.list_environments(100, include_deleted=True).get("runtimes", [])}
+        existing_pids = {r["profile_id"] for r in self._list_all_runtimes(include_deleted=True)}
+        deleted_pids = existing_pids - {r["profile_id"] for r in self._list_all_runtimes(include_deleted=False)}
+        if pid in deleted_pids:
+            pid = f"{pid[:55]}-{uuid4().hex[:6]}"[:64]
         if pid not in existing_pids and clean_wid in {w["worker_id"] for w in self.list_workers()}:
             try:
                 self.create_runtime_profile(
@@ -15538,7 +16406,7 @@ if __name__ == "__main__":
                 )
             except ManagementError:
                 pass
-        elif pid in existing_pids:
+        elif pid in existing_pids and pid not in deleted_pids:
             try:
                 self.manage_env_admin_or_offline(actor, pid, "UPDATE", display_note=f"Python {clean_ver}", key=f"{key[:90]}-pyrev")
                 self.set_runtime_profile_state(actor, pid, True, f"{key[:90]}-pyen")
@@ -15590,6 +16458,7 @@ if __name__ == "__main__":
         preview = (raw_token[:12] + "...") if raw_token else "已关闭"
         key_hash = digest(key.encode())
         req_hash = digest(f"wf-hook:{workflow_id}:{action}".encode("utf-8"))
+        replayed_hook = False
         with self.transaction() as cur:
             cur.execute("""SELECT request_sha256 FROM crawler.platform_workflow_webhooks
                 WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
@@ -15597,18 +16466,21 @@ if __name__ == "__main__":
             if prev_hook:
                 if prev_hook["request_sha256"] != req_hash:
                     raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
-                return {
-                    **self.get_workflow_webhook_info(workflow_id),
-                    "raw_token": "",
-                    "hook_url": "",
-                    "curl_command": "",
-                    "replayed": True,
-                }
-            cur.execute("""INSERT INTO crawler.platform_workflow_webhooks(
-                    hook_id, workflow_id, enabled, token_sha256, token_preview, action,
-                    actor_id, idempotency_key_sha256, request_sha256
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (uuid4(), workflow_id, action == "ROTATE", tok_sha, preview, action, actor, key_hash, req_hash))
+                replayed_hook = True
+            else:
+                cur.execute("""INSERT INTO crawler.platform_workflow_webhooks(
+                        hook_id, workflow_id, enabled, token_sha256, token_preview, action,
+                        actor_id, idempotency_key_sha256, request_sha256
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (uuid4(), workflow_id, action == "ROTATE", tok_sha, preview, action, actor, key_hash, req_hash))
+        if replayed_hook:
+            return {
+                **self.get_workflow_webhook_info(workflow_id),
+                "raw_token": "",
+                "hook_url": "",
+                "curl_command": "",
+                "replayed": True,
+            }
         base_http = _detect_master_http_url(request_host, request_proto)
         hook_url = f"{base_http}/api/v1/workflows/hooks/{raw_token}" if raw_token else ""
         curl_cmd = (
@@ -15648,25 +16520,26 @@ if __name__ == "__main__":
                 raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
             if "token_sha256" in latest and not hmac.compare_digest(str(latest.get("token_sha256") or ""), tok_sha):
                 raise ManagementError("MANAGEMENT_UNAUTHENTICATED", 401)
+        visual_wfs = []
+        try:
+            visual_wfs = self.list_taskpyro_workflows().get("workflows", [])
+        except Exception:
             visual_wfs = []
+        matched_vis = next((w for w in visual_wfs if w.get("workflow_id") == wf_id), None)
+        if matched_vis is not None:
+            if matched_vis.get("published") is False:
+                raise ManagementError("MANAGEMENT_WORKFLOW_NOT_PUBLISHED", 409)
+        else:
             try:
-                visual_wfs = self.list_taskpyro_workflows().get("workflows", [])
+                wf_ent = (self._latest_entity_map("workflow") or {}).get(wf_id)
             except Exception:
-                visual_wfs = []
-            matched_vis = next((w for w in visual_wfs if w.get("workflow_id") == wf_id), None)
-            if matched_vis is not None:
-                if matched_vis.get("published") is False:
-                    raise ManagementError("MANAGEMENT_WORKFLOW_NOT_PUBLISHED", 409)
-            else:
-                try:
-                    wf_ent = (self._latest_entity_map("workflow") or {}).get(wf_id)
-                except Exception:
-                    wf_ent = None
-                if wf_ent is not None and (
-                    wf_ent.get("action") in {"DELETE", "UNPUBLISH"}
-                    or (wf_ent.get("payload") or {}).get("published") is False
-                ):
-                    raise ManagementError("MANAGEMENT_WORKFLOW_NOT_PUBLISHED", 409)
+                wf_ent = None
+            if wf_ent is not None and (
+                wf_ent.get("action") in {"DELETE", "UNPUBLISH"}
+                or (wf_ent.get("payload") or {}).get("published") is False
+            ):
+                raise ManagementError("MANAGEMENT_WORKFLOW_NOT_PUBLISHED", 409)
+        with self.transaction() as cur:
             cur.execute("""INSERT INTO crawler.platform_workflow_webhooks(
                     hook_id, workflow_id, enabled, token_sha256, token_preview, action,
                     actor_id, idempotency_key_sha256, request_sha256
@@ -16441,7 +17314,7 @@ if __name__ == "__main__":
             auto_pid = f"py-{ver_part.replace('.', '')}-{wid_part}"[:64]
             target_path = str(clean_payload.get("path") or "")
             target_prof = str(clean_payload.get("profile_id") or "")
-            rts_all = self.list_environments(100).get("runtimes", [])
+            rts_all = self._list_all_runtimes(include_deleted=False)
             matched_rt_row = next(
                 (
                     r for r in rts_all
@@ -17223,21 +18096,47 @@ if __name__ == "__main__":
                 timeout_sec=eff_timeout, enabled=True, key=f"{key[:96]}-tpl",
                 **extra_tpl_kw,
             )
+        deploy_errors: list[dict] = []
         if (self.deployments is not None
                 and latest_ver.get("project_version_id")
                 and latest_ver.get("archive_sha256")):
+            target_dep_workers = list(dict.fromkeys([worker_id, *expected_workers]))
+            missing_rcpt_wids: list[str] = []
             try:
                 with self.transaction() as cur:
-                    has_rcpt = bool(self.deployments.has_receipt(cur, worker_id, latest_ver["project_version_id"]))
-                if not has_rcpt:
+                    for tw in target_dep_workers:
+                        if not self.deployments.has_receipt(cur, tw, latest_ver["project_version_id"]):
+                            missing_rcpt_wids.append(tw)
+            except ManagementError as tx_err:
+                if tx_err.code == "MANAGEMENT_STORAGE_UNAVAILABLE" and getattr(self, "projects", None) is None:
+                    missing_rcpt_wids = []
+                else:
+                    raise
+            issued_wids: set[str] = set()
+            for tw in missing_rcpt_wids:
+                try:
                     self.deployments.issue(
-                        actor, worker_id, project_id, latest_ver["archive_sha256"],
-                        f"task-dep:{clean_name[:20]}:{worker_id[:16]}:{latest_ver['archive_sha256'][:10]}:{key[:16]}"[:128],
+                        actor, tw, project_id, latest_ver["archive_sha256"],
+                        f"task-dep:{clean_name[:20]}:{tw[:16]}:{latest_ver['archive_sha256'][:10]}:{key[:16]}"[:128],
                         86400,
                     )
-                    self._wait_for_deployment_receipts({worker_id}, latest_ver["project_version_id"])
-            except Exception:
-                pass
+                    issued_wids.add(tw)
+                except ManagementError as dep_err:
+                    deploy_errors.append({"worker_id": tw, "code": dep_err.code, "detail": dep_err.detail or dep_err.code})
+                    if tw == worker_id:
+                        raise
+                except Exception as dep_exc:
+                    deploy_errors.append({"worker_id": tw, "code": type(dep_exc).__name__, "detail": str(dep_exc)[:200]})
+                    if tw == worker_id:
+                        raise ManagementError("MANAGEMENT_PROJECT_DEPLOY_FAILED", 409, f"主节点 {tw} 下发项目失败: {dep_exc}") from None
+            if issued_wids:
+                try:
+                    all_ok, pending_wids = self._wait_for_deployment_receipts(issued_wids, latest_ver["project_version_id"])
+                    if not all_ok:
+                        for pw in sorted(pending_wids):
+                            deploy_errors.append({"worker_id": pw, "code": "DEPLOYMENT_RECEIPT_TIMEOUT", "detail": f"节点 {pw} 尚未回执项目版本"})
+                except Exception as wait_exc:
+                    deploy_errors.append({"worker_id": worker_id, "code": type(wait_exc).__name__, "detail": str(wait_exc)[:200]})
 
         unit_mult = {"秒": 1, "分": 60, "小时": 3600, "天": 86400}.get(interval_unit, 60)
         interval_secs = max(10, min(604800, int(interval_value or 1) * unit_mult))
@@ -17340,8 +18239,15 @@ if __name__ == "__main__":
                     )
                     try:
                         self.set_schedule_state(actor, prev_active_sid, False, f"{key[:90]}-schret")
-                    except Exception:
-                        pass
+                    except Exception as ret_exc:
+                        try:
+                            self.set_schedule_state(actor, rev_sid, False, f"{key[:84]}-schcomp")
+                        except Exception:
+                            pass
+                        raise ManagementError(
+                            "MANAGEMENT_SCHEDULE_RETIRE_FAILED", 409,
+                            f"停用旧调度 {prev_active_sid} 失败，已自动暂停新调度 {rev_sid} 避免重复触发: {getattr(ret_exc, 'code', type(ret_exc).__name__)}",
+                        ) from None
                     if prev_active_sid not in retired_ids:
                         retired_ids.append(prev_active_sid)
                     active_sched_id = rev_sid
@@ -17358,49 +18264,61 @@ if __name__ == "__main__":
         raw_bf_in = (backfill_command or "").strip()
         prev_bf_at = str(prev_tp.get("backfill_configured_at") or "").strip()
         bf_timeout = max(300, min(eff_timeout, 86400))
+        effective_bf_cmd = ""
         if raw_bf_in == "__CLEAR__":
             eff_bf_cmd = ""
             bf_tpl_id = ""
             bf_configured_at = ""
-        elif raw_bf_in:
-            eff_bf_cmd = raw_bf_in[:1024]
-            bf_script, bf_args = self._parse_task_command(eff_bf_cmd, ver_files)
-            bf_tpl_id = str(prev_tp.get("backfill_template_id") or f"tpl-{clean_name[:38]}-bf")[:64]
-            cur_bf = existing_tpl_map.get(bf_tpl_id)
-            if cur_bf is not None:
-                same_bf = (
-                    cur_bf.get("project_version_id") == latest_ver["project_version_id"]
-                    and set(cur_bf.get("worker_ids") or []) == set(expected_workers)
-                    and ((not cur_bf.get("runtime_profile_id")) or (cur_bf.get("runtime_profile_id") == env_id))
-                    and ((not cur_bf.get("script_path")) or (cur_bf.get("script_path") == bf_script))
-                    and list(cur_bf.get("script_args") or []) == list(bf_args)
-                    and int(cur_bf.get("timeout_sec") or 0) == bf_timeout
-                    and bool(cur_bf.get("headed")) == bool(headed)
-                )
-                if not same_bf:
-                    bf_tpl_id = f"tpl-{clean_name[:34]}-bf-{latest_ver['archive_sha256'][:6]}-{uuid4().hex[:4]}"[:64]
-                    cur_bf = None
-            if cur_bf is None:
-                extra_bf_kw: dict[str, object] = {}
-                if headed:
-                    extra_bf_kw["headed"] = True
-                if pool_allowed_workers and len(pool_allowed_workers) > 1:
-                    extra_bf_kw["allowed_worker_ids"] = pool_allowed_workers
-                self.create_template_catalog(
-                    actor, bf_tpl_id, latest_ver["project_version_id"], env_id,
-                    bf_script, script_args=bf_args, workdir=".",
-                    timeout_sec=bf_timeout, enabled=True, key=f"{key[:92]}-bftpl",
-                    **extra_bf_kw,
-                )
-            bf_configured_at = prev_bf_at if (prev_bf_at and str(prev_tp.get("backfill_command") or "").strip() == eff_bf_cmd) else datetime.now(timezone.utc).isoformat()
-        elif is_edit:
-            eff_bf_cmd = str(prev_tp.get("backfill_command") or "").strip()[:1024]
-            bf_tpl_id = str(prev_tp.get("backfill_template_id") or "").strip()[:64]
-            bf_configured_at = prev_bf_at if bf_tpl_id else ""
         else:
-            eff_bf_cmd = ""
-            bf_tpl_id = ""
-            bf_configured_at = ""
+            effective_bf_cmd = raw_bf_in if raw_bf_in else (str(prev_tp.get("backfill_command") or "").strip() if is_edit else "")
+            if effective_bf_cmd:
+                eff_bf_cmd = effective_bf_cmd[:1024]
+                bf_script, bf_args = self._parse_task_command(eff_bf_cmd, ver_files)
+                bf_tpl_id = str(prev_tp.get("backfill_template_id") or f"tpl-{clean_name[:38]}-bf")[:64]
+                cur_bf = existing_tpl_map.get(bf_tpl_id)
+                if cur_bf is not None:
+                    same_bf = (
+                        cur_bf.get("project_version_id") == latest_ver["project_version_id"]
+                        and set(cur_bf.get("worker_ids") or []) == set(expected_workers)
+                        and ((not cur_bf.get("runtime_profile_id")) or (cur_bf.get("runtime_profile_id") == env_id))
+                        and ((not cur_bf.get("script_path")) or (cur_bf.get("script_path") == bf_script))
+                        and list(cur_bf.get("script_args") or []) == list(bf_args)
+                        and int(cur_bf.get("timeout_sec") or 0) == bf_timeout
+                        and bool(cur_bf.get("headed")) == bool(headed)
+                    )
+                    if not same_bf:
+                        bf_tpl_id = f"tpl-{clean_name[:34]}-bf-{latest_ver['archive_sha256'][:6]}-{uuid4().hex[:4]}"[:64]
+                        cur_bf = None
+                elif not raw_bf_in and prev_tp.get("backfill_template_id"):
+                    # Existing backfill_template_id not in cached catalog list: rebuild if core bindings changed
+                    bindings_changed = (
+                        str(prev_tp.get("worker_id") or "") != worker_id
+                        or str(prev_tp.get("project_id") or "") != project_id
+                        or str(prev_tp.get("env_id") or "") != env_id
+                        or int(prev_tp.get("timeout_sec") or 0) != eff_timeout
+                        or bool(prev_tp.get("headed")) != bool(headed)
+                    )
+                    if bindings_changed:
+                        bf_tpl_id = f"tpl-{clean_name[:34]}-bf-{latest_ver['archive_sha256'][:6]}-{uuid4().hex[:4]}"[:64]
+                    else:
+                        cur_bf = {"template_id": bf_tpl_id}
+                if cur_bf is None:
+                    extra_bf_kw: dict[str, object] = {}
+                    if headed:
+                        extra_bf_kw["headed"] = True
+                    if pool_allowed_workers and len(pool_allowed_workers) > 1:
+                        extra_bf_kw["allowed_worker_ids"] = pool_allowed_workers
+                    self.create_template_catalog(
+                        actor, bf_tpl_id, latest_ver["project_version_id"], env_id,
+                        bf_script, script_args=bf_args, workdir=".",
+                        timeout_sec=bf_timeout, enabled=True, key=f"{key[:92]}-bftpl",
+                        **extra_bf_kw,
+                    )
+                bf_configured_at = prev_bf_at if (prev_bf_at and str(prev_tp.get("backfill_command") or "").strip() == eff_bf_cmd) else datetime.now(timezone.utc).isoformat()
+            else:
+                eff_bf_cmd = ""
+                bf_tpl_id = ""
+                bf_configured_at = ""
 
         meta_payload = {
             "template_id": tpl_id,
@@ -17428,7 +18346,7 @@ if __name__ == "__main__":
             "headed": bool(headed),
         }
         self.record_entity_lifecycle(actor, "task", clean_name, "UPSERT", meta_payload, key=f"{key[:96]}-meta")
-        return {
+        task_out = {
             "task_id": clean_name, "schedule_id": active_sched_id, "template_id": tpl_id,
             "backfill_template_id": bf_tpl_id, "backfill_command": eff_bf_cmd,
             "worker_id": worker_id, "node_strategy": eff_strategy, "script_args": script_args,
@@ -17436,6 +18354,9 @@ if __name__ == "__main__":
             "schedule_enabled": active_sched_enabled if trigger_kind != "IMMEDIATE" else None,
             "schedule_paused_warning": bool(trigger_kind != "IMMEDIATE" and not active_sched_enabled),
         }
+        if deploy_errors:
+            task_out["deploy_errors"] = deploy_errors
+        return task_out
 
     def list_taskpyro_workflows(self) -> dict:
         wf_body = self.list_workflows(50)
@@ -17506,7 +18427,7 @@ if __name__ == "__main__":
     # and full package deployments. It identifies the *running management build*, not
     # whichever whole-package VERSION file an older installer left on disk. Release
     # tests require this value to match the source archive's VERSION before shipment.
-    MANAGEMENT_BUILD_VERSION = "v1.0.30"
+    MANAGEMENT_BUILD_VERSION = "v1.0.31"
 
     @staticmethod
     def _installed_bundle_version() -> str | None:
@@ -20041,7 +20962,7 @@ if __name__ == "__main__":
 
         target_exes = [p for p in (python_path, node_path) if str(p or "").strip()]
         norm_targets = {self._norm_exec_key(worker_id, p) for p in target_exes if self._norm_exec_key(worker_id, p)}
-        rts_all = self.list_environments(100).get("runtimes", [])
+        rts_all = self._list_all_runtimes(include_deleted=False)
         matching_pids = {profile_id}
         for r in rts_all:
             if r["worker_id"] == worker_id and norm_targets:
@@ -20163,8 +21084,11 @@ if __name__ == "__main__":
                             (clean_wid, actor, uuid4()),
                         )
                     _run_with_savepoint(cur, "sp_disable_worker", _do_disable)
-                except Exception:
-                    pass
+                except Exception as dis_exc:
+                    raise ManagementError(
+                        "MANAGEMENT_WORKER_DECOMMISSION_FAILED", 503,
+                        f"下线节点 {clean_wid} 失败，数据库状态未能置为 DISABLED: {type(dis_exc).__name__}",
+                    ) from None
             try:
                 _run_with_savepoint(
                     cur,
@@ -20195,7 +21119,7 @@ if __name__ == "__main__":
         disabled_environments: list[str] = []
         removed_unbound_environments: list[str] = []
         try:
-            rts = self.list_environments(100, include_deleted=True).get("runtimes", [])
+            rts = self._list_all_runtimes(include_deleted=True)
             for idx_rt, rt in enumerate(rts):
                 if rt.get("worker_id") != clean_wid:
                     continue
@@ -20651,7 +21575,7 @@ if __name__ == "__main__":
             ]
 
         node_ent_map = self._latest_entity_map("node")
-        existing_rts = self.list_environments(100, include_deleted=True).get("runtimes", [])
+        existing_rts = self._list_all_runtimes(include_deleted=True)
         deleted_rt_ids: set[str] = set()
         try:
             with self.transaction() as cur:

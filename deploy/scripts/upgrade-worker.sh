@@ -36,6 +36,59 @@ compute_sha256() {
   fi
 }
 
+run_worker_check_config() {
+  local bin_path="$1"
+  local cfg_path="$2"
+  local svc_unit="$3"
+  local worker_root="$4"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    local target_user=""
+    local target_uid=""
+    local target_gid=""
+    if command -v systemctl >/dev/null 2>&1; then
+      target_user="$(systemctl show "$svc_unit" -p User --value 2>/dev/null || true)"
+    fi
+    if [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "0" ]]; then
+      target_uid="$(id -u "$target_user" 2>/dev/null || true)"
+      target_gid="$(id -g "$target_user" 2>/dev/null || true)"
+    else
+      target_user=""
+      local probe_path="${worker_root}/state"
+      [[ -e "$probe_path" ]] || probe_path="$cfg_path"
+      [[ -e "$probe_path" ]] || probe_path="$worker_root"
+      target_uid="$(stat -c '%u' "$probe_path" 2>/dev/null || echo '0')"
+      target_gid="$(stat -c '%g' "$probe_path" 2>/dev/null || echo '0')"
+      if [[ "$target_uid" =~ ^[0-9]+$ && "$target_uid" -ne 0 ]]; then
+        target_user="$(id -un "$target_uid" 2>/dev/null || stat -c '%U' "$probe_path" 2>/dev/null || true)"
+        if [[ "$target_user" == "UNKNOWN" ]]; then
+          target_user=""
+        fi
+      fi
+    fi
+    if [[ "$target_uid" =~ ^[0-9]+$ && "$target_uid" -ne 0 ]]; then
+      # Ensure non-root worker user can traverse temporary staging directory to exec CAND_BIN
+      if [[ -n "${WORK_DIR:-}" && "$bin_path" == "$WORK_DIR"/* ]]; then
+        chmod 0711 "$WORK_DIR" 2>/dev/null || true
+      fi
+      if [[ -n "$target_user" ]] && command -v runuser >/dev/null 2>&1; then
+        runuser -u "$target_user" -- "$bin_path" --config "$cfg_path" --check-config >/dev/null
+        return $?
+      elif [[ -n "$target_user" ]] && command -v sudo >/dev/null 2>&1; then
+        sudo -u "$target_user" -- "$bin_path" --config "$cfg_path" --check-config >/dev/null
+        return $?
+      elif [[ -n "$target_user" ]] && command -v su >/dev/null 2>&1; then
+        su -s /bin/sh "$target_user" -c '"$1" --config "$2" --check-config' _ "$bin_path" "$cfg_path" >/dev/null
+        return $?
+      elif command -v python3 >/dev/null 2>&1; then
+        [[ "$target_gid" =~ ^[0-9]+$ ]] || target_gid="$target_uid"
+        python3 -c 'import subprocess, sys; r = subprocess.run([sys.argv[1], "--config", sys.argv[2], "--check-config"], user=int(sys.argv[3]), group=int(sys.argv[4])); raise SystemExit(r.returncode)' "$bin_path" "$cfg_path" "$target_uid" "$target_gid" >/dev/null
+        return $?
+      fi
+    fi
+  fi
+  "$bin_path" --config "$cfg_path" --check-config >/dev/null
+}
+
 main() {
   local WORKER_ROOT="${SPIDERPRO_WORKER_ROOT:-/home/crawler-platform-worker}"
   local SERVICE_UNIT="${SPIDERPRO_WORKER_SERVICE:-crawler-platform-worker-worker.service}"
@@ -110,86 +163,99 @@ main() {
     fi
     echo "[1/4] 使用本地 worker-agent 二进制: ${LOCAL_BINARY}"
   else
-    # 规范化 GitHub 仓库地址
-    REPO="$(printf '%s' "$REPO" | sed -E 's|[#?].*$||; s|^https?://(www\.)?github\.com/||I; s|^git@github\.com:||I; s|\.git$||I; s|^/+||; s|(/releases/.*\|/+)$||')"
-    if [[ ! "$REPO" =~ ^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,100}$ ]]; then
-      echo "[ERROR] 非法的 GitHub 仓库地址: ${REPO}" >&2
-      exit 1
-    fi
-
-    local AUTH_ARGS=()
-    local GH_TOKEN="${SPIDERPRO_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
-    if [[ -n "$GH_TOKEN" ]]; then
-      AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
-    fi
-
-    if [[ "$VERSION_TAG" == "latest" ]]; then
-      local EFFECTIVE_URL TAG_FROM_REDIRECT
-      EFFECTIVE_URL="$(curl -fsSL --connect-timeout 10 --max-time 20 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
-      TAG_FROM_REDIRECT="$(printf '%s' "$EFFECTIVE_URL" | sed -n 's#.*/releases/tag/\([^/?#]*\).*#\1#p')"
-      if [[ -n "$TAG_FROM_REDIRECT" ]]; then
-        RESOLVED_TAG="$TAG_FROM_REDIRECT"
-      else
-        RESOLVED_TAG="$(curl -fsSL --connect-timeout 10 --max-time 20 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
-      fi
-      if [[ -z "$RESOLVED_TAG" || "$RESOLVED_TAG" == "latest" ]]; then
-        echo "[ERROR] 无法解析 GitHub 最新版本 Tag (${REPO})" >&2
-        exit 1
-      fi
-    fi
-
     local ASSET_NAME="worker-agent-linux-${ARCH}"
-    local ASSET_URL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}/${ASSET_NAME}"
-    local SHA_URL="${ASSET_URL}.sha256"
-    echo "[1/4] 正在获取 Worker 二进制 (${REPO} @ ${RESOLVED_TAG}, ${ASSET_NAME})..."
-
     if [[ -n "$SOURCE_DIR" && ! -f "$SOURCE_DIR/go.mod" && -f "$SOURCE_DIR/code/go.mod" ]]; then
       SOURCE_DIR="$SOURCE_DIR/code"
     fi
 
     local OBTAINED=0
+    local TRIED_LOCAL_BUILD=0
     if [[ -n "$SOURCE_DIR" && -f "$SOURCE_DIR/go.mod" ]] && command -v go >/dev/null 2>&1; then
+      TRIED_LOCAL_BUILD=1
       echo "[1a/4] 使用本地源码目录编译 ${ASSET_NAME}..."
-      (cd "$SOURCE_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$CAND_BIN" ./worker/cmd/worker-agent)
-      OBTAINED=1
-    elif curl -fsSL --connect-timeout 8 --max-time 30 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$ASSET_URL" -o "$CAND_BIN" 2>/dev/null \
-      && curl -fsSL --connect-timeout 8 --max-time 15 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$SHA_URL" -o "$WORK_DIR/${ASSET_NAME}.sha256" 2>/dev/null; then
-      local WANT_SHA GOT_SHA
-      WANT_SHA="$(awk '{print tolower($1)}' "$WORK_DIR/${ASSET_NAME}.sha256" | head -n1)"
-      GOT_SHA="$(compute_sha256 "$CAND_BIN")"
-      if [[ ! "$WANT_SHA" =~ ^[a-f0-9]{64}$ || "$GOT_SHA" != "$WANT_SHA" ]]; then
-        echo "[ERROR] Release 资产 ${ASSET_NAME} SHA-256 校验失败: got=${GOT_SHA} expected=${WANT_SHA}" >&2
-        exit 1
+      if (cd "$SOURCE_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$CAND_BIN" ./worker/cmd/worker-agent); then
+        OBTAINED=1
+      else
+        echo "[WARN] 本地源码目录 Go 编译失败，回退尝试 GitHub Release 预编译资产..." >&2
+        rm -f "$CAND_BIN"
       fi
-      echo "[PREFLIGHT] 已通过 GitHub Release 预编译资产校验: ${ASSET_NAME} (sha256=${GOT_SHA:0:12})"
-      OBTAINED=1
     fi
 
     if [[ "$OBTAINED" -eq 0 ]]; then
-      if command -v go >/dev/null 2>&1; then
-        local BUILD_SRC="$SOURCE_DIR"
-        if [[ -z "$BUILD_SRC" || ! -f "$BUILD_SRC/go.mod" ]]; then
-          echo "[1b/4] Release 未附带 ${ASSET_NAME}，回退至本机 Go 工具链源码编译..."
-          local TAR_URL="https://github.com/${REPO}/archive/refs/tags/${RESOLVED_TAG}.tar.gz"
-          if ! curl -fsSL --connect-timeout 15 --max-time 180 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$TAR_URL" -o "$WORK_DIR/release.tar.gz"; then
-            curl -fsSL --connect-timeout 15 --max-time 180 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "https://codeload.github.com/${REPO}/tar.gz/refs/tags/${RESOLVED_TAG}" -o "$WORK_DIR/release.tar.gz"
+      # 规范化 GitHub 仓库地址
+      REPO="$(printf '%s' "$REPO" | sed -E 's|[#?].*$||; s|^https?://(www\.)?github\.com/||I; s|^git@github\.com:||I; s|\.git$||I; s|^/+||; s|(/releases/.*\|/+)$||')"
+      if [[ ! "$REPO" =~ ^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,100}$ ]]; then
+        echo "[ERROR] 非法的 GitHub 仓库地址: ${REPO}" >&2
+        exit 1
+      fi
+
+      local AUTH_ARGS=()
+      local GH_TOKEN="${SPIDERPRO_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
+      if [[ -n "$GH_TOKEN" ]]; then
+        AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
+      fi
+
+      if [[ "$VERSION_TAG" == "latest" ]]; then
+        local EFFECTIVE_URL TAG_FROM_REDIRECT
+        EFFECTIVE_URL="$(curl -fsSL --connect-timeout 10 --max-time 20 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
+        TAG_FROM_REDIRECT="$(printf '%s' "$EFFECTIVE_URL" | sed -n 's#.*/releases/tag/\([^/?#]*\).*#\1#p')"
+        if [[ -n "$TAG_FROM_REDIRECT" ]]; then
+          RESOLVED_TAG="$TAG_FROM_REDIRECT"
+        else
+          RESOLVED_TAG="$(curl -fsSL --connect-timeout 10 --max-time 20 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+        fi
+        if [[ -z "$RESOLVED_TAG" || "$RESOLVED_TAG" == "latest" ]]; then
+          echo "[ERROR] 无法解析 GitHub 最新版本 Tag (${REPO})" >&2
+          exit 1
+        fi
+      fi
+
+      local ASSET_URL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}/${ASSET_NAME}"
+      local SHA_URL="${ASSET_URL}.sha256"
+      echo "[1/4] 正在获取 Worker 二进制 (${REPO} @ ${RESOLVED_TAG}, ${ASSET_NAME})..."
+
+      if curl -fsSL --connect-timeout 8 --max-time 30 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$ASSET_URL" -o "$CAND_BIN" 2>/dev/null \
+        && curl -fsSL --connect-timeout 8 --max-time 15 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$SHA_URL" -o "$WORK_DIR/${ASSET_NAME}.sha256" 2>/dev/null; then
+        local WANT_SHA GOT_SHA
+        WANT_SHA="$(awk '{print tolower($1)}' "$WORK_DIR/${ASSET_NAME}.sha256" | head -n1)"
+        GOT_SHA="$(compute_sha256 "$CAND_BIN")"
+        if [[ ! "$WANT_SHA" =~ ^[a-f0-9]{64}$ || "$GOT_SHA" != "$WANT_SHA" ]]; then
+          echo "[ERROR] Release 资产 ${ASSET_NAME} SHA-256 校验失败: got=${GOT_SHA} expected=${WANT_SHA}" >&2
+          exit 1
+        fi
+        echo "[PREFLIGHT] 已通过 GitHub Release 预编译资产校验: ${ASSET_NAME} (sha256=${GOT_SHA:0:12})"
+        OBTAINED=1
+      fi
+
+      if [[ "$OBTAINED" -eq 0 && "$TRIED_LOCAL_BUILD" -eq 0 ]]; then
+        if command -v go >/dev/null 2>&1; then
+          local BUILD_SRC="$SOURCE_DIR"
+          if [[ -z "$BUILD_SRC" || ! -f "$BUILD_SRC/go.mod" ]]; then
+            echo "[1b/4] Release 未附带 ${ASSET_NAME}，回退至本机 Go 工具链源码编译..."
+            local TAR_URL="https://github.com/${REPO}/archive/refs/tags/${RESOLVED_TAG}.tar.gz"
+            if ! curl -fsSL --connect-timeout 15 --max-time 180 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$TAR_URL" -o "$WORK_DIR/release.tar.gz"; then
+              curl -fsSL --connect-timeout 15 --max-time 180 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "https://codeload.github.com/${REPO}/tar.gz/refs/tags/${RESOLVED_TAG}" -o "$WORK_DIR/release.tar.gz"
+            fi
+            mkdir -p "$WORK_DIR/src"
+            tar -xzf "$WORK_DIR/release.tar.gz" -C "$WORK_DIR/src"
+            BUILD_SRC="$(find "$WORK_DIR/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
           fi
-          mkdir -p "$WORK_DIR/src"
-          tar -xzf "$WORK_DIR/release.tar.gz" -C "$WORK_DIR/src"
-          BUILD_SRC="$(find "$WORK_DIR/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-        fi
-        if [[ -n "$BUILD_SRC" && ! -f "$BUILD_SRC/go.mod" && -f "$BUILD_SRC/code/go.mod" ]]; then
-          BUILD_SRC="$BUILD_SRC/code"
-        fi
-        if [[ -n "$BUILD_SRC" && -f "$BUILD_SRC/go.mod" ]]; then
-          (cd "$BUILD_SRC" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$CAND_BIN" ./worker/cmd/worker-agent)
-          OBTAINED=1
+          if [[ -n "$BUILD_SRC" && ! -f "$BUILD_SRC/go.mod" && -f "$BUILD_SRC/code/go.mod" ]]; then
+            BUILD_SRC="$BUILD_SRC/code"
+          fi
+          if [[ -n "$BUILD_SRC" && -f "$BUILD_SRC/go.mod" ]]; then
+            if (cd "$BUILD_SRC" && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$CAND_BIN" ./worker/cmd/worker-agent); then
+              OBTAINED=1
+            else
+              rm -f "$CAND_BIN"
+            fi
+          fi
         fi
       fi
     fi
 
     if [[ "$OBTAINED" -ne 1 ]]; then
-      echo "[WARN] Release ${RESOLVED_TAG} 暂无预编译资产 ${ASSET_NAME} 且本机未安装 Go 工具链，跳过 worker-agent 升级。" >&2
+      echo "[WARN] Release ${RESOLVED_TAG} 暂无预编译资产 ${ASSET_NAME} 且本机未安装兼容 Go 工具链，跳过 worker-agent 升级。" >&2
       exit 43
     fi
   fi
@@ -206,7 +272,7 @@ main() {
 
   echo "[2/4] 正在预检新 worker-agent 二进制 (sha256=${NEW_SHA:0:12})..."
   if [[ -f "$CFG_PATH" ]]; then
-    "$CAND_BIN" --config "$CFG_PATH" --check-config >/dev/null
+    run_worker_check_config "$CAND_BIN" "$CFG_PATH" "$SERVICE_UNIT" "$WORKER_ROOT"
   fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then

@@ -205,10 +205,11 @@ type received struct {
 	err   error
 }
 type executionResult struct {
-	a       *attempt
-	result  RunResult
-	err     error
-	durable bool
+	a        *attempt
+	result   RunResult
+	terminal *v2.WorkerTaskMessage
+	err      error
+	durable  bool
 }
 
 func (a *Agent) session(ctx context.Context, s Session) error {
@@ -465,6 +466,8 @@ func (a *Agent) sessionWithHandshake(ctx context.Context, s Session, onHandshake
 				return errors.New("WORKER_AGENT_START_REQUIRED")
 			}
 			if finished.durable {
+				item.data = nil // durable replay source is exclusively the journal image
+				item.terminal = finished.terminal
 				var err error
 				if a.cfg.StreamingEnabled {
 					err = writer.task(item.terminal)
@@ -575,7 +578,7 @@ func (a *Agent) sessionWithHandshake(ctx context.Context, s Session, onHandshake
 					releaseAttempt := registerActiveAttempt(item.offer.Envelope.AttemptId)
 					defer releaseAttempt()
 					if item.controller != nil {
-						if e := a.initializeControl(runCtx, item, controlQueue); e != nil {
+						if e := a.initializeControl(ctx, runCtx, item, controlQueue); e != nil {
 							item.controller.reap()
 							done <- executionResult{a: item, err: e}
 							return
@@ -589,7 +592,6 @@ func (a *Agent) sessionWithHandshake(ctx context.Context, s Session, onHandshake
 						if e != nil {
 							return e
 						}
-						item.started = m
 						if a.journal != nil {
 							if err := a.journal.started(runCtx, item.offer.Envelope.DispatchId, m); err != nil {
 								return err
@@ -632,20 +634,21 @@ func (a *Agent) sessionWithHandshake(ctx context.Context, s Session, onHandshake
 						item.controller.reap()
 					}
 					durable := false
+					var terminal *v2.WorkerTaskMessage
 					if a.journal != nil && err == nil {
 						// A canceled network context must not discard a completed
 						// local result. Persist after reaping with its own bounded
 						// cleanup context; no further process execution is granted.
 						persistCtx, stop := context.WithTimeout(context.Background(), a.cfg.WriteTimeout)
 						if a.cfg.StreamingEnabled {
-							err = a.persistLiveExecution(persistCtx, item, result)
+							terminal, err = a.persistLiveExecution(persistCtx, item, result)
 						} else {
-							err = a.persistExecution(persistCtx, item, result)
+							terminal, err = a.persistExecutionTerminal(persistCtx, item, result)
 						}
 						stop()
 						durable = err == nil
 					}
-					done <- executionResult{a: item, result: result, err: err, durable: durable}
+					done <- executionResult{a: item, result: result, terminal: terminal, err: err, durable: durable}
 				}(old)
 			case r.frame.GetTask() != nil:
 				m := r.frame.GetTask()
@@ -762,7 +765,7 @@ func (a *Agent) sessionWithHandshake(ctx context.Context, s Session, onHandshake
 					switch {
 					case m.GetTerminalCommitted() != nil:
 						receipt := m.GetTerminalCommitted()
-						if old.terminal == nil || receipt.ReportMessageId != old.terminal.Envelope.MessageId || receipt.Status != old.terminal.GetTerminalReport().Status {
+						if (old.phase != "TERMINAL" && old.phase != "COMMITTED") || old.terminal == nil || receipt.ReportMessageId != old.terminal.Envelope.MessageId || receipt.Status != old.terminal.GetTerminalReport().Status {
 							return errors.New("WORKER_AGENT_TERMINAL_RECEIPT_MISMATCH")
 						}
 						if a.journal != nil {

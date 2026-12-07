@@ -161,16 +161,23 @@ func (c Config) Plan() (Plan, error) {
 	if limit < 1 || limit > 100 {
 		return Plan{}, fail("GATEWAY_DAEMON_REFRESH_LIMIT_INVALID")
 	}
+	defaults := server.DefaultLimits()
 	limits := c.Limits
-	if limits == (server.Limits{}) {
-		limits = server.DefaultLimits()
+	if limits.HelloTimeout == 0 {
+		limits.HelloTimeout = defaults.HelloTimeout
 	}
-	if limits.HelloTimeout <= 0 || limits.IdleTimeout <= 0 || limits.MaxSessions < 1 || limits.MaxSessions > 10000 ||
-		limits.MaxConcurrentOffers < 0 || limits.MaxConcurrentOffers > 16 {
-		return Plan{}, fail("GATEWAY_DAEMON_LIMITS_INVALID")
+	if limits.IdleTimeout == 0 {
+		limits.IdleTimeout = defaults.IdleTimeout
+	}
+	if limits.MaxSessions == 0 {
+		limits.MaxSessions = defaults.MaxSessions
 	}
 	if limits.MaxConcurrentOffers == 0 {
-		limits.MaxConcurrentOffers = 1
+		limits.MaxConcurrentOffers = defaults.MaxConcurrentOffers
+	}
+	if limits.HelloTimeout <= 0 || limits.IdleTimeout <= 0 || limits.MaxSessions < 1 || limits.MaxSessions > 10000 ||
+		limits.MaxConcurrentOffers < 1 || limits.MaxConcurrentOffers > 16 {
+		return Plan{}, fail("GATEWAY_DAEMON_LIMITS_INVALID")
 	}
 	if len(c.ServerCertPEM) == 0 || len(c.ServerKeyPEM) == 0 || len(c.ClientCAPEM) == 0 {
 		return Plan{}, fail("GATEWAY_DAEMON_TLS_MATERIAL_REQUIRED")

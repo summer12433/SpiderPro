@@ -106,7 +106,8 @@ func resetTimer(timer *time.Timer, duration time.Duration) {
 type outboundWriter struct {
 	send    func(*gw.MasterFrame) error
 	queue   chan outboundItem
-	errMu   sync.RWMutex
+	stopped chan struct{}
+	errMu   sync.Mutex
 	failure error
 }
 
@@ -121,7 +122,11 @@ const outboundQueueCapacity = 256
 const maxAllowedConcurrentOffers = 16
 
 func newOutboundWriter(send func(*gw.MasterFrame) error) *outboundWriter {
-	return &outboundWriter{send: send, queue: make(chan outboundItem, outboundQueueCapacity)}
+	return &outboundWriter{
+		send:    send,
+		queue:   make(chan outboundItem, outboundQueueCapacity),
+		stopped: make(chan struct{}),
+	}
 }
 
 func (w *outboundWriter) Send(frame *gw.MasterFrame) error {
@@ -139,6 +144,19 @@ func (w *outboundWriter) SendAndWait(ctx context.Context, frame *gw.MasterFrame)
 	select {
 	case err := <-done:
 		return err
+	case <-w.stopped:
+		select {
+		case err := <-done:
+			return err
+		default:
+		}
+		w.errMu.Lock()
+		err := w.failure
+		w.errMu.Unlock()
+		if err != nil {
+			return err
+		}
+		return context.Canceled
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -148,11 +166,10 @@ func (w *outboundWriter) enqueue(item outboundItem) error {
 	if item.frame == nil {
 		return errors.New("GATEWAY_OUTBOUND_FRAME_INVALID")
 	}
-	w.errMu.RLock()
-	failure := w.failure
-	w.errMu.RUnlock()
-	if failure != nil {
-		return failure
+	w.errMu.Lock()
+	defer w.errMu.Unlock()
+	if w.failure != nil {
+		return w.failure
 	}
 	select {
 	case w.queue <- item:
@@ -163,11 +180,11 @@ func (w *outboundWriter) enqueue(item outboundItem) error {
 }
 
 func (w *outboundWriter) run(ctx context.Context) {
+	defer close(w.stopped)
 	for {
 		select {
 		case <-ctx.Done():
-			w.setFailure(ctx.Err())
-			w.failQueued(ctx.Err())
+			w.failAndDrain(ctx.Err())
 			return
 		case item := <-w.queue:
 			err := w.send(item.frame)
@@ -175,33 +192,30 @@ func (w *outboundWriter) run(ctx context.Context) {
 				item.done <- err
 			}
 			if err != nil {
-				w.setFailure(err)
-				w.failQueued(err)
+				w.failAndDrain(err)
 				return
 			}
 		}
 	}
 }
 
-func (w *outboundWriter) setFailure(err error) {
+func (w *outboundWriter) failAndDrain(err error) {
 	if err == nil {
-		return
+		err = context.Canceled
 	}
 	w.errMu.Lock()
 	if w.failure == nil {
 		w.failure = err
 	}
-	w.errMu.Unlock()
-}
-
-func (w *outboundWriter) failQueued(err error) {
+	failure := w.failure
 	for {
 		select {
 		case item := <-w.queue:
 			if item.done != nil {
-				item.done <- err
+				item.done <- failure
 			}
 		default:
+			w.errMu.Unlock()
 			return
 		}
 	}
@@ -720,9 +734,7 @@ func pacedOfferLoop(ctx context.Context, backend Backend, principal identity.Pri
 					select {
 					case <-timer.C:
 					case <-ctx.Done():
-						if !timer.Stop() {
-							<-timer.C
-						}
+						timer.Stop()
 						return
 					}
 					continue

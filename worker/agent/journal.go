@@ -300,10 +300,12 @@ func evictableCommittedCandidates(records map[string]journalRecord, excludeDispa
 			}
 			continue
 		}
-		// An EXECUTING entry older than 48h (double the 24h max task timeout) cannot
-		// lawfully hold an active PG lease anymore; allow fallback eviction behind
-		// committed RESULT records so dead zombies never brick the journal quota.
-		if rec.Phase == "EXECUTING" && !ts.IsZero() && now.Sub(ts) > staleExecutingEvictAge {
+		// A SUPERSEDED entry is dead after a higher-generation retry; an EXECUTING
+		// or orphaned ADMITTED entry older than 48h (double the 24h max task timeout)
+		// cannot lawfully hold an active PG lease anymore. Allow fallback eviction
+		// behind committed RESULT records while keeping fresh (<48h) ADMITTED/EXECUTING protected.
+		if (rec.Phase == "EXECUTING" || rec.Phase == "ADMITTED" || rec.Phase == "SUPERSEDED") &&
+			!ts.IsZero() && now.Sub(ts) > staleExecutingEvictAge {
 			candidates = append(candidates, journalEvictCandidate{id: key, createdAt: ts, tier: 1})
 		}
 	}
@@ -334,7 +336,7 @@ func (j *Journal) PruneStaleExecuting(ctx context.Context, maxAge time.Duration)
 	now := time.Now().UTC()
 	var staleIDs []string
 	for key, rec := range j.image.Records {
-		if rec.Phase != "EXECUTING" {
+		if rec.Phase != "EXECUTING" && rec.Phase != "ADMITTED" && rec.Phase != "SUPERSEDED" {
 			continue
 		}
 		m, err := decodeJournalFrame(rec.Accepted)
@@ -970,22 +972,30 @@ func (a *Agent) replay(ctx context.Context, w *sender, item *attempt) error {
 	return nil
 }
 
-func (a *Agent) persistExecution(ctx context.Context, item *attempt, result RunResult) error {
+func (a *Agent) persistExecutionTerminal(ctx context.Context, item *attempt, result RunResult) (*v2.WorkerTaskMessage, error) {
 	if err := validateRunResult(result); err != nil {
-		return err
+		return nil, err
 	}
 	if result.Status == v2.TerminalStatus_SUCCEEDED && !item.startedLocally.Load() {
-		return errors.New("WORKER_AGENT_START_REQUIRED")
+		return nil, errors.New("WORKER_AGENT_START_REQUIRED")
 	}
 	data, err := outputMessages(item.offer.Envelope, result)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	terminal, err := workerMessage(item.offer.Envelope, &v2.WorkerTaskMessage_TerminalReport{TerminalReport: &v2.TerminalReport{Status: result.Status, ExitCode: result.ExitCode, Failure: result.Failure}})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err = a.journal.result(ctx, item.offer.Envelope.DispatchId, data, terminal); err != nil {
+		return nil, err
+	}
+	return terminal, nil
+}
+
+func (a *Agent) persistExecution(ctx context.Context, item *attempt, result RunResult) error {
+	terminal, err := a.persistExecutionTerminal(ctx, item, result)
+	if err != nil {
 		return err
 	}
 	item.data = nil // durable replay source is exclusively the journal image

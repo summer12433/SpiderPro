@@ -329,11 +329,10 @@ func (s *Source) ackResolved(ctx context.Context, expectedWorker string, deliver
 	if err != nil {
 		return false, err
 	}
-	if n > 0 {
-		// Best-effort cleanup after durable XACK so resolved payloads do not
-		// accumulate unboundedly in Redis RAM/AOF; XDEL never undoes XACK.
-		_, _ = s.Stream.XDel(ctx, streamKey, delivery.StreamEntryID)
-	}
+	// Best-effort cleanup after confirmed resolution so resolved payloads do
+	// not accumulate unboundedly in Redis RAM/AOF even when the PEL entry was
+	// already cleared (n == 0). XDEL never undoes XACK.
+	_, _ = s.Stream.XDel(ctx, streamKey, delivery.StreamEntryID)
 	return n == 1, nil
 }
 

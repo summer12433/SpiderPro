@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -76,8 +77,8 @@ func isStaleProjectLock(lease string, staleAge time.Duration) bool {
 func acquireProjectLock(lease, busyCode, failCode string) error {
 	projectInstallLockMu.Lock()
 	defer projectInstallLockMu.Unlock()
-	create := func() error {
-		lock, err := os.OpenFile(lease, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	createAt := func(target string) error {
+		lock, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return err
 		}
@@ -88,12 +89,12 @@ func acquireProjectLock(lease, busyCode, failCode string) error {
 		_, writeErr := lock.Write(append(meta, '\n'))
 		closeErr := lock.Close()
 		if writeErr != nil || closeErr != nil {
-			_ = os.Remove(lease)
+			_ = os.Remove(target)
 			return errors.New(failCode)
 		}
 		return nil
 	}
-	err := create()
+	err := createAt(lease)
 	if err == nil {
 		return nil
 	}
@@ -103,17 +104,73 @@ func acquireProjectLock(lease, busyCode, failCode string) error {
 	if !isStaleProjectLock(lease, projectInstallLockStaleAge) {
 		return errors.New(busyCode)
 	}
-	if rmErr := os.Remove(lease); rmErr != nil && !os.IsNotExist(rmErr) {
+	// Serialize stale-lock recovery across processes via an exclusive recovery
+	// guard and rename-before-unlink so two concurrent processes observing the
+	// same stale lock cannot unlink each other's freshly created lockfile.
+	recoverLock := lease + ".recover"
+	if rErr := createAt(recoverLock); rErr != nil {
+		if !errors.Is(rErr, os.ErrExist) || !isStaleProjectLock(recoverLock, projectInstallLockStaleAge) {
+			return errors.New(busyCode)
+		}
+		staleRecover := fmt.Sprintf("%s.stale-%d-%d", recoverLock, os.Getpid(), time.Now().UnixNano())
+		if renErr := os.Rename(recoverLock, staleRecover); renErr != nil {
+			return errors.New(busyCode)
+		}
+		_ = os.Remove(staleRecover)
+		if rErr = createAt(recoverLock); rErr != nil {
+			return errors.New(busyCode)
+		}
+	}
+	defer func() { _ = os.Remove(recoverLock) }()
+	if !isStaleProjectLock(lease, projectInstallLockStaleAge) {
 		return errors.New(busyCode)
 	}
+	staleTmp := fmt.Sprintf("%s.stale-%d-%d", lease, os.Getpid(), time.Now().UnixNano())
+	if renErr := os.Rename(lease, staleTmp); renErr != nil {
+		if !os.IsNotExist(renErr) {
+			return errors.New(busyCode)
+		}
+	} else {
+		_ = os.Remove(staleTmp)
+	}
 	log.Printf("WORKER_PROJECT_LOCK_STALE_RECOVERED")
-	if err = create(); err != nil {
+	if err = createAt(lease); err != nil {
 		if err.Error() == failCode {
 			return err
 		}
 		return errors.New(busyCode)
 	}
 	return nil
+}
+
+func cleanupStalePublishStaging(versionsDir string, entries []os.DirEntry) bool {
+	removed := false
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, ".tmp-publish-") {
+			continue
+		}
+		full := filepath.Join(versionsDir, name)
+		info, err := os.Lstat(full)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		if os.RemoveAll(full) == nil {
+			removed = true
+		}
+	}
+	return removed
+}
+
+func countQuotaVersionEntries(entries []os.DirEntry) int {
+	n := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-publish-") {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // InstallProject publishes and commits the local map before reporting. A
@@ -179,11 +236,17 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 	}
 	versions := filepath.Join(o.Root, "versions")
 	if entries, err := os.ReadDir(versions); err == nil {
-		if len(entries) >= o.MaxVersions {
+		if cleanupStalePublishStaging(versions, entries) {
+			if refreshed, rErr := os.ReadDir(versions); rErr == nil {
+				entries = refreshed
+			}
+		}
+		if countQuotaVersionEntries(entries) >= o.MaxVersions {
 			if _, statErr := os.Lstat(filepath.Join(versions, o.Digest)); statErr != nil {
 				// Before rejecting on MaxVersions quota, compact superseded version-map
 				// entries and prune unreferenced cached versions so active workers roll
 				// over cleanly instead of locking out permanently.
+				now := time.Now().UTC()
 				if o.MaxVersions > 1 {
 					pruneKeep := defaultProjectKeepPerProject
 					if pruneKeep >= o.MaxVersions {
@@ -193,22 +256,24 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 						pruneKeep = 1
 					}
 					_, _ = compactProjectVersionsFileWithLimit(ctx, o.VersionsFile, o.Root, pruneKeep, o.MaxVersions-1)
-					now := time.Now().UTC()
 					_, _ = PruneUnusedProjectVersions(o.Root, o.VersionsFile, pruneKeep, defaultProjectMinAge, now)
-					if after, rErr := os.ReadDir(versions); rErr == nil && len(after) >= o.MaxVersions {
+					if after, rErr := os.ReadDir(versions); rErr == nil && countQuotaVersionEntries(after) >= o.MaxVersions {
 						_, _ = PruneUnusedProjectVersions(o.Root, o.VersionsFile, pruneKeep, 0, now)
 					}
-					if after, rErr := os.ReadDir(versions); rErr == nil && len(after) >= o.MaxVersions {
+					if after, rErr := os.ReadDir(versions); rErr == nil && countQuotaVersionEntries(after) >= o.MaxVersions {
 						_, _ = PruneUnusedProjectVersions(o.Root, o.VersionsFile, 1, 0, now)
 					}
-					if refreshed, rErr := ReadProjectVersions(o.VersionsFile); rErr == nil {
-						bindings = refreshed
-					}
-					if after, rErr := os.ReadDir(versions); rErr == nil {
-						entries = after
-					}
 				}
-				if len(entries) >= o.MaxVersions {
+				if after, rErr := os.ReadDir(versions); rErr == nil && countQuotaVersionEntries(after) >= o.MaxVersions {
+					_, _ = pruneUnusedProjectVersions(o.Root, o.VersionsFile, 0, 0, now)
+				}
+				if refreshed, rErr := ReadProjectVersions(o.VersionsFile); rErr == nil {
+					bindings = refreshed
+				}
+				if after, rErr := os.ReadDir(versions); rErr == nil {
+					entries = after
+				}
+				if countQuotaVersionEntries(entries) >= o.MaxVersions {
 					return result, errors.New("WORKER_PROJECT_INSTALL_QUOTA")
 				}
 			}

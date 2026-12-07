@@ -119,23 +119,39 @@ func classifyEntries(r *zip.Reader, limits Limits) ([]*zip.File, error) {
 	var total int64
 	for _, f := range r.File {
 		name := f.Name
-		if err := checkPathSafety(name, limits.MaxPathLen); err != nil {
-			return nil, err
-		}
 		if strings.HasSuffix(name, "/") {
+			mode := f.Mode()
+			if mode&os.ModeSymlink != 0 {
+				return nil, failf("zip", ErrEntryType, name, "archive entry %q is a symbolic link", name)
+			}
+			if mode&(os.ModeDevice|os.ModeCharDevice|os.ModeNamedPipe|os.ModeSocket) != 0 {
+				return nil, failf("zip", ErrEntryType, name, "archive entry %q is a device, FIFO or socket", name)
+			}
+			if f.UncompressedSize64 != 0 {
+				return nil, failf("zip", ErrEntryType, name, "directory entry %q declares non-zero size %d", name, f.UncompressedSize64)
+			}
+			if err := checkPathSafety(strings.TrimSuffix(name, "/"), limits.MaxPathLen); err != nil {
+				return nil, err
+			}
 			// A pure directory entry carries no content; ignore it rather
 			// than materialise an empty directory nobody asked for.
 			continue
 		}
-		mode := f.Mode()
-		if mode.IsDir() {
-			continue
+		if err := checkPathSafety(name, limits.MaxPathLen); err != nil {
+			return nil, err
 		}
+		mode := f.Mode()
 		if mode&os.ModeSymlink != 0 {
 			return nil, failf("zip", ErrEntryType, name, "archive entry %q is a symbolic link", name)
 		}
 		if mode&(os.ModeDevice|os.ModeCharDevice|os.ModeNamedPipe|os.ModeSocket) != 0 {
 			return nil, failf("zip", ErrEntryType, name, "archive entry %q is a device, FIFO or socket", name)
+		}
+		if mode.IsDir() {
+			if f.UncompressedSize64 != 0 {
+				return nil, failf("zip", ErrEntryType, name, "directory entry %q declares non-zero size %d", name, f.UncompressedSize64)
+			}
+			continue
 		}
 		if !mode.IsRegular() {
 			return nil, failf("zip", ErrEntryType, name, "archive entry %q is not a regular file (mode %v)", name, mode)

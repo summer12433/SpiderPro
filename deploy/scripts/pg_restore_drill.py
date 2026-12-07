@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 
 DEFAULT_BACKUP_DIR = Path("/home/crawler-platform-master/backups/pg")
@@ -57,12 +58,26 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def select_latest_dump(backup_dir: Path) -> Path:
+_DUMP_TS_RE = re.compile(r"_(\d{8}T\d{6}Z)\.dump$")
+
+
+def select_latest_dump(backup_dir: Path, *, db_name: str = "") -> Path:
     if not backup_dir.is_dir():
         raise FileNotFoundError(f"BACKUP_DIR_NOT_FOUND:{backup_dir}")
+    prefix = ""
+    if db_name:
+        clean = re.sub(r"[^A-Za-z0-9._-]+", "_", db_name.strip()).strip("_")
+        if clean:
+            prefix = f"{clean}_"
+    all_dumps = [
+        p for p in backup_dir.iterdir()
+        if p.is_file() and p.name.endswith(".dump") and (not prefix or p.name.startswith(prefix))
+    ]
+    ts_dumps = [p for p in all_dumps if _DUMP_TS_RE.search(p.name)]
+    candidates = ts_dumps or all_dumps
     dumps = sorted(
-        (p for p in backup_dir.iterdir() if p.is_file() and p.name.startswith("crawler_platform_") and p.name.endswith(".dump")),
-        key=lambda p: p.name,
+        candidates,
+        key=lambda p: ((m.group(1) if (m := _DUMP_TS_RE.search(p.name)) else ""), p.name),
         reverse=True,
     )
     if not dumps:
@@ -151,12 +166,17 @@ def register_recovery_drill_checkpoint(
     last_err = ""
     for cand in candidates:
         try:
-            if cand.startswith("https://127.0.0.1:"):
+            parsed = urlsplit(cand)
+            if parsed.scheme == "https" and parsed.hostname in ("127.0.0.1", "localhost") and parsed.port == 18445:
                 import http.client
                 import socket as _sock
-                port = int(cand.rsplit(":", 1)[1])
-                raw_sock = _sock.create_connection(("127.0.0.1", port), timeout=15)
-                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=DEFAULT_API_HOST_HEADER)
+                port = parsed.port
+                raw_sock = _sock.create_connection((parsed.hostname, port), timeout=15)
+                try:
+                    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=DEFAULT_API_HOST_HEADER)
+                except Exception:
+                    raw_sock.close()
+                    raise
                 conn = http.client.HTTPSConnection(DEFAULT_API_HOST_HEADER, port=port, timeout=20, context=ctx)
                 conn.sock = tls_sock
                 try:
@@ -194,7 +214,7 @@ def run_restore_drill(
     api_base: str = DEFAULT_API_BASE,
     token_file: Path = DEFAULT_TOKEN_FILE,
     skip_register: bool = False,
-    min_schema_version: int = 43,
+    min_schema_version: int = 48,
 ) -> dict:
     t0 = time.monotonic()
     if not dump_path.is_file():
@@ -326,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--drill-db", default=DEFAULT_DRILL_DB)
     ap.add_argument("--api-base", default=DEFAULT_API_BASE)
     ap.add_argument("--token-file", type=Path, default=DEFAULT_TOKEN_FILE)
-    ap.add_argument("--min-schema-version", type=int, default=43)
+    ap.add_argument("--min-schema-version", type=int, default=48)
     ap.add_argument("--skip-register", action="store_true")
     args = ap.parse_args(argv)
     try:

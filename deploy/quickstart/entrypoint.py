@@ -681,6 +681,10 @@ def _preflight_configs(configs: dict[str, Path]) -> None:
         _log(f"Preflight OK: {name}")
 
 
+def _make_local_worker_idempotency_key(local_worker_id: str) -> str:
+    return f"quickstart-local-worker-{local_worker_id[:80]}-{secrets.token_hex(8)}"
+
+
 def _provision_builtin_local_worker(
     *,
     data_dir: Path,
@@ -737,6 +741,7 @@ def _provision_builtin_local_worker(
             try:
                 raw_sock = socket.create_connection(("127.0.0.1", INTERNAL_MGMT_HTTPS_PORT), timeout=10)
                 conn.sock = tls_ctx.wrap_socket(raw_sock, server_hostname=manage_sni)
+                idem_key = _make_local_worker_idempotency_key(local_worker_id)
                 conn.request(
                     "POST",
                     "/api/v1/workers/join-tokens",
@@ -745,15 +750,23 @@ def _provision_builtin_local_worker(
                         "Host": manage_sni,
                         "Authorization": f"Bearer {op_token}",
                         "Content-Type": "application/json",
-                        "Idempotency-Key": f"quickstart-local-worker-{local_worker_id}",
+                        "Idempotency-Key": idem_key,
                     },
                 )
                 resp = conn.getresponse()
                 resp_raw = resp.read()
                 if resp.status in (200, 201):
-                    bundle_meta = json.loads(resp_raw.decode("utf-8"))
-                    break
-                last_join_err = f"HTTP {resp.status}: {resp_raw.decode('utf-8', 'replace')[:300]}"
+                    cand_meta = json.loads(resp_raw.decode("utf-8"))
+                    if cand_meta.get("linux_bundle_base64") or cand_meta.get("docker_bundle_base64"):
+                        bundle_meta = cand_meta
+                        break
+                    if cand_meta.get("replayed"):
+                        last_join_err = "HTTP 200 replayed without bundle; retrying with fresh Idempotency-Key"
+                    else:
+                        bundle_meta = cand_meta
+                        break
+                else:
+                    last_join_err = f"HTTP {resp.status}: {resp_raw.decode('utf-8', 'replace')[:300]}"
             except Exception as exc:
                 last_join_err = f"{type(exc).__name__}: {exc}"
             finally:

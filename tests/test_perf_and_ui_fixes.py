@@ -984,6 +984,63 @@ class V1030CachePoolAndTelemetryHardeningTests(unittest.TestCase):
         self.assertNotIn("run-fresh", svc._run_log_bytes_cache)
         self.assertEqual(svc._run_log_bytes_cache.get("run-sealed"), 128)
 
+    def test_v1031_management_listener_percent_40_and_startup_diag(self):
+        import asyncio
+        import contextlib
+        import os
+        from crawler_management.management_listener import management_only
+
+        async def _ok_app(scope, receive, send):
+            scope["seen"] = True
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+        def _invoke(path: str, raw_path: bytes):
+            scope = {
+                "type": "http", "scheme": "https", "path": path, "raw_path": raw_path,
+                "query_string": b"", "headers": [(b"host", b"admin.test.invalid")],
+            }
+            events = []
+            async def recv(): return {"type": "http.request", "body": b"", "more_body": False}
+            async def send(msg): events.append(msg)
+            asyncio.run(management_only(_ok_app, server_name="admin.test.invalid")(scope, recv, send))
+            return scope, next(m["status"] for m in events if m["type"] == "http.response.start")
+
+        # Email username encoded with %40 is accepted
+        sc_ok, st_ok = _invoke(
+            "/api/v1/users/alice@example.com/update",
+            b"/api/v1/users/alice%40example.com/update",
+        )
+        self.assertTrue(sc_ok.get("seen"))
+        self.assertEqual(st_ok, 204)
+
+        # Other percent encodings (%6d, %2f, %2540) remain strictly rejected with 404
+        for dec_p, raw_p in (
+            ("/api/v1/me", b"/api/v1/%6de"),
+            ("/api/v1/users/a/b", b"/api/v1/users/a%2fb"),
+            ("/api/v1/users/alice%40example.com/update", b"/api/v1/users/alice%2540example.com/update"),
+        ):
+            sc_bad, st_bad = _invoke(dec_p, raw_p)
+            self.assertIsNone(sc_bad.get("seen"))
+            self.assertEqual(st_bad, 404)
+
+        # management_api._format_startup_failure emits safe class+code without leaking DSN/secrets
+        self.assertEqual(
+            management_api._format_startup_failure(ValueError("MANAGEMENT_DATABASE_ROLE_INVALID")),
+            "ValueError:MANAGEMENT_DATABASE_ROLE_INVALID",
+        )
+        self.assertEqual(
+            management_api._format_startup_failure(RuntimeError("postgresql://user:supersecret@127.0.0.1/db")),
+            "RuntimeError",
+        )
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"SPIDERPRO_STARTUP_DIAG": "1"}), \
+             mock.patch.object(management_api, "read_private", side_effect=ValueError("MANAGEMENT_PRIVATE_FILE_INVALID")), \
+             contextlib.redirect_stderr(err_buf):
+            rc = management_api.main(["--config", "missing.json"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(err_buf.getvalue(), "MANAGEMENT_START_FAILED ValueError:MANAGEMENT_PRIVATE_FILE_INVALID\n")
+
 
 if __name__ == "__main__":
     unittest.main()

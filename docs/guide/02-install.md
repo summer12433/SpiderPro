@@ -135,7 +135,7 @@ REDIS_IMAGE=registry.example.internal/library/redis:7.4-alpine
 1. 浏览器访问 `https://<MASTER_HOST>:18446/spiderpro`（如访问 `http://...`，系统会自动返回 `308 Permanent Redirect` 升级至 HTTPS；自签名证书首次访问点击信任继续，或通过前置 Nginx 配置受信任 CA 证书）。
 2. 在登录门禁输入初始超级管理员账号：**用户名 `admin`** / **密码 `admin123`**。
 3. **立即修改密码**：进入左侧菜单 **个人资料 (`settings`) → 修改登录密码**，设置高强度密码（使用 PBKDF2-HMAC-SHA256 120,000 轮随机加盐存储，改密后持久化保存，后续升级永不重置）。
-4. **按需创建团队账号**：进入 **权限与审计 (`access`) → 添加用户**，为开发/测试/值班成员分配 `operator` 或 `viewer` 账号并限定可见项目与环境。
+4. **按需创建团队账号**：进入 **权限与审计 (`access`) → 添加用户**，为开发/测试/值班成员分配 `user`（普通操作员）或 `readonly`（只读审计员）角色（超级管理员角色为 `admin`）并限定可见项目与环境。
 
 ---
 

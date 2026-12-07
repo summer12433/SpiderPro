@@ -76,6 +76,7 @@ type LedgerRecord struct {
 	Ack       Ack       `json:"ack"`
 	State     string    `json:"state"`
 	UpdatedAt time.Time `json:"updated_at"`
+	Confirmed bool      `json:"confirmed,omitempty"`
 }
 
 const (

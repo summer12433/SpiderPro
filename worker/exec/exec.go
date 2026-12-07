@@ -152,6 +152,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		return r, err
 	}
 	if ctx.Err() != nil {
+		r.Canceled = true
 		return r, ErrCanceled
 	}
 	runCtx, cancel := context.WithCancel(ctx)
@@ -212,6 +213,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	go func() { wait <- cmd.Wait() }()
 	var lifecycle sync.Mutex
 	finished := false
+	timedOut := false
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -220,6 +222,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		defer lifecycle.Unlock()
 		if !finished {
 			r.Terminated = true
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				timedOut = true
+			}
 			_ = guard.kill(cmd.Process)
 		}
 	}()
@@ -240,6 +245,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	waitErr := <-wait
 	lifecycle.Lock()
 	finished = true
+	if !timedOut && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		timedOut = true
+	}
 	_ = guard.kill(cmd.Process)
 	lifecycle.Unlock() // normal exit still kills remaining descendants
 	cancel()
@@ -271,9 +279,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		}
 		return r, ErrCanceled
 	}
-	// runCtx was canceled above; infer a deadline from the monotonic deadline,
-	// never from that normal cleanup cancellation alone.
-	if deadline, ok := runCtx.Deadline(); ok && !r.FinishedAt.Before(deadline) {
+	// runCtx was canceled above; use the pre-cancel timeout observation rather
+	// than comparing FinishedAt (which includes teardown latency) against deadline.
+	if timedOut {
 		r.TimedOut = true
 		r.Canceled = true
 		return r, ErrTimeout
@@ -284,6 +292,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if waitErr != nil {
 		var exit *osexec.ExitError
 		if !errors.As(waitErr, &exit) {
+			if errors.Is(waitErr, osexec.ErrWaitDelay) && r.Outcome == OutcomeExited {
+				return r, nil
+			}
 			return r, ErrWaitFailed
 		}
 	}

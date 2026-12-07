@@ -89,6 +89,11 @@ func (b *recoveryBackend) RecordHello(ctx context.Context, p identity.Principal,
 			return fail("GATEWAY_DAEMON_RECOVERY_FAILED")
 		}
 		if next == "" || next == redisstream.PendingStart {
+			if cleaner, ok := b.recovery.(interface {
+				AckWorkerResolvedDeliveries(context.Context, identity.Principal) (int, error)
+			}); ok {
+				_, _ = cleaner.AckWorkerResolvedDeliveries(ctx, p)
+			}
 			return nil
 		}
 		if next == cursor {

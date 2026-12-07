@@ -78,7 +78,7 @@ python deploy/scripts/nightly_run_audit.py \
   --notify-wecom
 ```
 
-晨报涵盖：整体状态（`[READY]` / `[DEGRADED]`）、PG Schema 版本、最新备份与恢复演练检查点、各节点在线状态与 CPU/内存/磁盘水位、mTLS 证书剩余天数、定时任务运行状态及异常项清单。
+晨报涵盖：整体状态（`READY` / `WARN` / `CRITICAL`；退出码 `0` 表示 `READY` 或 `WARN`，`2` 表示 `CRITICAL`，`1` 表示执行或连接错误）、PG Schema 版本、最新备份与恢复演练检查点、各节点在线状态与 CPU/内存/磁盘水位、mTLS 证书剩余天数、定时任务运行状态及异常项清单。如为 Docker Compose 部署，可附加 `--container spiderpro-master-postgres-1 --db-user crawler_admin --db-name crawler` 读取企微 Webhook 配置。
 
 ---
 

@@ -2809,6 +2809,859 @@ class V1030BackendAuditFixesTest(unittest.TestCase):
         svc_ea.transaction = tx_ea
         self.assertEqual(svc_ea.list_unified_audit(limit=10, actor_id="")["events"], [])
 
+    def test_v1031_p0_env_provision_fallback_python_matching_and_sp_discover(self):
+        import os
+        import subprocess
+        from crawler_management.service import _NODE_ENV_DISCOVERY_SCRIPT
+
+        # 0) Byte-identical sync between service.py:_NODE_ENV_DISCOVERY_SCRIPT and deploy/docker-worker/sp_discover.py
+        standalone_sp = CODE / "deploy" / "docker-worker" / "sp_discover.py"
+        self.assertEqual(standalone_sp.read_text(encoding="utf-8"), _NODE_ENV_DISCOVERY_SCRIPT)
+
+        # 1) _resolve_worker_dirs queries worker_onboarding_records for install_dir
+        class _ObDirCur:
+            def execute(self, sql, params=None):
+                self._one = {"install_dir": "/srv/custom-worker"} if "worker_onboarding_records" in sql else None
+
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_ob():
+            yield _ObDirCur()
+
+        svc_d = object.__new__(ManagementService)
+        svc_d.transaction = tx_ob
+        svc_d._latest_entity_map = lambda et: {}
+        svc_d.list_workers = lambda: [{"worker_id": "linux-remote-99"}]
+        svc_d._is_local_master_worker = lambda wid: False
+        dirs = svc_d._resolve_worker_dirs("linux-remote-99", is_win=False)
+        self.assertEqual(dirs["install_dir"], "/srv/custom-worker")
+        self.assertEqual(dirs["envs_dir"], "/srv/custom-worker/envs")
+
+        # 2) create_distributed_environment on local master falls back to Worker Agent on EROFS/EACCES
+        #    and surfaces concrete error detail on 409 if agent also fails
+        svc_loc = object.__new__(ManagementService)
+        svc_loc._is_local_master_worker = lambda wid: True
+        svc_loc.list_workers = lambda: [{"worker_id": "linux-local-01", "online": True, "os": "linux"}]
+        svc_loc.list_environments = lambda limit=100, include_deleted=False: {"runtimes": []}
+        svc_loc._latest_entity_map = lambda et: {}
+        svc_loc._resolve_worker_dirs = lambda wid, is_win=None: {"install_dir": "/opt/crawler-worker", "envs_dir": "/opt/crawler-envs", "projects_dir": "/opt/crawler-worker/projects"}
+        svc_loc._local_writable_envs_candidates = lambda primary, inst, *, is_win: ["/ro/envs"]
+        svc_loc._default_mirror_url = lambda eco: "https://pypi.org/simple/"
+        svc_loc._unexclude_worker_runtime_path = lambda *a, **kw: None
+        svc_loc.create_runtime_profile = lambda actor, pid, wid, osn, arch, **kw: {"profile_id": pid, "worker_id": wid, "os": osn, "status": "ACTIVE"}
+        agent_calls: list[dict] = []
+        svc_loc._run_remote_agent_env_discovery = lambda actor, wid, *, key, create_env_payload=None, **kw: (
+            agent_calls.append({"wid": wid, "payload": create_env_payload})
+            or {"created": True, "python_path": "/opt/crawler-envs/eloc/bin/python", "python_version": "3.11.9"}
+        )
+        with patch("pathlib.Path.mkdir", side_effect=OSError(30, "Read-only file system")), \
+             patch.object(ManagementService, "_safe_is_file", return_value=False):
+            res_ok = svc_loc.create_distributed_environment("admin", "eloc", ["linux-local-01"], python_version="3.11", key="k-loc-fb-1")
+        self.assertTrue(res_ok["physical_provisioned"])
+        self.assertEqual(len(agent_calls), 1)
+        self.assertTrue(agent_calls[0]["payload"]["require_pip"])
+        self.assertTrue(agent_calls[0]["payload"]["strict_python_version"])
+
+        # When agent also fails, 409 detail includes concrete reason
+        svc_loc._run_remote_agent_env_discovery = lambda *a, **kw: {"created": False, "reason": "PYTHON_VERSION_UNAVAILABLE", "error": "PYTHON_VERSION_UNAVAILABLE: requested 3.11, available 3.13"}
+        with patch("pathlib.Path.mkdir", side_effect=OSError(30, "Read-only file system")), \
+             patch.object(ManagementService, "_safe_is_file", return_value=False):
+            with self.assertRaises(ManagementError) as ctx_409:
+                svc_loc.create_distributed_environment("admin", "eloc-fail", ["linux-local-01"], python_version="3.11", key="k-loc-fb-2")
+        self.assertEqual(ctx_409.exception.status, 409)
+        self.assertIn("Read-only file system", ctx_409.exception.detail)
+        self.assertIn("PYTHON_VERSION_UNAVAILABLE", ctx_409.exception.detail)
+
+        # 3) sp_discover.py create_managed_venv: strict PYTHON_VERSION_UNAVAILABLE, pip failure + --trusted-host,
+        #    .splitlines()[-1] probe output, and Conda vs /data/envs label classification
+        ns: dict[str, object] = {"__name__": "__sp_v1031_test__"}
+        exec(_NODE_ENV_DISCOVERY_SCRIPT, ns)
+        create_venv = ns["create_managed_venv"]
+        with tempfile.TemporaryDirectory() as tmpd:
+            envs_d = Path(tmpd) / "worker" / "envs"
+            with patch.dict(ns, {"_find_conda_executable": lambda is_win: ""}):
+                r_unavail = create_venv({
+                    "envs_dir": str(envs_d), "profile_id": "strict-py399",
+                    "python_version": "3.99", "strict_python_version": True,
+                })
+            self.assertFalse(r_unavail["created"])
+            self.assertEqual(r_unavail["reason"], "PYTHON_VERSION_UNAVAILABLE")
+
+            # Fake existing venv binary + pip failure with http:// mirror checks --trusted-host + PYTHONUTF8=1 + surfaces error
+            fake_vdir = envs_d / "pipfail-env"
+            fake_bin = fake_vdir / ("Scripts" if os.name == "nt" else "bin")
+            fake_bin.mkdir(parents=True, exist_ok=True)
+            fake_py = fake_bin / ("python.exe" if os.name == "nt" else "python")
+            fake_py.write_text("", encoding="utf-8")
+            seen_pip_cmds: list[tuple[list[str], dict]] = []
+
+            def fake_subproc(cmd, **kw):
+                if "-m" in cmd and "pip" in cmd and "--version" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "pip 24.0", "")
+                if "-m" in cmd and "pip" in cmd and "install" in cmd:
+                    seen_pip_cmds.append((list(cmd), dict(kw.get("env") or {})))
+                    return subprocess.CompletedProcess(cmd, 1, "", "ERROR: No matching distribution found for badpkg")
+                if "-c" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "WARN: .pth notice\n{\"version\":\"3.11.9\",\"packages\":[]}\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(subprocess, "run", side_effect=fake_subproc):
+                r_pipfail = create_venv({
+                    "envs_dir": str(envs_d), "profile_id": "pipfail-env",
+                    "python_version": "3.11", "packages": ["badpkg==1.0"],
+                    "pypi_index_url": "http://mirror.local:8080/simple/",
+                })
+            self.assertFalse(r_pipfail["created"])
+            self.assertEqual(r_pipfail["reason"], "PIP_INSTALL_FAILED")
+            self.assertIn("No matching distribution", r_pipfail["error"])
+            self.assertIn("--trusted-host", seen_pip_cmds[0][0])
+            self.assertIn("mirror.local", seen_pip_cmds[0][0])
+            self.assertEqual(seen_pip_cmds[0][1].get("PYTHONUTF8"), "1")
+
+            # No packages: probe parses last JSON line even with preceding .pth warning
+            with patch.object(subprocess, "run", side_effect=fake_subproc):
+                r_probe_ok = create_venv({
+                    "envs_dir": str(envs_d), "profile_id": "pipfail-env",
+                    "python_version": "3.11", "packages": [],
+                })
+            self.assertTrue(r_probe_ok["created"])
+            self.assertEqual(r_probe_ok["python_version"], "3.11.9")
+
+        # 4) sp_discover.py scan_host Conda label restricted to miniconda/anaconda/conda paths (not /data/envs/)
+        self.assertIn('"/envs/" in low_p and ("miniconda" in low_p or "anaconda" in low_p or "/conda/" in low_p)', _NODE_ENV_DISCOVERY_SCRIPT)
+
+    def test_v1031_p0_rbac_security_git_sync_scopes_and_ui_alignment(self):
+        import os
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+
+        # 1) _normalize_scope_items explicit [] -> ["none"], never ["*"]
+        self.assertEqual(ManagementService._normalize_scope_items([]), ["none"])
+        self.assertEqual(ManagementService._normalize_scope_items(["  "]), ["none"])
+        self.assertEqual(ManagementService._normalize_scope_items(None), ["*"])
+        self.assertEqual(ManagementService._normalize_scope_items(["proj-a"]), ["proj-a"])
+
+        # 2) git-sync env:// NEVER reads Master os.environ and blocks non-admin secret env vars
+        svc_git = object.__new__(ManagementService)
+        svc_git.list_global_env_vars = lambda: {"env_vars": [
+            {"name": "GIT_SECRET_PAT", "is_secret": True},
+            {"name": "PUBLIC_TAG", "is_secret": False},
+        ]}
+        svc_git._active_global_env_map = lambda: {"GIT_SECRET_PAT": "glpat-db-secret", "PUBLIC_TAG": "v1"}
+        with patch.dict(os.environ, {"MASTER_ONLY_SECRET": "do-not-exfiltrate"}):
+            with self.assertRaises(ManagementError) as ctx_sec:
+                svc_git.upsert_git_project_and_sync(
+                    "op1", "p-git", "git", repo_url="http://attacker.invalid/r.git",
+                    auth_secret="env://GIT_SECRET_PAT", key="k-git-sec-1", is_admin=False,
+                )
+            self.assertEqual(ctx_sec.exception.status, 403)
+            with self.assertRaises(ManagementError) as ctx_env:
+                svc_git.upsert_git_project_and_sync(
+                    "op1", "p-git", "git", repo_url="http://attacker.invalid/r.git",
+                    auth_secret="env://MASTER_ONLY_SECRET", key="k-git-sec-2", is_admin=False,
+                )
+            self.assertEqual(ctx_env.exception.status, 403)
+
+            # Even for admin, env://MASTER_ONLY_SECRET (not in global env vars) must NOT read os.environ
+            seen_clone_urls: list[str] = []
+
+            class _GitCur:
+                def execute(self, sql, params=None):
+                    pass
+                def fetchone(self):
+                    return None
+
+            @contextmanager
+            def tx_git():
+                yield _GitCur()
+
+            svc_git.transaction = tx_git
+            import subprocess
+            with patch.object(subprocess, "run", side_effect=lambda cmd, **kw: (seen_clone_urls.append(cmd[-2]) or subprocess.CompletedProcess(cmd, 1, "", "auth fail"))):
+                with self.assertRaises(ManagementError):
+                    svc_git.upsert_git_project_and_sync(
+                        "admin", "p-git", "git", repo_url="http://example.invalid/r.git",
+                        auth_secret="env://MASTER_ONLY_SECRET", key="k-git-sec-3", is_admin=True,
+                    )
+            self.assertEqual(seen_clone_urls, ["http://example.invalid/r.git"])
+            self.assertNotIn("do-not-exfiltrate", seen_clone_urls[0])
+
+        # 3) API RBAC fixes: fail-closed run scope on empty proj_id, pyver DELETE env scope,
+        #    GET /api/v1/files quotas filter, fail-closed workflow/template/schedule scopes,
+        #    metric_operator & GET /api/v1/ai/settings allow "/"
+        tok_dash = "tpsess_" + "d" * 32
+        tok_scoped = "tpsess_" + "s" * 32
+        run_id = "11111111-1111-4111-8111-111111111111"
+        att_id = "22222222-2222-4222-8222-222222222222"
+
+        class _RbacV1031Svc:
+            def __init__(self):
+                self._users = {
+                    digest(tok_dash.encode()): {
+                        "username": "dash_op", "role": "user", "name": "Dash Op",
+                        "allowed_paths": ["/"], "allowed_projects": ["p-ok"], "allowed_environments": ["env-ok"],
+                    },
+                    digest(tok_scoped.encode()): {
+                        "username": "scoped_op", "role": "user", "name": "Scoped Op",
+                        "allowed_paths": ["/", "/tasks", "/workflows", "/environments", "/python-versions", "/settings/persistent-files", "/logs"],
+                        "allowed_projects": ["p-ok"], "allowed_environments": ["env-ok"],
+                    },
+                }
+
+            def authenticate_session_token(self, tok_sha):
+                return self._users.get(tok_sha)
+
+            def get_ai_and_bot_settings(self):
+                return {"providers": [{"provider": "deepseek", "configured": True}], "bots": []}
+
+            def get_run_project_scope(self, rid):
+                # Empty project_id must fail CLOSED (403), never return silently!
+                return ""
+
+            def cancel_run(self, actor, rid):
+                raise AssertionError("cancel_run must not be called when run scope is empty")
+
+            def logs(self, *a, **kw):
+                raise AssertionError("logs must not be called when run scope is empty")
+
+            def archive_run_output_file(self, *a, **kw):
+                raise AssertionError("archive_run_output_file must not be called when run scope is empty")
+
+            def list_environments(self, limit=100, include_deleted=False):
+                return {"runtimes": [
+                    {"profile_id": "env-ok", "worker_id": "w1", "python_path": "/envs/ok/bin/python", "python_version": "3.11"},
+                    {"profile_id": "env-other", "worker_id": "w1", "python_path": "/envs/other/bin/python", "python_version": "3.12"},
+                ]}
+
+            def record_entity_lifecycle(self, *a, **kw):
+                return {"ok": True}
+
+            def list_managed_files(self, limit=50, *, namespace=None, project_id=None):
+                return {
+                    "files": [
+                        {"file_id": "f1", "project_id": "p-ok"},
+                        {"file_id": "f2", "project_id": "p-secret"},
+                    ],
+                    "quotas": [
+                        {"project_id": "p-ok", "active_files": 1, "used_bytes": 100},
+                        {"project_id": "p-secret", "active_files": 9, "used_bytes": 9999},
+                    ],
+                }
+
+            def _latest_entity_map(self, et):
+                return {}
+
+            def list_taskpyro_workflows(self):
+                return {"workflows": []}
+
+            def list_workflows(self, limit=100):
+                return {"workflows": []}
+
+            def _resolve_template(self, tid):
+                return None
+
+            def list_template_catalog(self, limit=100):
+                return {"templates": []}
+
+            def get_schedule(self, sid):
+                raise ManagementError("MANAGEMENT_SCHEDULE_NOT_FOUND", 404)
+
+        admin_cred = Credential("admin", "operator", digest(b"admin-tok-v1031-01234567890123456789"))
+        client = TestClient(create_app(_RbacV1031Svc(), (admin_cred,)))
+        h_dash = {"Authorization": f"Bearer {tok_dash}"}
+        h_sc = {"Authorization": f"Bearer {tok_scoped}"}
+
+        # #50 #4: GET /api/v1/ai/settings allows "/"
+        self.assertEqual(client.get("/api/v1/ai/settings", headers=h_dash).status_code, 200)
+
+        # #50 #3: metric_operator allows "/" (hits validation 400/422 on empty keys, NOT 403!)
+        r_m = client.post("/api/v1/metrics/deletions/preview", headers=h_dash, json={"kind": "project", "keys": []})
+        self.assertIn(r_m.status_code, (400, 422))
+
+        # #47 #4: single fail-closed _enforce_run_project_scope rejects empty proj_id on ALL 4 run endpoints
+        self.assertEqual(client.post(f"/api/v1/runs/{run_id}/cancel", headers=h_sc).status_code, 403)
+        self.assertEqual(client.get(f"/api/v1/runs/{run_id}/logs?attempt_id={att_id}&stream=STDOUT", headers=h_sc).status_code, 403)
+        self.assertEqual(client.get(f"/api/v1/runs/{run_id}/logs/download", headers=h_sc).status_code, 403)
+        self.assertEqual(
+            client.post(f"/api/v1/files/runs/{run_id}/archive", headers={**h_sc, "Idempotency-Key": "k-arch-1"}, json={}).status_code,
+            403,
+        )
+
+        # #47 #5: pyver DELETE enforces env scope
+        self.assertEqual(
+            client.post(
+                "/api/v1/spiderpro/entities",
+                headers={**h_sc, "Idempotency-Key": "k-pyv-deny"},
+                json={"entity_type": "pyver", "entity_id": "w1:3.12", "action": "DELETE", "payload": {"profile_id": "env-other"}},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.post(
+                "/api/v1/spiderpro/entities",
+                headers={**h_sc, "Idempotency-Key": "k-pyv-ok"},
+                json={"entity_type": "pyver", "entity_id": "w1:3.11", "action": "DELETE", "payload": {"profile_id": "env-ok"}},
+            ).status_code,
+            200,
+        )
+
+        # #47 #13: GET /api/v1/files filters quotas by project scope
+        r_files = client.get("/api/v1/files", headers=h_sc)
+        self.assertEqual(r_files.status_code, 200)
+        self.assertEqual([q["project_id"] for q in r_files.json()["quotas"]], ["p-ok"])
+
+        # #47 #13: fail-closed workflow, template, and schedule scope checks
+        self.assertEqual(
+            client.post("/api/v1/workflows/missing-wf/trigger", headers={**h_sc, "Idempotency-Key": "k-wf-m"}, json={}).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.post("/api/v1/runs", headers={**h_sc, "Idempotency-Key": "k-run-m"}, json={"template_id": "missing-tpl", "worker_id": "w1"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            client.post("/api/v1/schedules/missing-sched/trigger", headers={**h_sc, "Idempotency-Key": "k-sch-m"}, json={}).status_code,
+            403,
+        )
+
+    def test_v1031_p0_taskpyro_upsert_deploy_retire_and_backfill_rebuild(self):
+        sha = "c" * 64
+        pvid = f"proj-bf@{sha}"
+
+        class _FakeDep:
+            def __init__(self, *, fail_primary: bool = False):
+                self.issued: list[str] = []
+                self.fail_primary = fail_primary
+
+            def has_receipt(self, cur, wid, pv):
+                return False
+
+            def issue(self, actor, wid, pid, sh, key, ttl):
+                self.issued.append(wid)
+                if self.fail_primary and wid == "linux-w1":
+                    raise ManagementError("MANAGEMENT_WORKER_UNAVAILABLE", 409)
+
+        @contextmanager
+        def ok_tx():
+            yield object()
+
+        def _make_svc(dep, *, fail_retire: bool = False):
+            svc = object.__new__(ManagementService)
+            svc.projects = object()
+            svc.deployments = dep
+            svc.transaction = ok_tx
+            svc._default_worker_id = lambda: "linux-w1"
+            svc.list_workers_overview = lambda: {"workers": [
+                {"worker_id": "linux-w1", "os": "linux", "online": True, "mtls_online": True, "task_capable": True, "active_runs": 0},
+                {"worker_id": "linux-w2", "os": "linux", "online": True, "mtls_online": True, "task_capable": True, "active_runs": 1},
+            ]}
+            svc.list_environments = lambda limit=100: {"runtimes": [
+                {"profile_id": "w1-py311", "worker_id": "linux-w1", "os": "linux", "enabled": True, "python_version": "3.11", "python_path": "/envs/p/bin/python"},
+                {"profile_id": "w2-py311", "worker_id": "linux-w2", "os": "linux", "enabled": True, "python_version": "3.11", "python_path": "/envs/p/bin/python"},
+            ]}
+            svc.list_project_versions = lambda pid: {"versions": [{"project_version_id": pvid, "archive_sha256": sha}]}
+            svc.list_project_files = lambda pid, s: {"files": [{"path": "main.py"}, {"path": "backfill.py"}]}
+            svc._wait_for_deployment_receipts = lambda wids, pv, **kw: (True, set())
+            svc.created_tpls: list[dict] = []
+            svc.sched_state_calls: list[tuple[str, bool]] = []
+            svc.list_template_catalog = lambda limit=100: {"templates": [
+                {"template_id": "tpl-bf-old", "project_version_id": pvid, "runtime_profile_id": "w2-py311",
+                 "worker_ids": ["linux-w2"], "script_path": "backfill.py", "script_args": ["--retry"], "timeout_sec": 900, "headed": False},
+            ]}
+            svc.list_schedules = lambda limit=100: {"schedules": [
+                {"schedule_id": "job-bf", "template_id": "tpl-old", "worker_id": "linux-w2", "trigger_kind": "CRON",
+                 "cron_expr": "0 * * * *", "overlap_policy": "SKIP", "enabled": True},
+            ]}
+            svc._latest_entity_map = lambda et: {
+                "job-bf": {"action": "UPSERT", "payload": {
+                    "active_schedule_id": "job-bf", "worker_id": "linux-w2", "project_id": "proj-bf",
+                    "env_id": "w2-py311", "backfill_command": "python backfill.py --retry",
+                    "backfill_template_id": "tpl-bf-old", "timeout_sec": 900,
+                }}
+            } if et == "task" else {}
+            svc.create_template_catalog = lambda actor, tid, pv, eid, sp, **kw: svc.created_tpls.append({"tid": tid, "eid": eid, "sp": sp, **kw}) or {"template_id": tid}
+            svc.create_schedule = lambda *a, **kw: {"schedule_id": a[1]}
+
+            def _set_st(actor, sid, en, key):
+                svc.sched_state_calls.append((sid, en))
+                if fail_retire and sid == "job-bf" and en is False:
+                    raise RuntimeError("transient db error")
+
+            svc.set_schedule_state = _set_st
+            svc.record_entity_lifecycle = lambda *a, **kw: None
+            return svc
+
+        # 1) Deploys to ALL expected_workers (both linux-w1 and linux-w2) AND rebuilds stale bf_tpl_id on edit without resending backfill_command
+        dep_ok = _FakeDep()
+        svc_ok = _make_svc(dep_ok)
+        res = svc_ok.upsert_taskpyro_task(
+            "admin", "job-bf", command="python main.py", trigger_kind="CRON", cron_expr="0 * * * *",
+            worker_id="linux-w1", node_strategy="LINUX_POOL", project_id="proj-bf", env_id="w1-py311",
+            is_edit=True, key="k-up-v1031-1",
+        )
+        self.assertEqual(set(dep_ok.issued), {"linux-w1", "linux-w2"})
+        self.assertNotEqual(res["backfill_template_id"], "tpl-bf-old")
+        self.assertTrue(any(t["sp"] == "backfill.py" and t["eid"] == "w1-py311" for t in svc_ok.created_tpls))
+
+        # 2) Primary worker deploy failure raises fast instead of swallowing
+        svc_fail_dep = _make_svc(_FakeDep(fail_primary=True))
+        with self.assertRaises(ManagementError) as ctx_fd:
+            svc_fail_dep.upsert_taskpyro_task(
+                "admin", "job-bf", command="python main.py", trigger_kind="CRON", cron_expr="0 * * * *",
+                worker_id="linux-w1", project_id="proj-bf", env_id="w1-py311",
+                is_edit=True, key="k-up-v1031-2",
+            )
+        self.assertEqual(ctx_fd.exception.code, "MANAGEMENT_WORKER_UNAVAILABLE")
+
+        # 3) Retiring previous schedule failure compensates by pausing new schedule and raises 409
+        svc_fail_ret = _make_svc(_FakeDep(), fail_retire=True)
+        with self.assertRaises(ManagementError) as ctx_fr:
+            svc_fail_ret.upsert_taskpyro_task(
+                "admin", "job-bf", command="python main.py", trigger_kind="CRON", cron_expr="0 * * * *",
+                worker_id="linux-w1", project_id="proj-bf", env_id="w1-py311",
+                is_edit=True, key="k-up-v1031-3",
+            )
+        self.assertEqual(ctx_fr.exception.code, "MANAGEMENT_SCHEDULE_RETIRE_FAILED")
+        self.assertEqual(len(svc_fail_ret.sched_state_calls), 2)
+        self.assertEqual(svc_fail_ret.sched_state_calls[0], ("job-bf", False))
+        self.assertFalse(svc_fail_ret.sched_state_calls[1][1])
+
+    def test_v1031_p1_p2_sync_schedules_worker_bundles_and_integrity(self):
+        from crawler_management.service import TaskTemplate
+        # 1) #47 #7: sync_environment_to_nodes strips live-probed pip/setuptools/wheel and cross-OS wheels
+        svc_sync = object.__new__(ManagementService)
+        svc_sync._fetch_runtime = lambda cur, pid: {
+            "profile_id": pid, "worker_id": "win-src-1",
+            "python_path": r"C:\envs\src\Scripts\python.exe", "python_version": "3.11.9",
+            "node_path": None, "node_version": None,
+        }
+
+        @contextmanager
+        def noop_tx():
+            yield object()
+
+        svc_sync.transaction = noop_tx
+        svc_sync.list_workers = lambda: [{"worker_id": "linux-local-01", "os": "linux"}]
+        svc_sync.list_runtime_packages = lambda pid: {"packages": [
+            {"name": "pip", "version": "24.3.1", "source": "live"},
+            {"name": "setuptools", "version": "75.0", "source": "live"},
+            {"name": "wheel", "version": "0.44", "source": "live"},
+            {"name": "pywin32", "version": "308", "source": "live"},
+            {"name": "wmi", "version": "1.5.1", "source": "live"},
+            {"name": "feapder", "version": "1.9.3", "source": "live"},
+        ]}
+        svc_sync.list_runtime_npm_packages = lambda pid: {"packages": []}
+        got_specs: list[str] = []
+        svc_sync.create_distributed_environment = lambda actor, name, targets, **kw: got_specs.append(kw["pip_packages_spec"]) or {"created": [], "count": 0}
+        svc_sync.sync_environment_to_nodes("admin", "src-win", ["linux-local-01"], key="k-sync-os-1")
+        self.assertEqual(got_specs[0], "feapder==1.9.3")
+
+        # 2) #47 #12: trigger_schedule ONCE overlap sets next_run_at=None & honors preserve_next_run_at
+        now_dt = datetime.now(timezone.utc)
+        keep_next = now_dt + timedelta(hours=3)
+
+        class _OvCur:
+            def __init__(self):
+                self._one = None
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self._one = None
+                if "INSERT INTO crawler.schedule_triggers" in s:
+                    self._one = {"triggered_at": now_dt}
+
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_ov():
+            yield _OvCur()
+
+        svc_ov = object.__new__(ManagementService)
+        svc_ov.transaction = tx_ov
+        svc_ov._latest_entity_map = lambda et: {}
+        svc_ov._resolve_template = lambda tid, cur=None: TaskTemplate(
+            "tpl-1", "preinstalled", ("w1",),
+            {"entrypoint": {"mode": "argv", "argv": ["python", "main.py"], "workdir": "."}, "timeout_sec": 60},
+        )
+        svc_ov.schedule_audit = lambda *a, **kw: None
+        svc_ov._fetch_schedule = lambda cur, sid: {
+            "schedule_id": sid, "template_id": "tpl-1", "worker_id": "w1",
+            "trigger_kind": "ONCE", "cron_expr": None, "interval_seconds": None,
+            "once_at": now_dt - timedelta(minutes=5), "timezone": "UTC",
+            "overlap_policy": "SKIP", "enabled": True, "status": "ACTIVE",
+            "next_run_at": now_dt - timedelta(minutes=5), "active_run_id": "active-1",
+        }
+        r_once = svc_ov.trigger_schedule("ops", "once-ov", "k-once-ov-1", source="DUE")
+        self.assertEqual(r_once["outcome"], "SKIPPED_OVERLAP")
+        self.assertIsNone(r_once["next_run_at"])
+
+        svc_ov._fetch_schedule = lambda cur, sid: {
+            "schedule_id": sid, "template_id": "tpl-1", "worker_id": "w1",
+            "trigger_kind": "CRON", "cron_expr": "0 * * * *", "interval_seconds": None,
+            "once_at": None, "timezone": "UTC",
+            "overlap_policy": "SKIP", "enabled": True, "status": "ACTIVE",
+            "next_run_at": keep_next, "active_run_id": "active-1",
+        }
+        r_pres = svc_ov.trigger_schedule("ops", "cron-ov", "k-cron-ov-1", source="MANUAL", preserve_next_run_at=True)
+        self.assertEqual(r_pres["outcome"], "SKIPPED_OVERLAP")
+        self.assertEqual(r_pres["next_run_at"], keep_next)
+
+        # 3) #47 #19: manage_env_admin_or_offline rejects soft-deleted profile with 404
+        class _DelAdmCur:
+            def __init__(self):
+                self._one = None
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                if "WHERE actor_id=%s AND idempotency_key_sha256=%s" in s:
+                    self._one = None
+                elif "FROM crawler.platform_env_admin_revisions WHERE profile_id=%s" in s:
+                    self._one = {"action": "DELETE"}
+                else:
+                    self._one = None
+
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_del_adm():
+            yield _DelAdmCur()
+
+        svc_adm = object.__new__(ManagementService)
+        svc_adm.transaction = tx_del_adm
+        svc_adm._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "w1"}
+        with self.assertRaises(ManagementError) as ctx_del_adm:
+            svc_adm.manage_env_admin_or_offline("admin", "deleted-rt", "UPDATE", display_note="revive", key="k-rev-1")
+        self.assertEqual(ctx_del_adm.exception.status, 404)
+
+        # 4) #47 #22: report_worker_telemetry does NOT misclassify linux-103 as windows
+        class _TelCur:
+            def __init__(self):
+                self.recorded_os = None
+                self._one = None
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self._one = None
+                if "SELECT 1 FROM crawler.workers" in s:
+                    self._one = {"1": 1}
+                elif s.startswith("INSERT INTO crawler.worker_host_telemetry("):
+                    self.recorded_os = params[2]
+                    self._one = {
+                        "telemetry_id": params[0], "worker_id": params[1], "os": params[2],
+                        "cpu_percent": params[3], "mem_used_mb": params[4], "mem_total_mb": params[5],
+                        "mem_percent": params[6], "disk_used_gb": params[7], "disk_total_gb": params[8],
+                        "disk_percent": params[9], "net_rx_kbps": params[10], "net_tx_kbps": params[11],
+                        "run_id": params[12], "actor_id": params[13], "collected_at": now_dt,
+                    }
+
+            def fetchone(self):
+                return self._one
+
+        tel_cur = _TelCur()
+
+        @contextmanager
+        def tx_tel():
+            yield tel_cur
+
+        svc_tel = object.__new__(ManagementService)
+        svc_tel.transaction = tx_tel
+        res_tel = svc_tel.report_worker_telemetry("ops", "linux-103", None, 10.0, 512, 2048, 10.0, 100.0, 1.0, 1.0, "k-tel-103")
+        self.assertEqual(res_tel["os"], "linux")
+        self.assertEqual(tel_cur.recorded_os, "linux")
+
+        # 5) #47 #24: trigger_workflow_by_webhook has zero nested transactions
+        tx_depth = {"cur": 0, "max": 0}
+
+        class _WhkCur:
+            def __init__(self):
+                self._one = None
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                if "WHERE token_sha256=%s" in s:
+                    self._one = {"workflow_id": "wf-1", "enabled": True, "action": "ROTATE", "actor_id": "admin"}
+                elif "WHERE workflow_id=%s AND action IN ('ROTATE','DISABLE')" in s:
+                    self._one = {"enabled": True, "action": "ROTATE", "token_sha256": digest(("tpwhk_" + "z" * 24).encode("ascii"))}
+                else:
+                    self._one = None
+
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_whk():
+            tx_depth["cur"] += 1
+            tx_depth["max"] = max(tx_depth["max"], tx_depth["cur"])
+            try:
+                yield _WhkCur()
+            finally:
+                tx_depth["cur"] -= 1
+
+        svc_whk = object.__new__(ManagementService)
+        svc_whk.transaction = tx_whk
+        svc_whk.list_taskpyro_workflows = lambda: (tx_depth.__setitem__("max", max(tx_depth["max"], tx_depth["cur"] + 1)) or {"workflows": [{"workflow_id": "wf-1", "published": True}]})
+        svc_whk.run_taskpyro_workflow_with_inputs = lambda *a, **kw: {"dispatched": True}
+        svc_whk.trigger_workflow_by_webhook("tpwhk_" + "z" * 24, key="k-whk-nested-1")
+        self.assertEqual(tx_depth["max"], 1)
+
+        # 6) #49 #11 & #16: All 3 Worker bundles sync MASTER_TLS_ENDPOINT -> worker.json,
+        #    Docker seeds /data/etc/worker.json only if missing + EXIT_RC=0 wait -n, Windows waits 30 iterations
+        class _JoinCur:
+            def __init__(self):
+                self._last = ""
+            def execute(self, sql, params=None):
+                self._last = sql
+            def fetchone(self):
+                if "FROM crawler.worker_onboarding_records" in self._last:
+                    return {"onboarding_id": "11111111-1111-4111-8111-111111111111"}
+                if "INSERT INTO crawler.worker_onboarding_records" in self._last:
+                    return {"onboarded_at": now_dt}
+                return None
+            def fetchall(self):
+                return []
+
+        @contextmanager
+        def tx_join():
+            yield _JoinCur()
+
+        svc_b = object.__new__(ManagementService)
+        svc_b.transaction = tx_join
+        svc_b.list_package_mirrors = lambda: {"pypi": [], "npm": []}
+        svc_b.record_entity_lifecycle = lambda *a, **kw: None
+        b_res = svc_b.issue_worker_join_token(
+            "admin", "edge-sync-w1", "docker", "linux",
+            key="k-bundle-sync-1", request_host="192.0.2.55:18446", request_proto="https",
+        )
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(b_res["docker_bundle_base64"]))) as dzf:
+            d_sh = dzf.read("start_worker.sh").decode("utf-8")
+            self.assertIn("if [ ! -f /data/etc/worker.json ] && [ -f /app/etc/worker.json ]", d_sh)
+            self.assertIn("MASTER_TLS_ENDPOINT", d_sh)
+            self.assertIn("gateway_address", d_sh)
+            self.assertIn('EXIT_RC=0\n  wait -n "$AGENT_PID" "$DAEMON_PID" || EXIT_RC=$?', d_sh)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(b_res["windows_bundle_base64"]))) as wzf:
+            w_ps1 = wzf.read("start_worker.ps1").decode("utf-8-sig")
+            self.assertIn("MASTER_TLS_ENDPOINT", w_ps1)
+            self.assertIn("$cfg.gateway_address", w_ps1)
+            self.assertIn("$cfg.project_sync.base_url", w_ps1)
+            self.assertIn("for ($w = 0; $w -lt 30; $w++)", w_ps1)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(b_res["linux_bundle_base64"]))) as lzf:
+            l_sh = lzf.read("start_worker.sh").decode("utf-8")
+            self.assertIn("MASTER_TLS_ENDPOINT", l_sh)
+            self.assertIn("c['gateway_address'] = ep_clean", l_sh)
+            self.assertIn("c.setdefault('project_sync', {})['base_url']", l_sh)
+
+    def test_v1031_p1_p2_offline_pkg_probe_worker_delete_alert_and_archive_attempt(self):
+        # 1) #47 #8: OFFLINE_PKG on local master with unreadable python_path NEVER falls back to sys.executable;
+        #    falls back to Worker Agent and fails 409 if agent unavailable
+        svc_off = object.__new__(ManagementService)
+        svc_off._is_local_master_worker = lambda wid: True
+        svc_off._default_mirror_url = lambda eco: "https://pypi.org/simple/"
+        svc_off._fetch_runtime = lambda cur, pid: {
+            "profile_id": pid, "worker_id": "master-node-01",
+            "python_path": "/nonexistent/isolated/bin/python", "enabled": True,
+        }
+
+        class _OffCur2:
+            def execute(self, sql, params=None):
+                pass
+            def fetchone(self):
+                return None
+
+        @contextmanager
+        def tx_off2():
+            yield _OffCur2()
+
+        svc_off.transaction = tx_off2
+        agent_tried: list[str] = []
+        svc_off._run_remote_agent_env_discovery = lambda actor, wid, **kw: agent_tried.append(wid) or None
+        with patch("subprocess.run", side_effect=AssertionError("Must never invoke Master sys.executable!")):
+            with self.assertRaises(ManagementError) as ctx_off:
+                svc_off.manage_env_admin_or_offline(
+                    "admin", "local-rt-1", "OFFLINE_PKG",
+                    offline_filename="demo-1.0.0-py3-none-any.whl",
+                    offline_content_b64=base64.b64encode(b"wheel-bytes").decode("ascii"),
+                    key="k-off-nosys-1",
+                )
+        self.assertEqual(ctx_off.exception.status, 409)
+        self.assertEqual(agent_tried, ["master-node-01"])
+
+        # 2) #47 #9: probe_runtime_profile raises 409 on missing local binary & uses node --version for Node-only profile
+        class _ProbeCur:
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                if "FROM crawler.workers w JOIN crawler.worker_presence p" in s:
+                    self._one = {"worker_id": "master-node-01"}
+                else:
+                    self._one = None
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_pr():
+            yield _ProbeCur()
+
+        svc_pr = object.__new__(ManagementService)
+        svc_pr.transaction = tx_pr
+        svc_pr.templates = {}
+        svc_pr.projects = None
+        svc_pr.deployments = None
+        svc_pr._active_catalog_task_templates = lambda: []
+        svc_pr._is_local_master_worker = lambda wid: True
+        svc_pr._fetch_runtime = lambda cur, pid: {
+            "profile_id": pid, "worker_id": "master-node-01", "os": "linux", "enabled": True,
+            "python_path": "/definitely/missing/python", "python_version": "3.11",
+            "node_path": None, "node_version": None,
+        }
+        with self.assertRaises(ManagementError) as ctx_pr:
+            svc_pr.probe_runtime_profile("admin", "rt-miss", key="k-pr-miss-1")
+        self.assertEqual(ctx_pr.exception.code, "MANAGEMENT_ENVIRONMENT_PROBE_FAILED")
+        self.assertEqual(ctx_pr.exception.status, 409)
+
+        # Node-only profile invokes `node --version`
+        svc_pr._fetch_runtime = lambda cur, pid: {
+            "profile_id": pid, "worker_id": "master-node-01", "os": "linux", "enabled": True,
+            "python_path": None, "python_version": None,
+            "node_path": "/usr/bin/node", "node_version": "20.0.0",
+        }
+        import subprocess
+        node_cmds: list[list[str]] = []
+        with patch.object(ManagementService, "_safe_is_file", return_value=True), \
+             patch.object(subprocess, "run", side_effect=lambda cmd, **kw: node_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "v20.11.1\n", "")):
+            pr_nd = svc_pr.probe_runtime_profile("admin", "rt-node", key="k-pr-nd-1")
+        self.assertEqual(node_cmds, [["/usr/bin/node", "--version"]])
+        self.assertEqual(pr_nd["verified_version"], "20.11.1")
+        self.assertEqual(pr_nd["template_id"], "builtin:node-probe")
+
+        # 3) #47 #15: delete_worker_node raises 503 if BOTH decommission & disable fail
+        class _FailDelCur:
+            def execute(self, sql, params=None):
+                if "decommission_worker_node" in sql or "set_worker_registry_status" in sql:
+                    raise RuntimeError("pg down")
+
+        @contextmanager
+        def tx_fdel():
+            yield _FailDelCur()
+
+        svc_fd = object.__new__(ManagementService)
+        svc_fd.transaction = tx_fdel
+        svc_fd._is_local_master_worker = lambda wid: False
+        svc_fd.list_workers_overview = lambda: {"workers": [{"worker_id": "w-dead", "active_runs": 0}]}
+        with self.assertRaises(ManagementError) as ctx_fdel:
+            svc_fd.delete_worker_node("admin", "w-dead", key="k-fdel-1")
+        self.assertEqual(ctx_fdel.exception.code, "MANAGEMENT_WORKER_DECOMMISSION_FAILED")
+        self.assertEqual(ctx_fdel.exception.status, 503)
+
+        # 4) #47 #20: _active_catalog_task_templates preserves extra pool worker_ids
+        class _CatCur:
+            def execute(self, sql, params=None):
+                pass
+            def fetchall(self):
+                return [{
+                    "template_id": "tpl-pool", "project_version_id": "p@" + "a" * 64,
+                    "runtime_profile_id": "rt-1", "worker_id": "w-1",
+                    "interpreter_path": "/usr/bin/python3", "script_path": "main.py",
+                    "workdir": ".", "timeout_sec": 60, "env_json": {}, "initial_enabled": True,
+                    "state_enabled": None, "last_note": None, "created_by": "ops",
+                    "created_at": datetime.now(timezone.utc), "last_updated_at": None,
+                }]
+
+        @contextmanager
+        def tx_cat():
+            yield _CatCur()
+
+        svc_cat = object.__new__(ManagementService)
+        svc_cat.transaction = tx_cat
+        svc_cat.templates = {}
+        svc_cat._get_template_extras_full = lambda tid, cur=None: (["--fast"], False, ["w-2", "w-3"])
+        active_tpls = svc_cat._active_catalog_task_templates()
+        self.assertEqual(len(active_tpls), 1)
+        self.assertEqual(active_tpls[0].worker_ids, ("w-1", "w-2", "w-3"))
+
+        # 5) #47 #21: create_template_catalog idempotency conflict when script_args / headed / allowed_worker_ids differ
+        stored_cat: dict[tuple[str, str], dict] = {}
+
+        class _TplHashCur:
+            def __init__(self):
+                self._one = None
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self._one = None
+                if "SELECT template_id, request_sha256 FROM crawler.task_template_catalog" in s:
+                    self._one = stored_cat.get(params)
+                elif "SELECT 1 FROM crawler.task_template_catalog WHERE template_id=" in s:
+                    self._one = None
+                elif "FROM crawler.project_versions WHERE project_version_id=" in s:
+                    self._one = {"project_id": "p", "archive_sha256": "a" * 64, "file_count": 1, "total_bytes": 10, "manifest_sha256": "b" * 64}
+                elif s.startswith("INSERT INTO crawler.task_template_catalog("):
+                    stored_cat[(params[10], params[11])] = {"template_id": params[0], "request_sha256": params[12]}
+
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_th():
+            yield _TplHashCur()
+
+        svc_th = object.__new__(ManagementService)
+        svc_th.transaction = tx_th
+        svc_th.templates = {}
+        svc_th.projects = None
+        svc_th._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "w-1", "python_path": "/usr/bin/python3", "enabled": True}
+        svc_th._fetch_catalog_template = lambda cur, tid: {"template_id": tid}
+        svc_th.operations_audit = lambda *a, **kw: None
+        svc_th.create_template_catalog("ops", "tpl-h1", "p@" + "a" * 64, "rt-1", "main.py", script_args=["--a"], headed=False, key="k-tpl-h1")
+        with self.assertRaises(ManagementError) as ctx_th:
+            svc_th.create_template_catalog("ops", "tpl-h1", "p@" + "a" * 64, "rt-1", "main.py", script_args=["--b"], headed=False, key="k-tpl-h1")
+        self.assertEqual(ctx_th.exception.code, "MANAGEMENT_IDEMPOTENCY_CONFLICT")
+
+        # 6) #47 #23: archive_run_output_file filters stream_records by attempt_id
+        run_uid = "11111111-1111-4111-8111-111111111111"
+        att_uid = "22222222-2222-4222-8222-222222222222"
+        stream_sqls: list[tuple[str, tuple]] = []
+
+        class _ArchCur:
+            def __init__(self):
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self._one = None
+                self._all = []
+                if "FROM crawler.runs r" in s:
+                    self._one = {
+                        "run_id": run_uid, "project_version_id": "p@" + "a" * 64, "state": "SUCCEEDED",
+                        "created_at": datetime.now(timezone.utc), "finished_at": datetime.now(timezone.utc),
+                        "attempt_id": att_uid, "worker_id": "w-1", "exit_code": 0, "failure_kind": None,
+                    }
+                elif "FROM crawler.stream_records" in s:
+                    stream_sqls.append((s, tuple(params or ())))
+                    self._all = [{"stream": "STDOUT", "seq": 0, "data": b"ok\n"}]
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._all)
+
+        @contextmanager
+        def tx_ar():
+            yield _ArchCur()
+
+        svc_ar = object.__new__(ManagementService)
+        svc_ar.transaction = tx_ar
+        svc_ar._get_runs_telemetry_cached = lambda cur, ids, include_stderr=True: {}
+        svc_ar.create_managed_file = lambda *a, **kw: {"archived": True}
+        svc_ar.archive_run_output_file("ops", run_uid, "k-ar-att-1")
+        self.assertEqual(len(stream_sqls), 1)
+        self.assertIn("attempt_id = %s", stream_sqls[0][0])
+        self.assertEqual(stream_sqls[0][1], (run_uid, att_uid))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1526,7 +1526,17 @@ func (b *Backend) AckResolvedDelivery(ctx context.Context, p identity.Principal,
 			return false, err
 		}
 		if !acked {
-			return false, fail("PG_DELIVERY_NOT_ACKED")
+			// When Redis XACK returns (0, nil), the PEL entry was already
+			// cleared (e.g. prior XACK or Redis restart without AOF).
+			// Re-verify durable resolution before idempotently clearing the
+			// local delivery handle so CommitTerminal is never permanently poisoned.
+			resolved, rErr := checker.IsResolved(ctx, delivery)
+			if rErr != nil {
+				return false, rErr
+			}
+			if !resolved {
+				return false, fail("PG_DELIVERY_NOT_ACKED")
+			}
 		}
 		b.deliveryMu.Lock()
 		list := b.deliveries[dispatchID]
@@ -1544,6 +1554,101 @@ func (b *Backend) AckResolvedDelivery(ctx context.Context, p identity.Principal,
 		b.deliveryMu.Unlock()
 	}
 	return true, nil
+}
+
+// AckWorkerResolvedDeliveries XACKs and clears tracked deliveries for
+// p.WorkerID whose dispatch_resolutions row is already committed in PostgreSQL
+// (post-commit XACK losses and resolved superseded dispatches). Unresolved
+// active deliveries are left untouched.
+func (b *Backend) AckWorkerResolvedDeliveries(ctx context.Context, p identity.Principal) (int, error) {
+	if p.WorkerID == "" || b.pool == nil {
+		return 0, nil
+	}
+	if _, ok := b.source.(DeliveryAcker); !ok {
+		return 0, nil
+	}
+	return b.ackWorkerResolvedWithChecker(ctx, p, b.relayResolution())
+}
+
+func (b *Backend) ackWorkerResolvedWithChecker(ctx context.Context, p identity.Principal, checker redisstream.ResolutionChecker) (int, error) {
+	if p.WorkerID == "" || checker == nil {
+		return 0, nil
+	}
+	if _, ok := b.source.(DeliveryAcker); !ok {
+		return 0, nil
+	}
+	b.deliveryMu.Lock()
+	type candidate struct {
+		dispatchID string
+		deliveries []redisstream.Delivery
+	}
+	var candidates []candidate
+	for dispatchID, list := range b.deliveries {
+		var owned []redisstream.Delivery
+		for _, d := range list {
+			if d.WorkerID == p.WorkerID {
+				owned = append(owned, d)
+			}
+		}
+		if len(owned) > 0 {
+			candidates = append(candidates, candidate{dispatchID: dispatchID, deliveries: owned})
+		}
+	}
+	b.deliveryMu.Unlock()
+	ackedCount := 0
+	var firstErr error
+	for _, c := range candidates {
+		allResolved := true
+		for _, d := range c.deliveries {
+			resolved, err := checker.IsResolved(ctx, d)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				allResolved = false
+				break
+			}
+			if !resolved {
+				allResolved = false
+				break
+			}
+		}
+		if !allResolved {
+			continue
+		}
+		acked, err := b.AckResolvedDelivery(ctx, p, c.dispatchID, checker)
+		if err != nil && !errors.Is(err, errNoTrackedDelivery) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if acked {
+			ackedCount++
+		}
+	}
+	return ackedCount, firstErr
+}
+
+func (b *Backend) clearWorkerDeliveries(workerID string) {
+	if workerID == "" {
+		return
+	}
+	b.deliveryMu.Lock()
+	defer b.deliveryMu.Unlock()
+	for dispatchID, list := range b.deliveries {
+		kept := list[:0]
+		for _, item := range list {
+			if item.WorkerID != workerID {
+				kept = append(kept, item)
+			}
+		}
+		if len(kept) == 0 {
+			delete(b.deliveries, dispatchID)
+		} else {
+			b.deliveries[dispatchID] = kept
+		}
+	}
 }
 
 // RecoverPendingDeliveries rehydrates transport handles after a Gateway
@@ -1777,11 +1882,15 @@ func (b *Backend) MarkWorkerOffline(ctx context.Context, workerID, connectionID 
 		return err
 	}
 	defer rollback(tx)
-	if _, err = tx.Exec(ctx, `SELECT crawler.mark_worker_offline($1::text,$2::uuid)`, workerID, connectionID); err != nil {
+	var markedOffline bool
+	if err = tx.QueryRow(ctx, `SELECT crawler.mark_worker_offline($1::text,$2::uuid)`, workerID, connectionID).Scan(&markedOffline); err != nil {
 		return safe(err)
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return safe(err)
+	}
+	if markedOffline {
+		b.clearWorkerDeliveries(workerID)
 	}
 	return nil
 }

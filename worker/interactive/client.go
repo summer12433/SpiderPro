@@ -49,12 +49,17 @@ func (c *Client) Run(ctx context.Context, req workerexec.Request) (workerexec.Re
 		return result, ErrProtocol
 	}
 	if ctx.Err() != nil {
+		result.Canceled = true
 		return result, workerexec.ErrCanceled
 	}
 	dial, stop := context.WithTimeout(ctx, positive(c.cfg.ConnectTimeout, 5*time.Second))
 	conn, pid, err := c.cfg.Dial(dial)
 	stop()
 	if err != nil {
+		if ctx.Err() != nil {
+			result.Canceled = true
+			return result, workerexec.ErrCanceled
+		}
 		return result, err
 	}
 	defer conn.Close()
@@ -83,6 +88,10 @@ func (c *Client) Run(ctx context.Context, req workerexec.Request) (workerexec.Re
 	}()
 	if err = send(KindHello, HelloFrame{ProtocolVersion: ProtocolVersion, Nonce: nonce}); err != nil {
 		close(handshakeDone)
+		if ctx.Err() != nil {
+			result.Canceled = true
+			return result, workerexec.ErrCanceled
+		}
 		return result, ErrDeliveryFailed
 	}
 	var hello runnerEvent
@@ -90,12 +99,17 @@ func (c *Client) Run(ctx context.Context, req workerexec.Request) (workerexec.Re
 	case hello = <-events:
 	case <-ctx.Done():
 		close(handshakeDone)
+		result.Canceled = true
 		return result, workerexec.ErrCanceled
 	}
 	close(handshakeDone)
 	handshakeTimer.Stop()
 	var ready ReadyFrame
 	if hello.err != nil || hello.kind != KindReady || DecodeBody(hello.body, &ready) != nil || ready.Nonce != nonce || ready.ProtocolVersion != ProtocolVersion || !ready.AcceptedInteractive || !ready.SessionInteractive || ready.SessionID == 0 || (pid != 0 && ready.RunnerPID != pid) {
+		if ctx.Err() != nil {
+			result.Canceled = true
+			return result, workerexec.ErrCanceled
+		}
 		return result, ErrCallerDenied
 	}
 	id := c.ids.Add(1)

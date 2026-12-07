@@ -136,11 +136,11 @@ def scan_host():
             seen_py_keys.add(dedup_k)
             low_p = c.replace("\\", "/").lower()
             is_self_rt = bool(sys.executable and os.path.normcase(os.path.realpath(c)) == os.path.normcase(os.path.realpath(sys.executable)))
-            if "/envs/" in low_p:
+            if "/envs/" in low_p and ("miniconda" in low_p or "anaconda" in low_p or "/conda/" in low_p):
                 env_seg = low_p.split("/envs/", 1)[1].split("/", 1)[0]
                 tag = "conda-" + env_seg
                 kind_label = "Conda 虚拟环境 (" + env_seg + ")"
-            elif "crawlerenvs" in low_p or "crawler-envs" in low_p or "/data/envs/" in low_p:
+            elif "crawlerenvs" in low_p or "crawler-envs" in low_p or "/data/envs/" in low_p or "/envs/" in low_p:
                 tag = "venv"
                 kind_label = "独立虚拟环境"
             elif is_self_rt and low_p not in ("/usr/bin/python3", "/usr/local/bin/python3") and "miniconda" not in low_p:
@@ -638,11 +638,177 @@ def run_shell_command(payload):
     except Exception as exc:
         return {"executed": True, "exit_code": 1, "output": f"[ERROR] {exc}"[:16000]}
 
+def _probe_py_maj_min(py_exe, no_win=0):
+    try:
+        r = subprocess.run(
+            [py_exe, "-c", "import sys; print(str(sys.version_info[0]) + '.' + str(sys.version_info[1]))"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, creationflags=no_win,
+        )
+        if r.returncode == 0 and (r.stdout or "").strip():
+            return r.stdout.strip().splitlines()[-1].strip()
+    except Exception:
+        pass
+    return ""
+
+def _find_conda_executable(is_win):
+    c_bin = shutil.which("conda")
+    if c_bin and os.path.isfile(c_bin):
+        return c_bin
+    cands = []
+    home_dir = os.path.expanduser("~")
+    if is_win:
+        prog_data = os.environ.get("ProgramData") or r"C:\ProgramData"
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        cands.extend([
+            os.path.join(prog_data, "miniconda3", "Scripts", "conda.exe"),
+            os.path.join(prog_data, "anaconda3", "Scripts", "conda.exe"),
+            os.path.join(home_dir, "miniconda3", "Scripts", "conda.exe"),
+            os.path.join(home_dir, "anaconda3", "Scripts", "conda.exe"),
+        ])
+        if local_app:
+            cands.extend([
+                os.path.join(local_app, "miniconda3", "Scripts", "conda.exe"),
+                os.path.join(local_app, "anaconda3", "Scripts", "conda.exe"),
+            ])
+    else:
+        cands.extend([
+            "/opt/miniconda3/bin/conda",
+            "/root/miniconda3/bin/conda",
+            "/opt/conda/bin/conda",
+            os.path.join(home_dir, "miniconda3", "bin", "conda"),
+            os.path.join(home_dir, "anaconda3", "bin", "conda"),
+        ])
+    for cp in cands:
+        if cp and os.path.isfile(cp) and (is_win or os.access(cp, os.X_OK)):
+            return cp
+    return ""
+
+def _collect_python_candidates(req_py_ver, is_win, conda_bin=""):
+    raw_cands = []
+    maj_min = ".".join(req_py_ver.split(".")[:2]) if req_py_ver else ""
+    if maj_min:
+        for nm in (f"python{maj_min}", f"python{req_py_ver}"):
+            wp = shutil.which(nm)
+            if wp:
+                raw_cands.append(wp)
+    if conda_bin:
+        c_dir = os.path.dirname(os.path.abspath(conda_bin))
+        c_root = os.path.dirname(c_dir)
+        if os.path.basename(c_root).lower() == "library":
+            c_root = os.path.dirname(c_root)
+        if is_win:
+            raw_cands.extend(glob.glob(os.path.join(c_root, "envs", "*", "python.exe")))
+            raw_cands.append(os.path.join(c_root, "python.exe"))
+        else:
+            raw_cands.extend(glob.glob(os.path.join(c_root, "envs", "*", "bin", "python")))
+            raw_cands.append(os.path.join(c_root, "bin", "python"))
+    home_dir = os.path.expanduser("~")
+    if is_win:
+        prog_data = os.environ.get("ProgramData") or r"C:\ProgramData"
+        prog_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        sys_drive = os.environ.get("SystemDrive") or "C:"
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        win_pats = [
+            os.path.join(prog_data, "miniconda3", "envs", "*", "python.exe"),
+            os.path.join(prog_data, "anaconda3", "envs", "*", "python.exe"),
+            os.path.join(home_dir, "miniconda3", "envs", "*", "python.exe"),
+            os.path.join(home_dir, "anaconda3", "envs", "*", "python.exe"),
+            sys_drive + r"\Python*\python.exe",
+            os.path.join(prog_files, "Python*", "python.exe"),
+            os.path.join(prog_data, "miniconda3", "python.exe"),
+            os.path.join(prog_data, "anaconda3", "python.exe"),
+            os.path.join(home_dir, "miniconda3", "python.exe"),
+        ]
+        if local_app:
+            win_pats.extend([
+                os.path.join(local_app, "miniconda3", "envs", "*", "python.exe"),
+                os.path.join(local_app, "Programs", "Python", "Python*", "python.exe"),
+                os.path.join(local_app, "miniconda3", "python.exe"),
+            ])
+        for u_dir in glob.glob(os.path.join(sys_drive + "\\", "Users", "*")):
+            if os.path.basename(u_dir).lower() in ("all users", "default", "default user", "public"):
+                continue
+            win_pats.extend([
+                os.path.join(u_dir, "miniconda3", "envs", "*", "python.exe"),
+                os.path.join(u_dir, "AppData", "Local", "miniconda3", "envs", "*", "python.exe"),
+                os.path.join(u_dir, "AppData", "Local", "Programs", "Python", "Python*", "python.exe"),
+                os.path.join(u_dir, "miniconda3", "python.exe"),
+            ])
+        for pat in win_pats:
+            raw_cands.extend(glob.glob(pat))
+    else:
+        lin_pats = [
+            "/opt/miniconda3/envs/*/bin/python",
+            "/root/miniconda3/envs/*/bin/python",
+            "/opt/conda/envs/*/bin/python",
+            os.path.join(home_dir, "miniconda3/envs/*/bin/python"),
+            os.path.join(home_dir, "anaconda3/envs/*/bin/python"),
+            "/home/*/miniconda3/envs/*/bin/python",
+            "/opt/python/*/bin/python3",
+            "/opt/python/*/bin/python",
+            "/opt/miniconda3/bin/python",
+            "/root/miniconda3/bin/python",
+            "/opt/conda/bin/python",
+            os.path.join(home_dir, "miniconda3/bin/python"),
+            "/home/crawler-platform-master/runtime/python/bin/python3",
+        ]
+        if maj_min:
+            lin_pats.insert(0, f"/usr/bin/python{maj_min}")
+            lin_pats.insert(1, f"/usr/local/bin/python{maj_min}")
+        for pat in lin_pats:
+            raw_cands.extend(glob.glob(pat))
+    if sys.executable:
+        raw_cands.append(sys.executable)
+    for nm in ("python3", "python"):
+        wp = shutil.which(nm)
+        if wp:
+            raw_cands.append(wp)
+    seen = set()
+    ordered = []
+    for c in raw_cands:
+        if not c or not os.path.isfile(c):
+            continue
+        if is_win and "windowsapps" in c.lower():
+            continue
+        if not is_win and not os.access(c, os.X_OK):
+            continue
+        if c.endswith("-config"):
+            continue
+        nc = os.path.normcase(os.path.normpath(c))
+        if nc not in seen:
+            seen.add(nc)
+            ordered.append(os.path.normpath(c))
+    return ordered
+
+def _resolve_venv_python_bin(venv_dir, is_win):
+    cands = (
+        [os.path.join(venv_dir, "Scripts", "python.exe"), os.path.join(venv_dir, "python.exe")]
+        if is_win
+        else [os.path.join(venv_dir, "bin", "python"), os.path.join(venv_dir, "bin", "python3")]
+    )
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return ""
+
+def _venv_has_pip(py_exe, no_win=0):
+    try:
+        r = subprocess.run(
+            [py_exe, "-m", "pip", "--version"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, creationflags=no_win,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
 def create_managed_venv(payload):
     envs_dir = str((payload or {}).get("envs_dir") or "").strip()
     profile_id = str((payload or {}).get("profile_id") or "").strip()
     req_py_ver = str((payload or {}).get("python_version") or "3.11").strip()
     packages = [str(p).strip() for p in ((payload or {}).get("packages") or []) if str(p).strip()]
+    require_pip = bool(packages or (payload or {}).get("require_pip"))
+    strict_py = bool((payload or {}).get("strict_python_version"))
+    allow_conda = bool((payload or {}).get("allow_conda_create"))
     if not envs_dir or not profile_id or any(c in profile_id for c in ("/", "\\", "..")) or ".." in envs_dir.replace("\\", "/").split("/"):
         return {"created": False, "reason": "INVALID_ENV_PARAMS"}
     norm_envs = os.path.normpath(os.path.abspath(envs_dir))
@@ -653,10 +819,11 @@ def create_managed_venv(payload):
     venv_dir = os.path.join(norm_envs, profile_id)
     is_win = os.name == "nt"
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_win else 0
-    venv_py = os.path.join(venv_dir, "Scripts" if is_win else "bin", "python.exe" if is_win else "python")
+    req_maj_min = ".".join(req_py_ver.split(".")[:2]) if req_py_ver else ""
     try:
         os.makedirs(norm_envs, exist_ok=True)
-        if not os.path.isfile(venv_py):
+        venv_py = _resolve_venv_python_bin(venv_dir, is_win)
+        if not venv_py:
             uv_bin = shutil.which("uv")
             created_ok = False
             if uv_bin:
@@ -664,39 +831,89 @@ def create_managed_venv(payload):
                 if req_py_ver:
                     uv_cmd.extend(["--python", req_py_ver])
                 r_uv = subprocess.run(uv_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=no_win)
-                created_ok = (r_uv.returncode == 0 and os.path.isfile(venv_py))
+                cand_vpy = _resolve_venv_python_bin(venv_dir, is_win)
+                if r_uv.returncode == 0 and cand_vpy:
+                    if not req_maj_min or _probe_py_maj_min(cand_vpy, no_win) == req_maj_min:
+                        created_ok = True
+                    else:
+                        shutil.rmtree(venv_dir, ignore_errors=True)
             if not created_ok:
-                base_cands = []
-                if req_py_ver:
-                    maj_min = ".".join(req_py_ver.split(".")[:2])
-                    for nm in (f"python{maj_min}", f"python{req_py_ver}"):
-                        wp = shutil.which(nm)
-                        if wp and "WindowsApps" not in wp and wp not in base_cands:
-                            base_cands.append(wp)
-                for extra_py in (
-                    "/home/crawler-platform-master/runtime/python/bin/python3",
-                    "/root/miniconda3/bin/python",
-                    "/opt/miniconda3/bin/python",
-                    sys.executable,
-                ):
-                    if extra_py and os.path.isfile(extra_py) and extra_py not in base_cands:
-                        base_cands.append(extra_py)
-                for nm in ("python3", "python"):
-                    wp = shutil.which(nm)
-                    if wp and "WindowsApps" not in wp and wp not in base_cands:
-                        base_cands.append(wp)
-                for cand in base_cands:
-                    if os.path.isdir(venv_dir) and not os.path.isfile(venv_py):
+                conda_bin = _find_conda_executable(is_win)
+                all_cands = _collect_python_candidates(req_py_ver, is_win, conda_bin=conda_bin)
+                matching_cands = []
+                fallback_cands = []
+                avail_vers = set()
+                for cand in all_cands:
+                    cm = _probe_py_maj_min(cand, no_win)
+                    if cm:
+                        avail_vers.add(cm)
+                    if req_maj_min and cm == req_maj_min:
+                        matching_cands.append(cand)
+                    else:
+                        fallback_cands.append(cand)
+                for cand in matching_cands:
+                    if os.path.isdir(venv_dir) and not _resolve_venv_python_bin(venv_dir, is_win):
                         shutil.rmtree(venv_dir, ignore_errors=True)
                     r_v = subprocess.run([cand, "-m", "venv", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=no_win)
-                    if r_v.returncode == 0 and os.path.isfile(venv_py):
+                    if r_v.returncode == 0 and _resolve_venv_python_bin(venv_dir, is_win):
                         created_ok = True
                         break
                     shutil.rmtree(venv_dir, ignore_errors=True)
-                if not created_ok and base_cands:
-                    subprocess.run([base_cands[0], "-m", "venv", "--without-pip", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
-        if not os.path.isfile(venv_py):
+                if not created_ok and req_maj_min and conda_bin and (allow_conda or strict_py or packages):
+                    if os.path.isdir(venv_dir):
+                        shutil.rmtree(venv_dir, ignore_errors=True)
+                    r_cc = subprocess.run(
+                        [conda_bin, "create", "-y", "-p", venv_dir, f"python={req_py_ver}", "pip"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240, creationflags=no_win,
+                    )
+                    if r_cc.returncode == 0 and _resolve_venv_python_bin(venv_dir, is_win):
+                        created_ok = True
+                    else:
+                        shutil.rmtree(venv_dir, ignore_errors=True)
+                if not created_ok:
+                    if strict_py and req_maj_min and not matching_cands:
+                        avail_txt = ", ".join(sorted(avail_vers)) if avail_vers else "none"
+                        return {
+                            "created": False,
+                            "reason": "PYTHON_VERSION_UNAVAILABLE",
+                            "error": f"PYTHON_VERSION_UNAVAILABLE: requested {req_py_ver}, available {avail_txt}",
+                            "venv_dir": venv_dir,
+                        }
+                    for cand in fallback_cands:
+                        if os.path.isdir(venv_dir) and not _resolve_venv_python_bin(venv_dir, is_win):
+                            shutil.rmtree(venv_dir, ignore_errors=True)
+                        r_v = subprocess.run([cand, "-m", "venv", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, creationflags=no_win)
+                        if r_v.returncode == 0 and _resolve_venv_python_bin(venv_dir, is_win):
+                            created_ok = True
+                            break
+                        shutil.rmtree(venv_dir, ignore_errors=True)
+                ordered_wo = matching_cands + ([] if (strict_py and req_maj_min) else fallback_cands)
+                if not created_ok and ordered_wo:
+                    subprocess.run([ordered_wo[0], "-m", "venv", "--without-pip", venv_dir], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
+                    cand_vpy = _resolve_venv_python_bin(venv_dir, is_win)
+                    if cand_vpy:
+                        subprocess.run([cand_vpy, "-m", "ensurepip", "--upgrade"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
+                        if require_pip and not _venv_has_pip(cand_vpy, no_win):
+                            shutil.rmtree(venv_dir, ignore_errors=True)
+                            return {
+                                "created": False,
+                                "reason": "VENV_PIP_UNAVAILABLE",
+                                "error": "VENV_PIP_UNAVAILABLE: venv created without pip and ensurepip failed",
+                                "venv_dir": venv_dir,
+                            }
+        venv_py = _resolve_venv_python_bin(venv_dir, is_win)
+        if not venv_py:
             return {"created": False, "reason": "VENV_CREATION_FAILED", "venv_dir": venv_dir}
+        if require_pip and not _venv_has_pip(venv_py, no_win):
+            subprocess.run([venv_py, "-m", "ensurepip", "--upgrade"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=no_win)
+            if not _venv_has_pip(venv_py, no_win):
+                shutil.rmtree(venv_dir, ignore_errors=True)
+                return {
+                    "created": False,
+                    "reason": "VENV_PIP_UNAVAILABLE",
+                    "error": "VENV_PIP_UNAVAILABLE: pip is missing from virtual environment",
+                    "venv_dir": venv_dir,
+                }
         try:
             parent_root = os.path.dirname(norm_envs)
             for sdk_cand in (os.path.join(parent_root, "sdk"), "/app/sdk", "/data/sdk"):
@@ -718,10 +935,28 @@ def create_managed_venv(payload):
             pip_cmd = [venv_py, "-m", "pip", "install", "--no-cache-dir"]
             if pypi_index:
                 pip_cmd.extend(["-i", pypi_index])
+                if pypi_index.lower().startswith("http://"):
+                    from urllib.parse import urlparse as _up_pip
+                    _h_pip = (_up_pip(pypi_index).hostname or "").strip()
+                    if _h_pip:
+                        pip_cmd.extend(["--trusted-host", _h_pip])
             pip_cmd.extend(packages)
-            subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=no_win)
+            pip_env = dict(os.environ)
+            pip_env.setdefault("PYTHONUTF8", "1")
+            pip_env.setdefault("PYTHONIOENCODING", "utf-8")
+            r_pip = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, env=pip_env, creationflags=no_win)
+            if r_pip.returncode != 0:
+                pip_err = ((r_pip.stderr or "") + "\n" + (r_pip.stdout or "")).strip()[-1000:]
+                return {
+                    "created": False,
+                    "reason": "PIP_INSTALL_FAILED",
+                    "exit_code": int(r_pip.returncode),
+                    "error": pip_err or f"pip install exited with code {r_pip.returncode}",
+                    "venv_dir": venv_dir,
+                }
         v_out = subprocess.run([venv_py, "-c", PY_PROBE_SNIPPET], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=no_win)
-        meta = json.loads(v_out.stdout.strip()) if v_out.returncode == 0 and v_out.stdout.strip() else {}
+        v_lines = [ln for ln in (v_out.stdout or "").strip().splitlines() if ln.strip()]
+        meta = json.loads(v_lines[-1]) if v_out.returncode == 0 and v_lines else {}
         return {
             "created": True,
             "venv_dir": venv_dir,

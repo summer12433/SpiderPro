@@ -186,10 +186,12 @@ func (p *pipeServer) Accept(ctx context.Context) (transportConn, CallerIdentity,
 		// A client already arrived before the connect completed.
 	case errors.Is(err, errorIoPending):
 		if waitErr := p.waitForConnect(ctx, handle, connectEv, &ov); waitErr != nil {
+			_ = windows.DisconnectNamedPipe(handle)
 			p.releaseSlot(slot)
 			return nil, CallerIdentity{}, waitErr
 		}
 	default:
+		_ = windows.DisconnectNamedPipe(handle)
 		p.releaseSlot(slot)
 		return nil, CallerIdentity{}, fmt.Errorf("RUNNER_CONNECT_FAILED: %w", err)
 	}

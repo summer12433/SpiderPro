@@ -78,11 +78,18 @@ func pruneDigestDir(dir string, referenced map[string]bool, keep int, minAge tim
 // strictly preserving every version referenced in versionsFile, any version
 // newer than minAge, and at least the newest keepPerProject versions.
 func PruneUnusedProjectVersions(projectRoot, versionsFile string, keepPerProject int, minAge time.Duration, now time.Time) (int, error) {
+	if keepPerProject < 1 {
+		keepPerProject = defaultProjectKeepPerProject
+	}
+	return pruneUnusedProjectVersions(projectRoot, versionsFile, keepPerProject, minAge, now)
+}
+
+func pruneUnusedProjectVersions(projectRoot, versionsFile string, keepPerProject int, minAge time.Duration, now time.Time) (int, error) {
 	if err := privateRunRoot(projectRoot); err != nil {
 		return 0, err
 	}
-	if keepPerProject < 1 {
-		keepPerProject = defaultProjectKeepPerProject
+	if keepPerProject < 0 {
+		keepPerProject = 0
 	}
 	if minAge < 0 {
 		minAge = defaultProjectMinAge

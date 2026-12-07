@@ -47,7 +47,7 @@ func (s *FileStore) FinalReceipts(ctx context.Context, worker string) ([]Ack, er
 	}
 	ids := make([]string, 0, len(s.records))
 	for id, r := range s.records {
-		if r.State == stateFinal && r.Ack.WorkerID == worker {
+		if r.State == stateFinal && !r.Confirmed && r.Ack.WorkerID == worker {
 			ids = append(ids, id)
 		}
 	}
@@ -57,6 +57,22 @@ func (s *FileStore) FinalReceipts(ctx context.Context, worker string) ([]Ack, er
 		acks = append(acks, s.records[id].Ack)
 	}
 	return acks, nil
+}
+
+// MarkConfirmed persists that Master has durably committed a FINAL receipt so
+// reconnect sweeps do not repeatedly replay already-confirmed entries.
+func (s *FileStore) MarkConfirmed(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(ctx); err != nil {
+		return err
+	}
+	rec, ok := s.records[id]
+	if !ok || rec.State != stateFinal || rec.Confirmed {
+		return nil
+	}
+	rec.Confirmed = true
+	return s.commit(id, rec)
 }
 
 func OpenFileStore(path string) (*FileStore, error) {
@@ -178,6 +194,7 @@ type controlEvictCandidate struct {
 	id        string
 	updatedAt time.Time
 	sameDisp  bool
+	confirmed bool
 }
 
 func evictableFinalControls(records map[string]LedgerRecord, excludeID, excludeDispatchID string) []controlEvictCandidate {
@@ -190,11 +207,15 @@ func evictableFinalControls(records map[string]LedgerRecord, excludeID, excludeD
 			id:        k,
 			updatedAt: r.UpdatedAt,
 			sameDisp:  excludeDispatchID != "" && r.Ack.DispatchID == excludeDispatchID,
+			confirmed: r.Confirmed,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].sameDisp != out[j].sameDisp {
 			return !out[i].sameDisp
+		}
+		if out[i].confirmed != out[j].confirmed {
+			return out[i].confirmed
 		}
 		if !out[i].updatedAt.Equal(out[j].updatedAt) {
 			return out[i].updatedAt.Before(out[j].updatedAt)
@@ -287,7 +308,7 @@ func validRecord(id string, record LedgerRecord) bool {
 		return false
 	}
 	if record.State == statePending {
-		return a.Status == StatusPending && a.Code == "" && a.LeaseExpiresAt.IsZero()
+		return !record.Confirmed && a.Status == StatusPending && a.Code == "" && a.LeaseExpiresAt.IsZero()
 	}
 	if record.State != stateFinal {
 		return false
@@ -363,5 +384,19 @@ func (s *MemoryStore) PutFinal(ctx context.Context, id string, r LedgerRecord) e
 		return err
 	}
 	s.records[id] = r
+	return nil
+}
+func (s *MemoryStore) MarkConfirmed(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rec, ok := s.records[id]
+	if !ok || rec.State != stateFinal || rec.Confirmed {
+		return nil
+	}
+	rec.Confirmed = true
+	s.records[id] = rec
 	return nil
 }

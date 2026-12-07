@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -176,7 +177,9 @@ func NewProjectPreparer(root, runRoot string, versions map[string]string) (TaskP
 		args := append([]string(nil), task.Entrypoint.Argv...)
 		args[1] = filepath.Join(workspace, relScript)
 		var doc map[string]any
-		if json.Unmarshal(m.GetTaskOffer().TaskJson, &doc) != nil {
+		dec := json.NewDecoder(bytes.NewReader(m.GetTaskOffer().TaskJson))
+		dec.UseNumber()
+		if dec.Decode(&doc) != nil || doc == nil {
 			return nil, errors.New("WORKER_PROJECT_TASK_INVALID")
 		}
 		doc["entrypoint"] = map[string]any{"mode": "argv", "argv": args, "workdir": cwd}

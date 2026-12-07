@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 DEFAULT_CONTAINER = "crawler-platform-infra-postgres-1"
 DEFAULT_DB_USER = "crawler_admin"
@@ -90,23 +91,37 @@ def export_aged_stream_records(
         JOIN crawler.runs r ON r.run_id = s.run_id
         WHERE r.created_at < clock_timestamp() - make_interval(days => {int(older_than_days)})
         ORDER BY r.created_at ASC, s.run_id, s.stream, s.seq"""
-    proc = subprocess.Popen(
-        ["docker", "exec", "-i", container, "psql", "-U", db_user, "-d", db_name, "-At", "-q", "-c", sql],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    lines_written = 0
-    assert proc.stdout is not None
-    with gzip.open(out_file, "wb", compresslevel=6) as gz:
-        for raw_line in proc.stdout:
-            if raw_line.strip():
-                gz.write(raw_line)
-                lines_written += 1
-    stderr_bytes = proc.stderr.read() if proc.stderr else b""
-    rc = proc.wait(timeout=600)
-    if rc != 0:
-        out_file.unlink(missing_ok=True)
-        raise RuntimeError(f"EXPORT_FAILED:{rc}:{stderr_bytes.decode('utf-8', 'replace')[:240]}")
+    with tempfile.TemporaryFile() as stderr_tmp:
+        proc = subprocess.Popen(
+            ["docker", "exec", container, "psql", "-U", db_user, "-d", db_name, "-At", "-q", "-c", sql],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr_tmp,
+        )
+        lines_written = 0
+        try:
+            assert proc.stdout is not None
+            with gzip.open(out_file, "wb", compresslevel=6) as gz:
+                for raw_line in proc.stdout:
+                    if raw_line.strip():
+                        gz.write(raw_line)
+                        lines_written += 1
+            proc.stdout.close()
+            rc = proc.wait(timeout=600)
+            if rc != 0:
+                stderr_tmp.seek(0)
+                stderr_bytes = stderr_tmp.read(4096)
+                out_file.unlink(missing_ok=True)
+                raise RuntimeError(f"EXPORT_FAILED:{rc}:{stderr_bytes.decode('utf-8', 'replace')[:240]}")
+        except BaseException:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+            except Exception:
+                pass
+            out_file.unlink(missing_ok=True)
+            raise
     os.chmod(out_file, 0o600)
     h = hashlib.sha256()
     with out_file.open("rb") as f:

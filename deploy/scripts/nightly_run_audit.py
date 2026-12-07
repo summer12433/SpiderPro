@@ -23,45 +23,88 @@ import socket
 import ssl
 import subprocess
 import sys
+from urllib.parse import urlsplit
 import urllib.request
 
 DEFAULT_BASE_URL = "https://127.0.0.1:18446"
+DEFAULT_MGMT_PORT = 18445
 DEFAULT_SNI_HOST = "manage.crawler.internal"
 DEFAULT_PG_CONTAINER = "crawler-platform-infra-postgres-1"
 DEFAULT_DB_USER = "crawler_admin"
 DEFAULT_DB_NAME = "crawler_platform"
 
 
-def build_opener(*, insecure: bool = True) -> urllib.request.OpenerDirector:
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-        os.environ.pop(k, None)
-    ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPSHandler(context=ctx),
-    )
-
-
-def fetch_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, token: str = "") -> dict:
-    headers = {"Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-        if token.startswith("tpsess_"):
-            headers["X-SpiderPro-Session"] = token
-    base = base_url.rstrip("/")
-    if base.startswith("https://127.0.0.1:"):
-        port = int(base.rsplit(":", 1)[1])
+def _build_ssl_context(*, insecure: bool = True, ca_cert: Path | None = None) -> ssl.SSLContext:
+    if insecure:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        ctx.set_alpn_protocols(["http/1.1"])
-        raw_sock = socket.create_connection(("127.0.0.1", port), timeout=15)
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=DEFAULT_SNI_HOST)
-        conn = http.client.HTTPSConnection(DEFAULT_SNI_HOST, port=port, timeout=20, context=ctx)
+    else:
+        ctx = ssl.create_default_context(cafile=str(ca_cert) if ca_cert else None)
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
+
+
+def build_opener(
+    *,
+    insecure: bool = True,
+    ca_cert: Path | None = None,
+    sni_host: str = "",
+) -> urllib.request.OpenerDirector:
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        os.environ.pop(k, None)
+    ctx = _build_ssl_context(insecure=insecure, ca_cert=ca_cert)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+    opener._spiderpro_ssl_context = ctx  # type: ignore[attr-defined]
+    opener._spiderpro_sni_host = (sni_host or "").strip()  # type: ignore[attr-defined]
+    return opener
+
+
+def _resolve_sni_target(base_url: str, sni_host: str = "") -> tuple[str, int, str] | None:
+    parsed = urlsplit(base_url.rstrip("/"))
+    if parsed.scheme != "https":
+        return None
+    connect_host = parsed.hostname or "127.0.0.1"
+    connect_port = parsed.port or 443
+    explicit = (sni_host or "").strip()
+    if explicit:
+        return connect_host, connect_port, explicit
+    if connect_host in ("127.0.0.1", "::1", "localhost") and parsed.port == DEFAULT_MGMT_PORT:
+        return connect_host, connect_port, DEFAULT_SNI_HOST
+    return None
+
+
+def _request_json(
+    opener: urllib.request.OpenerDirector,
+    method: str,
+    base_url: str,
+    path: str,
+    headers: dict[str, str],
+    body: bytes | None = None,
+    *,
+    sni_host: str = "",
+) -> dict:
+    base = base_url.rstrip("/")
+    effective_sni = (sni_host or getattr(opener, "_spiderpro_sni_host", "")).strip()
+    sni_target = _resolve_sni_target(base, effective_sni)
+    if sni_target is not None:
+        connect_host, connect_port, target_sni = sni_target
+        ctx = getattr(opener, "_spiderpro_ssl_context", None) or _build_ssl_context(insecure=True)
+        raw_sock = socket.create_connection((connect_host, connect_port), timeout=15)
+        try:
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=target_sni)
+        except Exception:
+            raw_sock.close()
+            raise
+        conn = http.client.HTTPSConnection(target_sni, port=connect_port, timeout=20, context=ctx)
         conn.sock = tls_sock
         try:
-            headers["Host"] = DEFAULT_SNI_HOST
-            conn.request("GET", path, headers=headers)
+            req_hdrs = dict(headers)
+            req_hdrs["Host"] = target_sni
+            conn.request(method, path, body=body, headers=req_hdrs)
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", "replace")
             if resp.status < 200 or resp.status >= 300:
@@ -69,42 +112,43 @@ def fetch_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, 
             return json.loads(raw)
         finally:
             conn.close()
-    req = urllib.request.Request(base + path, headers=headers, method="GET")
+    req = urllib.request.Request(base + path, data=body, headers=headers, method=method)
     with opener.open(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def post_json(opener: urllib.request.OpenerDirector, base_url: str, path: str, payload: dict, token: str = "") -> dict:
+def fetch_json(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    path: str,
+    token: str = "",
+    *,
+    sni_host: str = "",
+) -> dict:
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        if token.startswith("tpsess_"):
+            headers["X-SpiderPro-Session"] = token
+    return _request_json(opener, "GET", base_url, path, headers, sni_host=sni_host)
+
+
+def post_json(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    path: str,
+    payload: dict,
+    token: str = "",
+    *,
+    sni_host: str = "",
+) -> dict:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
         if token.startswith("tpsess_"):
             headers["X-SpiderPro-Session"] = token
-    base = base_url.rstrip("/")
-    if base.startswith("https://127.0.0.1:"):
-        port = int(base.rsplit(":", 1)[1])
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.set_alpn_protocols(["http/1.1"])
-        raw_sock = socket.create_connection(("127.0.0.1", port), timeout=15)
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=DEFAULT_SNI_HOST)
-        conn = http.client.HTTPSConnection(DEFAULT_SNI_HOST, port=port, timeout=20, context=ctx)
-        conn.sock = tls_sock
-        try:
-            headers["Host"] = DEFAULT_SNI_HOST
-            conn.request("POST", path, body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8", "replace")
-            if resp.status < 200 or resp.status >= 300:
-                raise RuntimeError(f"HTTP_{resp.status}:{path}")
-            return json.loads(raw)
-        finally:
-            conn.close()
-    req = urllib.request.Request(base + path, data=body, headers=headers, method="POST")
-    with opener.open(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return _request_json(opener, "POST", base_url, path, headers, body=body, sni_host=sni_host)
 
 
 def login_session(opener: urllib.request.OpenerDirector, base_url: str, username: str, password: str) -> str:
@@ -357,10 +401,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--password-env", default="SPIDERPRO_AUDIT_PASSWORD")
     ap.add_argument("--format", choices=("json", "text"), default="json")
     ap.add_argument("--strict-tls", action="store_true")
+    ap.add_argument("--ca-cert", type=Path, default=None, help="Optional PEM CA certificate path for --strict-tls")
+    ap.add_argument("--sni-host", default="", help="Optional TLS SNI/Host override (defaults to manage.crawler.internal only on loopback :18445)")
     ap.add_argument("--notify-wecom", action="store_true")
     ap.add_argument("--only-on-issue", action="store_true", help="With --notify-wecom, only send if status != READY")
+    ap.add_argument("--container", default=os.environ.get("SPIDERPRO_PG_CONTAINER", DEFAULT_PG_CONTAINER))
+    ap.add_argument("--db-user", default=os.environ.get("SPIDERPRO_PG_USER", DEFAULT_DB_USER))
+    ap.add_argument("--db-name", default=os.environ.get("SPIDERPRO_PG_DB", DEFAULT_DB_NAME))
     args = ap.parse_args(argv)
-    opener = build_opener(insecure=not args.strict_tls)
+    opener = build_opener(insecure=not args.strict_tls, ca_cert=args.ca_cert, sni_host=args.sni_host)
     ephemeral_tok = ""
     try:
         tok = args.token.strip()
@@ -383,7 +432,12 @@ def main(argv: list[str] | None = None) -> int:
             alerts_payload=alerts,
         )
         if args.notify_wecom and (not args.only_on_issue or rep["status"] != "READY"):
-            rep["wecom_digest"] = send_wecom_digest(rep)
+            rep["wecom_digest"] = send_wecom_digest(
+                rep,
+                container=args.container,
+                db_user=args.db_user,
+                db_name=args.db_name,
+            )
         if args.format == "text":
             print(format_text_report(rep))
         else:

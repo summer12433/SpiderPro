@@ -4398,3 +4398,143 @@ test("P2 v1.0.30: data-admin gating, async race guards, #/metrics hash sync, Cmd
 
   h.run("resetWorkspaceSessionState();");
 });
+
+
+test("P0 v1.0.31: cross-session secret scrub, Pro IDE focus-mode cleanup & concurrent edit snapshot, and RBAC hash guard", async () => {
+  const posted = [];
+  let deferredSave = null;
+  const h = setupRealBrowserHarness((url, opts = {}) => {
+    const method = (opts.method || "GET").toUpperCase();
+    if (method === "POST") {
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      posted.push({ url, body });
+      if (url.includes("/versions/from-edits")) {
+        return new Promise((resolve) => { deferredSave = resolve; });
+      }
+      return { ok: true };
+    }
+    return { workflows: [], runs: [], workers: [], projects: [], templates: [], schedules: [] };
+  }, { hash: "#/users" });
+
+  // 1. Cross-session secret scrub clears join bundle & raw webhook token on resetWorkspaceSessionState
+  h.run(`
+    role = "operator"; tpRole = "admin";
+    tpLastIssuedNodeBundle = { worker_id: "worker-01", join_token: "secret-tok", bundle_b64: "QQ==" };
+    tpCurrentRawHookToken = "raw-wh-secret";
+    tpCurrentWebhookWfId = "wf-secret";
+    tpUpdateRepoDirty = true;
+    tpLastNodeCheckTargetWorkerId = "worker-01";
+    $("tp-an-result-box").hidden = false;
+    $("tp-wh-url").value = "https://x/hook/secret";
+    resetWorkspaceSessionState();
+  `);
+  assert.equal(h.run("tpLastIssuedNodeBundle"), null, "tpLastIssuedNodeBundle must be cleared on session reset");
+  assert.equal(h.run("tpCurrentRawHookToken"), "", "tpCurrentRawHookToken must be cleared on session reset");
+  assert.equal(h.run("tpCurrentWebhookWfId"), "", "tpCurrentWebhookWfId must be cleared on session reset");
+  assert.equal(h.run("tpUpdateRepoDirty"), false, "tpUpdateRepoDirty must be reset on session reset");
+  assert.equal(h.run("tpLastNodeCheckTargetWorkerId"), null, "tpLastNodeCheckTargetWorkerId must be reset");
+  assert.equal(h.nodes.get("tp-an-result-box").hidden, true, "node result box must be hidden on session reset");
+
+  // Non-admin / readonly user must NOT see admin-only node "部署命令" enabled or reuse admin bundle
+  h.run(`
+    role = "viewer"; tpRole = "readonly";
+    cache.workersOverview = [{ worker_id: "worker-01", online: true, status: "ACTIVE", os: "linux", telemetry: {} }];
+    renderTpDistributionNodes();
+    updatePermissions();
+  `);
+  const cmdBtns = childrenByLabel(h.nodes.get("tp-dist-node-cards"), "部署命令");
+  assert.ok(cmdBtns.length >= 1 && cmdBtns[0].disabled === true, "node 部署命令 button must be disabled for readonly/non-admin");
+  assert.equal(h.nodes.get("tp-user-modal-submit").disabled, true, "#tp-user-modal-submit must be disabled for readonly");
+  assert.equal(h.nodes.get("tp-ai-send-btn").disabled, true, "#tp-ai-send-btn must be disabled for readonly");
+
+  // 2. Pro IDE focus mode closes cleanly when navigating away via showPage()
+  h.run(`
+    role = "operator"; tpRole = "admin"; currentAllowedPaths = ["*"];
+    setTpProIdeOpen(true);
+    showPage("tasks");
+  `);
+  assert.equal(String(h.nodes.get("app-shell").className || "").includes("sp-ide-focus-mode"), false, "sp-ide-focus-mode must be removed on showPage");
+  assert.equal(h.nodes.get("tp-pide-overlay") ? h.nodes.get("tp-pide-overlay").hidden : true, true, "leaving Projects via showPage must hide Pro IDE");
+
+  // 3. Pro IDE save snapshot preserves edits made while POST /versions/from-edits is in flight
+  h.run(`
+    role = "operator"; tpRole = "admin"; currentAllowedPaths = ["*"]; updatePermissions();
+    tpProIdeState.projectId = "demo-proj";
+    tpProIdeState.versionSha = "a".repeat(64);
+    tpProIdeState.activePath = "main.py";
+    tpProIdeState.files = new Map([["main.py", "print(1)"]]);
+    tpProIdeState.basePaths = new Set(["main.py"]);
+    tpProIdeState.dirtyPaths = new Set(["main.py"]);
+    tpProIdeState.deletedPaths = new Set();
+    setTpProIdeOpen(true);
+    if ($("tp-pide-code")) $("tp-pide-code").value = "print(1)";
+  `);
+  const saveProm = h.nodes.get("tp-pide-save-pub-btn").click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(typeof deferredSave, "function", "from-edits POST must be in flight");
+  // Edit file while save is in flight
+  h.run('tpProIdeState.files.set("main.py", "print(2)"); if ($("tp-pide-code")) $("tp-pide-code").value = "print(2)"; tpProIdeState.dirtyPaths.add("main.py");');
+  deferredSave({ new_archive_sha256: "b".repeat(64), deployed_workers: 1 });
+  await saveProm;
+  assert.equal(h.run('tpProIdeState.dirtyPaths.has("main.py")'), true, "edits made during in-flight save must remain dirty");
+
+  // 4. restorePageFromUrlHash enforces allowed_paths
+  h.run(`
+    role = "viewer"; tpRole = "readonly";
+    currentAllowedPaths = ["/tasks"];
+    window.location.hash = "#/users";
+    restorePageFromUrlHash();
+  `);
+  assert.notEqual(h.run("currentPage"), "access", "disallowed #/users hash must redirect to allowed page");
+  assert.equal(h.run("currentPage"), "tasks", "disallowed hash must fall back to first permitted page");
+  h.run("resetWorkspaceSessionState();");
+});
+
+
+test("P1/P2 v1.0.31: 401 stops polling timers, Alerts clamping, task bulk selection prune, and CSS dark-mode rules", async () => {
+  const posted = [];
+  const h = setupRealBrowserHarness((url, opts = {}) => {
+    const method = (opts.method || "GET").toUpperCase();
+    if (method === "POST") {
+      posted.push({ url, body: opts.body ? JSON.parse(opts.body) : {} });
+      return { ok: true };
+    }
+    return { workers: [], tasks: [] };
+  });
+
+  // 1. isMetricsOrDashboardViewActive requires role
+  h.run('role = ""; currentPage = "dashboard"; tpActiveDashTab = "perf";');
+  assert.equal(h.run("isMetricsOrDashboardViewActive()"), false, "must return false when unauthenticated");
+
+  // 2. Alerts numeric inputs clamp NaN/out-of-range before POST
+  h.run('role = "operator"; tpRole = "admin"; currentAllowedPaths = ["*"]; updatePermissions();');
+  h.nodes.get("tp-alt-health-thresh").value = "999";
+  h.nodes.get("tp-alt-nodechk-hours").value = "0.01";
+  h.nodes.get("tp-alt-rule-cooldown").value = "10";
+  await h.nodes.get("tp-alt-save-policy-btn").click();
+  await new Promise((r) => setTimeout(r, 15));
+  const pol = posted.filter((p) => p.url === "/api/v1/spiderpro/alerts-action").at(-1);
+  assert.equal(pol.body.failure_health_threshold_pct, 100, "threshold must be clamped to [0, 100]");
+  const nchk = posted.filter((p) => p.url === "/api/v1/workers/schedule-check").at(-1);
+  assert.equal(nchk.body.interval_hours, 0.1, "interval_hours must be clamped to [0.1, 168]");
+
+  // 3. Task bulk selection prunes deleted task IDs
+  h.run(`
+    tpSelectedTaskIds.clear();
+    tpSelectedTaskIds.add("t-live");
+    tpSelectedTaskIds.add("t-deleted");
+    tpTasksApiCache = [{ id: "t-live", worker_id: "w1", project_id: "p1", active: true, is_schedule: true, trigger_kind: "CRON", command: "python a.py" }];
+    renderTpTasksFromCache();
+  `);
+  assert.equal(h.run('tpSelectedTaskIds.has("t-deleted")'), false, "deleted task ID must be pruned from tpSelectedTaskIds");
+  assert.equal(h.run('tpSelectedTaskIds.has("t-live")'), true, "existing task ID must stay selected");
+
+  // 4. redesign.css dark-mode workflow contrast & responsive 4/6-col rules exist
+  const css = readFileSync(join(UI, "redesign.css"), "utf8");
+  assert.match(css, /#app-shell:not\(\.light-theme\)\s+\.tp-wfh-run-card/);
+  assert.match(css, /\.tp-wfc-node-card\.tp-wfc-node-done/);
+  assert.match(css, /\.tp-dist-cards-grid\.tp-dist-cols-4/);
+  assert.match(css, /\.tp-dist-cards-grid\.tp-dist-cols-6/);
+
+  h.run("resetWorkspaceSessionState();");
+});

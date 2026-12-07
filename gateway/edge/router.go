@@ -17,6 +17,10 @@ import (
 const maxHelloBytes = 32 << 10
 const idleTimeout = 120 * time.Second
 
+// streamIdleTimeout is a package var so unit tests can verify bidirectional
+// activity extension and idle eviction without waiting 120 seconds.
+var streamIdleTimeout = idleTimeout
+
 var errHelloSelected = errors.New("EDGE_CLIENT_HELLO_SELECTED")
 
 type Router struct {
@@ -177,9 +181,16 @@ func (r *Router) route(ctx context.Context, client net.Conn) {
 		return
 	}
 	_ = upstream.SetWriteDeadline(time.Time{})
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	timeout := streamIdleTimeout
 	results := make(chan error, 2)
 	copyStream := func(dst, src net.Conn) {
-		_, err := io.CopyBuffer(activityConn{Conn: dst}, activityConn{Conn: src}, make([]byte, 32<<10))
+		_, err := io.CopyBuffer(
+			activityConn{Conn: dst, lastActivity: &lastActivity, timeout: timeout},
+			activityConn{Conn: src, lastActivity: &lastActivity, timeout: timeout},
+			make([]byte, 32<<10),
+		)
 		if tcp, ok := dst.(*net.TCPConn); ok {
 			_ = tcp.CloseWrite()
 		}
@@ -206,14 +217,45 @@ func (r *prefixReader) Read(p []byte) (int, error) {
 }
 
 // Bound idle reads and blocked writes without imposing a total lifetime on
-// long-lived active gRPC sessions. No application/TLS record bytes are logged.
-type activityConn struct{ net.Conn }
+// long-lived active gRPC or unidirectional SSE/upload/download streams. No
+// application/TLS record bytes are logged.
+type activityConn struct {
+	net.Conn
+	lastActivity *atomic.Int64
+	timeout      time.Duration
+}
 
 func (c activityConn) Read(p []byte) (int, error) {
-	_ = c.SetReadDeadline(time.Now().Add(idleTimeout))
-	return c.Conn.Read(p)
+	for {
+		last := time.Unix(0, c.lastActivity.Load())
+		remaining := c.timeout - time.Since(last)
+		if remaining <= 0 {
+			remaining = c.timeout
+		}
+		_ = c.SetReadDeadline(time.Now().Add(remaining))
+		n, err := c.Conn.Read(p)
+		if n > 0 {
+			c.lastActivity.Store(time.Now().UnixNano())
+		}
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				if n > 0 {
+					return n, nil
+				}
+				if time.Since(time.Unix(0, c.lastActivity.Load())) < c.timeout {
+					continue
+				}
+			}
+		}
+		return n, err
+	}
 }
 func (c activityConn) Write(p []byte) (int, error) {
-	_ = c.SetWriteDeadline(time.Now().Add(idleTimeout))
-	return c.Conn.Write(p)
+	_ = c.SetWriteDeadline(time.Now().Add(c.timeout))
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.lastActivity.Store(time.Now().UnixNano())
+	}
+	return n, err
 }

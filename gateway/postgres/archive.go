@@ -17,9 +17,10 @@ import (
 
 const archiveWindow = 24 * time.Hour
 
-// RebindArchive never returns an Offer, updates state/leases or ACKs Redis.
-// It only lets the original authenticated Worker recover a terminal RESULT's
-// archive binding. Existing DataBatch handling remains original-attempt scoped.
+// RebindArchive never returns an Offer or mutates task state/leases.
+// It lets the original authenticated Worker recover a terminal RESULT's
+// archive binding and best-effort ACKs any retained resolved delivery handle
+// after commit. Existing DataBatch handling remains original-attempt scoped.
 func (b *Backend) RebindArchive(ctx context.Context, p identity.Principal, request *recovery.RebindRequest) (*recovery.RebindResponse, error) {
 	if request == nil || len(request.ProtoReflect().GetUnknown()) != 0 || proto.Size(request) > 4096 ||
 		!canonicalUUID.MatchString(request.RunId) || !canonicalUUID.MatchString(request.AttemptId) || !canonicalUUID.MatchString(request.DispatchId) ||
@@ -100,6 +101,9 @@ func (b *Backend) RebindArchive(ctx context.Context, p identity.Principal, reque
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, safe(err)
+	}
+	if _, ok := b.source.(DeliveryAcker); ok {
+		_, _ = b.AckResolvedDelivery(ctx, p, request.DispatchId, b.relayResolution())
 	}
 	return &recovery.RebindResponse{Envelope: envelope, TerminalCommitted: &v2.TerminalCommitted{ReportMessageId: *originalMessage, Status: terminalStatus(statusName)}}, nil
 }

@@ -13,11 +13,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 import stat
 import subprocess
 import sys
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 
 DEFAULT_CONTAINER = "crawler-platform-infra-postgres-1"
@@ -55,12 +57,18 @@ def verify_pg_restore_toc(toc_text: str) -> list[str]:
     return missing
 
 
-def rotate_backups(backup_dir: Path, keep_count: int) -> list[str]:
+def _safe_db_prefix(db_name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", (db_name or DEFAULT_DB_NAME).strip()).strip("_")
+    return clean or DEFAULT_DB_NAME
+
+
+def rotate_backups(backup_dir: Path, keep_count: int, *, db_name: str = DEFAULT_DB_NAME) -> list[str]:
     """Keep the newest `keep_count` *.dump backups and prune older dump+sha256 pairs."""
     if keep_count < 1 or not backup_dir.is_dir():
         return []
+    prefix = f"{_safe_db_prefix(db_name)}_"
     dumps = sorted(
-        (p for p in backup_dir.iterdir() if p.is_file() and p.name.startswith("crawler_platform_") and p.name.endswith(".dump")),
+        (p for p in backup_dir.iterdir() if p.is_file() and p.name.startswith(prefix) and p.name.endswith(".dump")),
         key=lambda p: p.name,
         reverse=True,
     )
@@ -131,12 +139,17 @@ def register_checkpoint(
     last_err = ""
     for base in candidates:
         try:
-            if base.startswith("https://127.0.0.1:"):
+            parsed = urlsplit(base)
+            if parsed.scheme == "https" and parsed.hostname in ("127.0.0.1", "localhost") and parsed.port == 18445:
                 import http.client
                 import socket as _sock
-                port = int(base.rsplit(":", 1)[1])
-                raw_sock = _sock.create_connection(("127.0.0.1", port), timeout=15)
-                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=DEFAULT_API_HOST_HEADER)
+                port = parsed.port
+                raw_sock = _sock.create_connection((parsed.hostname, port), timeout=15)
+                try:
+                    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=DEFAULT_API_HOST_HEADER)
+                except Exception:
+                    raw_sock.close()
+                    raise
                 conn = http.client.HTTPSConnection(DEFAULT_API_HOST_HEADER, port=port, timeout=20, context=ctx)
                 conn.sock = tls_sock
                 try:
@@ -183,7 +196,7 @@ def run_backup(
 
     now_utc = datetime.now(timezone.utc)
     stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
-    dump_name = f"crawler_platform_{stamp}.dump"
+    dump_name = f"{_safe_db_prefix(db_name)}_{stamp}.dump"
     dump_path = backup_dir / dump_name
     tmp_path = backup_dir / f".{dump_name}.tmp"
 
@@ -242,7 +255,7 @@ def run_backup(
     sidecar.write_text(f"{digest_hex}  {dump_name}\n", encoding="utf-8")
     os.chmod(sidecar, 0o600)
 
-    pruned = rotate_backups(backup_dir, keep_count)
+    pruned = rotate_backups(backup_dir, keep_count, db_name=db_name)
 
     cp_id = f"pg-backup-{now_utc.strftime('%Y%m%d-%H%M%S')}"
     cp_res = {"registered": False, "skipped": True}

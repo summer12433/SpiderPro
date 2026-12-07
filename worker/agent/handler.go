@@ -573,11 +573,17 @@ func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskM
 		if !r.StartedAt.IsZero() {
 			out.Failure = v2.FailureKind_EXECUTION_FAILURE
 		}
+		if out.ExitCode != nil && *out.ExitCode == 0 {
+			out.ExitCode = nil
+		}
 	case r.Success() || (req.DropExcessOutput && r.Outcome == workerexec.OutcomeExited && r.ExitCodeValid && r.ExitCode == 0 && !r.CallbackFailed && !r.TimedOut && !r.Canceled):
 		out.Status = v2.TerminalStatus_SUCCEEDED
 	default:
 		out.Status = v2.TerminalStatus_FAILED
 		out.Failure = v2.FailureKind_EXECUTION_FAILURE
+		if out.ExitCode != nil && *out.ExitCode == 0 {
+			out.ExitCode = nil
+		}
 	}
 	return out, nil
 }

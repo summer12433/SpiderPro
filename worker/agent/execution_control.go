@@ -208,9 +208,9 @@ func (g *executionGuard) RenewLease(ctx context.Context, _ localcontrol.Assignme
 	return r.LeaseExpiresAt.AsTime(), nil
 }
 
-func (a *Agent) initializeControl(ctx context.Context, item *attempt, queue chan<- controlWork) error {
+func (a *Agent) initializeControl(sessionCtx, runCtx context.Context, item *attempt, queue chan<- controlWork) error {
 	g := item.controller
-	r, err := g.authority(ctx)
+	r, err := g.authority(runCtx)
 	g.mu.Lock()
 	g.readyErr = err
 	g.mu.Unlock()
@@ -225,8 +225,10 @@ func (a *Agent) initializeControl(ctx context.Context, item *attempt, queue chan
 		work := controlWork{item: item, message: m, done: make(chan error, 1)}
 		select {
 		case queue <- work:
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-sessionCtx.Done():
+			return sessionCtx.Err()
+		case <-runCtx.Done():
+			return runCtx.Err()
 		}
 		wait := time.NewTimer(a.cfg.WriteTimeout)
 		select {
@@ -237,8 +239,31 @@ func (a *Agent) initializeControl(ctx context.Context, item *attempt, queue chan
 			}
 		case <-wait.C:
 			return errors.New("WORKER_CONTROL_INITIAL_CONFIRM_TIMEOUT")
+		case <-sessionCtx.Done():
+			wait.Stop()
+			return sessionCtx.Err()
+		case <-runCtx.Done():
+			if !errors.Is(context.Cause(runCtx), errAuthorizedCancel) {
+				wait.Stop()
+				return runCtx.Err()
+			}
+			// Pending cancel authorized on this attempt: keep waiting for
+			// durable FINAL + Master confirmation (still bounded by WriteTimeout
+			// and session shutdown) so TerminalReport never overtakes ConfirmControl.
+			select {
+			case e := <-work.done:
+				wait.Stop()
+				if e != nil {
+					return e
+				}
+			case <-wait.C:
+				return errors.New("WORKER_CONTROL_INITIAL_CONFIRM_TIMEOUT")
+			case <-sessionCtx.Done():
+				wait.Stop()
+				return sessionCtx.Err()
+			}
 		}
-		if errors.Is(context.Cause(ctx), errAuthorizedCancel) {
+		if errors.Is(context.Cause(runCtx), errAuthorizedCancel) {
 			return nil
 		}
 	}
@@ -246,8 +271,15 @@ func (a *Agent) initializeControl(ctx context.Context, item *attempt, queue chan
 }
 
 func (a *Agent) controlLoop(ctx context.Context, client ControlSession, queue <-chan controlWork, failed chan<- error) {
+	type pendingConfirm struct {
+		binding *controlv1.BindRequest
+		ack     localcontrol.Ack
+	}
+	var pendingReplay []pendingConfirm
 	// Lost ControlCommitted is independent of TaskOffer/archive recovery.
-	// Confirm a durable FINAL again, never call the executor to recreate it.
+	// Collect unconfirmed FINAL receipts for non-terminally-committed dispatches
+	// and interleave them behind live queue items so reconnect replay never
+	// starves initializeControl or live Cancel/LeaseRenew traffic.
 	if snapshots, ok := a.controls.store.(interface {
 		FinalReceipts(context.Context, string) ([]localcontrol.Ack, error)
 	}); ok {
@@ -271,6 +303,9 @@ func (a *Agent) controlLoop(ctx context.Context, client ControlSession, queue <-
 			if !ok {
 				continue
 			}
+			if r.Phase == "RESULT" && r.TerminalAck {
+				continue
+			}
 			m, err := decodeJournalFrame(r.Accepted)
 			if err != nil {
 				continue
@@ -280,23 +315,46 @@ func (a *Agent) controlLoop(ctx context.Context, client ControlSession, queue <-
 				continue
 			}
 			binding := &controlv1.BindRequest{WorkerId: ack.WorkerID, RunId: ack.RunID, AttemptId: ack.AttemptID, DispatchId: ack.DispatchID, FencingGeneration: ack.FencingGeneration, TokenSha256: r.TokenHash}
-			// A superseded server may correctly deny this old receipt. Preserve
-			// local FINAL and continue; no hot retry or execution is authorized.
-			_ = a.confirmLocalControl(ctx, client, binding, ack)
+			pendingReplay = append(pendingReplay, pendingConfirm{binding: binding, ack: ack})
 		}
 	}
+	runWork := func(work controlWork) bool {
+		err := a.applyControl(ctx, client, work)
+		work.done <- err
+		if err != nil {
+			select {
+			case failed <- err:
+			default:
+			}
+			return false
+		}
+		return true
+	}
 	for {
+		// Prioritize live control work over background reconnect replay.
 		select {
 		case <-ctx.Done():
 			return
 		case work := <-queue:
-			err := a.applyControl(ctx, client, work)
-			work.done <- err
-			if err != nil {
-				select {
-				case failed <- err:
-				default:
-				}
+			if !runWork(work) {
+				return
+			}
+			continue
+		default:
+		}
+		if len(pendingReplay) > 0 {
+			next := pendingReplay[0]
+			pendingReplay = pendingReplay[1:]
+			// A superseded server may correctly deny this old receipt. Preserve
+			// local FINAL and continue; no hot retry or execution is authorized.
+			_ = a.confirmLocalControl(ctx, client, next.binding, next.ack)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case work := <-queue:
+			if !runWork(work) {
 				return
 			}
 		}
@@ -362,6 +420,13 @@ func (a *Agent) confirmLocalControl(ctx context.Context, client ControlSession, 
 	}
 	if committed == nil || unknown(committed) || committed.ControlMessageId != ack.MessageID || !uuidPattern.MatchString(committed.CommitId) {
 		return errors.New("WORKER_CONTROL_COMMIT_INVALID")
+	}
+	if a.controls != nil {
+		if marker, ok := a.controls.store.(interface {
+			MarkConfirmed(context.Context, string) error
+		}); ok {
+			_ = marker.MarkConfirmed(ctx, ack.MessageID)
+		}
 	}
 	return nil
 }

@@ -136,6 +136,7 @@ def audit_certificates(
         if not c_sha:
             continue
         days_left = None
+        is_expired = False
         if na:
             try:
                 iso_na = na.replace(" ", "T")
@@ -146,10 +147,12 @@ def audit_certificates(
                 na_dt = datetime.fromisoformat(iso_na)
                 if na_dt.tzinfo is None:
                     na_dt = na_dt.replace(tzinfo=timezone.utc)
+                is_expired = na_dt <= now
                 days_left = max(0, int((na_dt - now).total_seconds() // 86400))
             except Exception:
                 days_left = None
-        cert_status = "REVOKED" if rev else ("EXPIRED" if days_left == 0 else "VALID")
+                is_expired = False
+        cert_status = "REVOKED" if rev else ("EXPIRED" if is_expired else "VALID")
         cert_item = {
             "certificate_sha256": c_sha,
             "status": cert_status,
@@ -393,6 +396,56 @@ def register_worker_cert_in_pg(
     psql_exec(container, db_user, db_name, sql)
 
 
+def _resolve_local_worker_run_as(
+    worker_dir: Path,
+    service_name: str,
+    cfg_path: Path,
+) -> tuple[int, int] | None:
+    """Resolve non-root (uid, gid) to drop privileges for worker-agent --check-config when running as root."""
+    geteuid = getattr(os, "geteuid", None)
+    if not callable(geteuid) or geteuid() != 0:
+        return None
+    try:
+        res = subprocess.run(
+            ["systemctl", "show", service_name, "-p", "User", "--value"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        svc_user = (res.stdout or "").strip() if res.returncode == 0 else ""
+    except Exception:
+        svc_user = ""
+    if svc_user and svc_user not in ("root", "0"):
+        uid: int | None = None
+        gid: int | None = None
+        try:
+            import pwd  # type: ignore[import-not-found]
+            pw = pwd.getpwnam(svc_user) if not svc_user.isdigit() else pwd.getpwuid(int(svc_user))
+            uid, gid = pw.pw_uid, pw.pw_gid
+        except Exception:
+            if svc_user.isdigit():
+                uid = int(svc_user)
+        if uid is not None and uid != 0:
+            try:
+                g_res = subprocess.run(
+                    ["systemctl", "show", service_name, "-p", "Group", "--value"],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                svc_group = (g_res.stdout or "").strip() if g_res.returncode == 0 else ""
+                if svc_group:
+                    import grp  # type: ignore[import-not-found]
+                    gid = int(svc_group) if svc_group.isdigit() else grp.getgrnam(svc_group).gr_gid
+            except Exception:
+                pass
+            return uid, (gid if gid is not None else uid)
+    for probe in (worker_dir / "state", cfg_path, worker_dir / "tls" / "worker-key.pem", worker_dir):
+        try:
+            st = os.stat(probe)
+            if st.st_uid != 0:
+                return st.st_uid, st.st_gid
+        except OSError:
+            continue
+    return None
+
+
 def install_cert_on_local_worker(
     *,
     worker_id: str,
@@ -409,6 +462,8 @@ def install_cert_on_local_worker(
     dst_cert = tls_dir / "worker.pem"
     dst_key = tls_dir / "worker-key.pem"
     cfg_path = worker_dir / "etc/worker-agent.json"
+    if not cfg_path.is_file() and (worker_dir / "etc/worker.json").is_file():
+        cfg_path = worker_dir / "etc/worker.json"
     bin_path = worker_dir / "bin/worker-agent"
     pre_path = worker_dir / "deploy/preflight/crawler-platform-worker-worker.sh"
 
@@ -425,18 +480,26 @@ def install_cert_on_local_worker(
     try:
         shutil.copy2(new_cert_path, dst_cert)
         os.chmod(dst_cert, cert_st.st_mode & 0o777)
-        os.chown(dst_cert, cert_st.st_uid, cert_st.st_gid)
+        if hasattr(os, "chown"):
+            os.chown(dst_cert, cert_st.st_uid, cert_st.st_gid)
 
         shutil.copy2(new_key_path, dst_key)
         os.chmod(dst_key, key_st.st_mode & 0o777)
-        os.chown(dst_key, key_st.st_uid, key_st.st_gid)
+        if hasattr(os, "chown"):
+            os.chown(dst_key, key_st.st_uid, key_st.st_gid)
 
-        chk = subprocess.run([str(bin_path), "--config", str(cfg_path), "--check-config"], capture_output=True, text=True, timeout=30)
+        chk_kwargs: dict = {"capture_output": True, "text": True, "timeout": 30}
+        run_as = _resolve_local_worker_run_as(worker_dir, service_name, cfg_path)
+        if run_as is not None:
+            chk_kwargs["user"] = run_as[0]
+            chk_kwargs["group"] = run_as[1]
+        chk = subprocess.run([str(bin_path), "--config", str(cfg_path), "--check-config"], **chk_kwargs)
         if chk.returncode != 0:
             raise RuntimeError(f"WORKER_CHECK_CONFIG_FAILED:{chk.stderr.strip()[:240]}")
-        pr = subprocess.run(["/bin/bash", str(pre_path)], capture_output=True, text=True, timeout=30)
-        if pr.returncode != 0:
-            raise RuntimeError(f"WORKER_PREFLIGHT_FAILED:{pr.stderr.strip()[:240]}")
+        if pre_path.is_file():
+            pr = subprocess.run(["/bin/bash", str(pre_path)], capture_output=True, text=True, timeout=30)
+            if pr.returncode != 0:
+                raise RuntimeError(f"WORKER_PREFLIGHT_FAILED:{pr.stderr.strip()[:240]}")
 
         subprocess.run(["systemctl", "restart", service_name], check=True, timeout=60)
         # Poll PG worker_presence up to 20s for live mTLS handshake with new certificate_sha256
@@ -458,10 +521,12 @@ def install_cert_on_local_worker(
         # Automatic rollback
         shutil.copy2(bak_dir / "worker.pem", dst_cert)
         os.chmod(dst_cert, cert_st.st_mode & 0o777)
-        os.chown(dst_cert, cert_st.st_uid, cert_st.st_gid)
+        if hasattr(os, "chown"):
+            os.chown(dst_cert, cert_st.st_uid, cert_st.st_gid)
         shutil.copy2(bak_dir / "worker-key.pem", dst_key)
         os.chmod(dst_key, key_st.st_mode & 0o777)
-        os.chown(dst_key, key_st.st_uid, key_st.st_gid)
+        if hasattr(os, "chown"):
+            os.chown(dst_key, key_st.st_uid, key_st.st_gid)
         subprocess.run(["systemctl", "restart", service_name], check=False, timeout=60)
         raise
 

@@ -22,9 +22,13 @@ atomic_install_file() {
   local src="$1"
   local dst="$2"
   local mode="$3"
+  local owner="${4:-}"
   local tmp="${dst}.upg.$$"
   cp "$src" "$tmp"
   chmod "$mode" "$tmp"
+  if [[ "$(id -u)" -eq 0 && -n "$owner" ]]; then
+    chown "$owner" "$tmp"
+  fi
   mv -f "$tmp" "$dst"
 }
 
@@ -184,6 +188,9 @@ print(version)
 PY
 )"
   echo "[PREFLIGHT] 发布包校验通过: version=${TARGET_VER}, migrations_verified=${MIG_COUNT}"
+  if [[ -n "$LOCAL_ARCHIVE" ]]; then
+    RESOLVED_TAG="$TARGET_VER"
+  fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[OK] UPGRADE_DRY_RUN_OK repo=${REPO} version=${TARGET_VER} migrations=${MIG_COUNT}"
@@ -215,11 +222,25 @@ PY
   echo "[2/5] 正在备份当前代码至 ${BACKUP_DIR}（保留数据库、爬虫项目包与密钥配置不动）..."
   mkdir -p "$BACKUP_DIR"
   cp -a "${APP_ROOT}/app" "$BACKUP_DIR/app"
-  if [[ -f "${APP_ROOT}/bin/public-ui-proxy.py" ]]; then
-    cp -a "${APP_ROOT}/bin/public-ui-proxy.py" "$BACKUP_DIR/public-ui-proxy.py"
+  local PROXY_BIN="${APP_ROOT}/bin/public-ui-proxy.py"
+  local AUDIT_BIN="${APP_ROOT}/bin/nightly-run-audit.py"
+  local PROXY_MODE="0700"
+  local PROXY_OWNER="$APP_OWNER"
+  local AUDIT_MODE="0700"
+  local AUDIT_OWNER="$APP_OWNER"
+  if [[ -f "$PROXY_BIN" ]]; then
+    PROXY_MODE="$(stat -c '%a' "$PROXY_BIN" 2>/dev/null || echo '700')"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      PROXY_OWNER="$(stat -c '%u:%g' "$PROXY_BIN" 2>/dev/null || echo "$APP_OWNER")"
+    fi
+    cp -a "$PROXY_BIN" "$BACKUP_DIR/public-ui-proxy.py"
   fi
-  if [[ -f "${APP_ROOT}/bin/nightly-run-audit.py" ]]; then
-    cp -a "${APP_ROOT}/bin/nightly-run-audit.py" "$BACKUP_DIR/nightly-run-audit.py"
+  if [[ -f "$AUDIT_BIN" ]]; then
+    AUDIT_MODE="$(stat -c '%a' "$AUDIT_BIN" 2>/dev/null || echo '700')"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      AUDIT_OWNER="$(stat -c '%u:%g' "$AUDIT_BIN" 2>/dev/null || echo "$APP_OWNER")"
+    fi
+    cp -a "$AUDIT_BIN" "$BACKUP_DIR/nightly-run-audit.py"
   fi
   if [[ "$HAS_RUNTIME_MANIFEST" -eq 1 ]]; then
     mkdir -p "$BACKUP_DIR/etc" "$BACKUP_DIR/deploy/preflight"
@@ -235,15 +256,19 @@ PY
 
   _UPG_APP_ROOT="$APP_ROOT"
   _UPG_SKIP_RESTART="$SKIP_RESTART"
+  _UPG_PROXY_MODE="$PROXY_MODE"
+  _UPG_PROXY_OWNER="$PROXY_OWNER"
+  _UPG_AUDIT_MODE="$AUDIT_MODE"
+  _UPG_AUDIT_OWNER="$AUDIT_OWNER"
   rollback() {
     echo "[ROLLBACK] 检测到异常，正在自动回滚至升级前版本 ${BACKUP_DIR}..." >&2
     rm -rf "${_UPG_APP_ROOT}/app"
     cp -a "$BACKUP_DIR/app" "${_UPG_APP_ROOT}/app"
     if [[ -f "$BACKUP_DIR/public-ui-proxy.py" ]]; then
-      atomic_install_file "$BACKUP_DIR/public-ui-proxy.py" "${_UPG_APP_ROOT}/bin/public-ui-proxy.py" 0700
+      atomic_install_file "$BACKUP_DIR/public-ui-proxy.py" "${_UPG_APP_ROOT}/bin/public-ui-proxy.py" "$_UPG_PROXY_MODE" "$_UPG_PROXY_OWNER"
     fi
     if [[ -f "$BACKUP_DIR/nightly-run-audit.py" ]]; then
-      atomic_install_file "$BACKUP_DIR/nightly-run-audit.py" "${_UPG_APP_ROOT}/bin/nightly-run-audit.py" 0700
+      atomic_install_file "$BACKUP_DIR/nightly-run-audit.py" "${_UPG_APP_ROOT}/bin/nightly-run-audit.py" "$_UPG_AUDIT_MODE" "$_UPG_AUDIT_OWNER"
     fi
     if [[ -f "$BACKUP_DIR/etc/python-runtime-manifest.json" ]]; then
       cp -a "$BACKUP_DIR/etc/python-runtime-manifest.json" "$MANIFEST_FILE"
@@ -256,7 +281,11 @@ PY
       fi
     done
     if [[ "$_UPG_SKIP_RESTART" -eq 0 ]]; then
-      systemctl restart crawler-platform-master-management-https.service crawler-platform-master-public-ui.service || true
+      systemctl restart crawler-platform-master-management-https.service || true
+      if systemctl list-unit-files crawler-platform-master-worker-artifacts.service >/dev/null 2>&1; then
+        systemctl restart crawler-platform-master-worker-artifacts.service || true
+      fi
+      systemctl restart crawler-platform-master-public-ui.service || true
     fi
     exit 1
   }
@@ -279,10 +308,10 @@ PY
     fi
   done
   if [[ -f "$SRC_ROOT/deploy/scripts/public_ui_proxy.py" && -d "${APP_ROOT}/bin" ]]; then
-    atomic_install_file "$SRC_ROOT/deploy/scripts/public_ui_proxy.py" "${APP_ROOT}/bin/public-ui-proxy.py" 0700
+    atomic_install_file "$SRC_ROOT/deploy/scripts/public_ui_proxy.py" "${APP_ROOT}/bin/public-ui-proxy.py" "$PROXY_MODE" "$PROXY_OWNER"
   fi
   if [[ -f "$SRC_ROOT/deploy/scripts/nightly_run_audit.py" && -f "${APP_ROOT}/bin/nightly-run-audit.py" ]]; then
-    atomic_install_file "$SRC_ROOT/deploy/scripts/nightly_run_audit.py" "${APP_ROOT}/bin/nightly-run-audit.py" 0700
+    atomic_install_file "$SRC_ROOT/deploy/scripts/nightly_run_audit.py" "${APP_ROOT}/bin/nightly-run-audit.py" "$AUDIT_MODE" "$AUDIT_OWNER"
   fi
   if [[ -f "$SRC_ROOT/deploy/scripts/upgrade-master.sh" && -d "${APP_ROOT}/deploy/scripts" ]]; then
     # 必须通过临时文件原子 mv -f 切换 inode，绝不原地覆写正在执行的脚本
@@ -463,21 +492,40 @@ PY
     systemctl restart crawler-platform-master-public-ui.service
     local UI_PORT="${SPIDERPRO_UI_PORT:-18446}"
     local MGMT_PORT="${SPIDERPRO_MGMT_PORT:-18445}"
+    local UI_BIND_HOST="${SPIDERPRO_UI_BIND:-}"
+    if [[ -z "$UI_BIND_HOST" || "$UI_BIND_HOST" == "0.0.0.0" ]]; then
+      UI_BIND_HOST="$("$PYTHON_BIN" -I -B -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(("10.255.255.255",1)); print(s.getsockname()[0]); s.close()' 2>/dev/null || true)"
+    fi
     local HEALTHY=0
+    local MGMT_OK=0
+    local UI_OK=0
     local BODY=""
+    local MGMT_BODY=""
     for _ in $(seq 1 15); do
-      BODY="$(curl -fsSk --max-time 3 "https://127.0.0.1:${UI_PORT}/healthz" 2>/dev/null || true)"
-      if [[ "$BODY" != *'"status"'* ]]; then
-        BODY="$(curl -fsSk --max-time 3 --resolve "manage.crawler.internal:${MGMT_PORT}:127.0.0.1" "https://manage.crawler.internal:${MGMT_PORT}/healthz" 2>/dev/null || true)"
+      MGMT_BODY="$(curl --noproxy '*' -fsSk --max-time 3 --resolve "manage.crawler.internal:${MGMT_PORT}:127.0.0.1" "https://manage.crawler.internal:${MGMT_PORT}/healthz" 2>/dev/null || true)"
+      if [[ "$MGMT_BODY" == *'"status"'* ]]; then
+        MGMT_OK=1
+      else
+        MGMT_OK=0
       fi
-      if [[ "$BODY" == *'"status"'* ]]; then
+      UI_OK=0
+      if systemctl is-active --quiet crawler-platform-master-public-ui.service; then
+        BODY="$(curl --noproxy '*' -fsSk --max-time 3 "https://127.0.0.1:${UI_PORT}/healthz" 2>/dev/null || true)"
+        if [[ "$BODY" != *'"status"'* && -n "$UI_BIND_HOST" && "$UI_BIND_HOST" != "127.0.0.1" && "$UI_BIND_HOST" != "0.0.0.0" ]]; then
+          BODY="$(curl --noproxy '*' -fsSk --max-time 3 "https://${UI_BIND_HOST}:${UI_PORT}/healthz" 2>/dev/null || true)"
+        fi
+        if [[ "$BODY" == *'"status"'* ]]; then
+          UI_OK=1
+        fi
+      fi
+      if [[ "$MGMT_OK" -eq 1 && "$UI_OK" -eq 1 ]]; then
         HEALTHY=1
         break
       fi
       sleep 2
     done
     if [[ "$HEALTHY" -ne 1 ]]; then
-      echo "[ERROR] HTTPS /healthz 30s 内未就绪，触发自动回滚" >&2
+      echo "[ERROR] HTTPS /healthz 30s 内未就绪 (mgmt_ok=${MGMT_OK}, ui_ok=${UI_OK})，触发自动回滚" >&2
       false
     fi
   else
@@ -496,7 +544,11 @@ PY
     fi
     if [[ -f "$WORKER_UPG_BIN" ]]; then
       echo "[5b/5] 检测到本机共存 Worker 节点 (${WORKER_ROOT})，同步升级 worker-agent..."
-      local W_ARGS=(--repo "$REPO" --version "$RESOLVED_TAG" --worker-root "$WORKER_ROOT" --source-dir "$SRC_ROOT")
+      local WORKER_VER="$RESOLVED_TAG"
+      if [[ -n "$LOCAL_ARCHIVE" || "$WORKER_VER" == "latest" ]]; then
+        WORKER_VER="$TARGET_VER"
+      fi
+      local W_ARGS=(--repo "$REPO" --version "$WORKER_VER" --worker-root "$WORKER_ROOT" --source-dir "$SRC_ROOT")
       if [[ "$SKIP_RESTART" -eq 1 ]]; then
         W_ARGS+=(--skip-restart)
       fi

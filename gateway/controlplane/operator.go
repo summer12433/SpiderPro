@@ -15,7 +15,11 @@ import (
 	"time"
 )
 
-const maxLocalControlFrame = 16 * 1024
+const (
+	maxLocalControlFrame       = 16 * 1024
+	localControlIODeadline     = 15 * time.Second
+	maxConcurrentLocalHandlers = 32
+)
 
 type localCancelRequest struct {
 	Method     string `json:"method"`
@@ -38,6 +42,10 @@ type LocalServer struct {
 	listener  net.Listener
 	closeOnce sync.Once
 	done      chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	sem       chan struct{}
+	wg        sync.WaitGroup
 }
 
 func NewLocalServer(service *Service, socket string, policy OperatorPolicy) (*LocalServer, error) {
@@ -47,7 +55,16 @@ func NewLocalServer(service *Service, socket string, policy OperatorPolicy) (*Lo
 	if runtime.GOOS != "linux" {
 		return nil, errors.New("CONTROL_LOCAL_UNSUPPORTED_PLATFORM")
 	}
-	return &LocalServer{service: service, socket: socket, policy: policy, done: make(chan struct{})}, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	return &LocalServer{
+		service: service,
+		socket:  socket,
+		policy:  policy,
+		done:    make(chan struct{}),
+		ctx:     ctx,
+		cancel:  cancel,
+		sem:     make(chan struct{}, maxConcurrentLocalHandlers),
+	}, nil
 }
 
 const controlSocketProbeTimeout = 500 * time.Millisecond
@@ -114,17 +131,57 @@ func (s *LocalServer) Start() error {
 
 func (s *LocalServer) acceptLoop() {
 	defer close(s.done)
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	sem := s.sem
+	if sem == nil {
+		sem = make(chan struct{}, maxConcurrentLocalHandlers)
+	}
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
 			return
 		}
-		go s.handle(conn)
+		select {
+		case <-baseCtx.Done():
+			_ = conn.Close()
+			return
+		case sem <- struct{}{}:
+		default:
+			_ = conn.SetDeadline(time.Now().Add(time.Second))
+			writeLocalResponse(conn, localControlResponse{Code: "CONTROL_LOCAL_SERVER_BUSY"})
+			_ = conn.Close()
+			continue
+		}
+		s.wg.Add(1)
+		go func(c net.Conn) {
+			defer func() {
+				<-sem
+				s.wg.Done()
+			}()
+			s.handle(c)
+		}(conn)
 	}
 }
 
 func (s *LocalServer) handle(conn net.Conn) {
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(localControlIODeadline))
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	handlerDone := make(chan struct{})
+	defer close(handlerDone)
+	go func() {
+		select {
+		case <-baseCtx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-handlerDone:
+		}
+	}()
 	credentials, err := peerCredentials(conn)
 	if err != nil {
 		writeLocalResponse(conn, localControlResponse{Code: "CONTROL_LOCAL_PEER_CREDENTIALS"})
@@ -143,7 +200,7 @@ func (s *LocalServer) handle(conn net.Conn) {
 		writeLocalResponse(conn, localControlResponse{Code: "CONTROL_LOCAL_REQUEST_INVALID"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(baseCtx, localControlIODeadline)
 	err = s.service.RequestCancelOperator(ctx, principal, request.DispatchID, request.ReasonCode)
 	cancel()
 	if err != nil {
@@ -162,9 +219,13 @@ func (s *LocalServer) Close() error {
 		return nil
 	}
 	s.closeOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
 		if s.listener != nil {
 			_ = s.listener.Close()
 			<-s.done
+			s.wg.Wait()
 			_ = os.Remove(s.socket)
 		}
 	})

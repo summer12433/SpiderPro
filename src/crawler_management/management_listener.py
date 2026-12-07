@@ -63,6 +63,22 @@ def _allowed_host(values, server_name):
     return str(value) == raw_port and 1 <= value <= 65535
 
 
+def _raw_path_matches(raw_path, path: str) -> bool:
+    if not isinstance(raw_path, bytes) or not isinstance(path, str) or not path.isascii():
+        return False
+    expected = path.encode("ascii")
+    if raw_path == expected:
+        return True
+    try:
+        raw_ascii = raw_path.decode("ascii")
+    except UnicodeError:
+        return False
+    # Permit percent-encoded '@' (%40) used by email-style usernames while still
+    # rejecting arbitrary percent-encoding (%6d, %2f, %2e, %25, etc.).
+    normalized = raw_ascii.replace("%40", "@")
+    return "%" not in normalized and normalized.encode("ascii") == expected
+
+
 def management_only(app, *, server_name):
     async def wrapped(scope, receive, send):
         scope.pop("crawler.worker_principal", None)
@@ -70,7 +86,7 @@ def management_only(app, *, server_name):
         raw_path = scope.get("raw_path", b"")
         hosts = [v for k, v in scope.get("headers", []) if k.lower() == b"host"]
         allowed = (scope.get("type") == "http" and scope.get("scheme") == "https" and
-                   isinstance(raw_path, bytes) and raw_path == path.encode("ascii", errors="ignore") and
+                   _raw_path_matches(raw_path, path) and
                    _path_allowed(path) and _allowed_host(hosts, server_name))
         if not allowed:
             response = _not_found()

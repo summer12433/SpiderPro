@@ -6,6 +6,7 @@ configured HTTPS Edge is required for remote access. No port 8000 fallback.
 from pathlib import Path
 import argparse
 import os
+import re
 import stat
 import sys
 
@@ -158,12 +159,33 @@ def management_connection_factory(dsn, *, max_idle: int = 16, idle_ttl_sec: floa
     return connect
 
 
+_SAFE_STARTUP_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,95}$")
+
+
+def _format_startup_failure(exc: BaseException) -> str:
+    """Return a secret-free diagnostic summary (exception class + safe code only)."""
+    exc_name = type(exc).__name__
+    safe_code = ""
+    raw_code = getattr(exc, "code", None)
+    if isinstance(raw_code, str) and _SAFE_STARTUP_CODE_RE.fullmatch(raw_code):
+        safe_code = raw_code
+    elif isinstance(exc, (ValueError, RuntimeError)) and exc.args:
+        first_arg = exc.args[0]
+        if isinstance(first_arg, str) and _SAFE_STARTUP_CODE_RE.fullmatch(first_arg):
+            safe_code = first_arg
+    elif isinstance(exc, OSError) and getattr(exc, "errno", None) is not None:
+        safe_code = f"ERRNO_{exc.errno}"
+    return f"{exc_name}:{safe_code}" if safe_code else exc_name
+
+
 def main(argv=None):
     import uvicorn
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--check-config", action="store_true",
                         help="validate files, project helper and selected listener without connecting or binding")
+    parser.add_argument("--diag", action="store_true",
+                        help="include sanitized exception type and safe error code on startup failure (never secrets/DSN)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--worker-artifacts", action="store_true",
                         help="serve only Worker artifact/receipt over explicitly configured mTLS")
@@ -230,8 +252,14 @@ def main(argv=None):
             uvicorn.run(app, host="127.0.0.1", port=config["port"],
                         access_log=False, proxy_headers=False, log_level="warning", limit_concurrency=128, timeout_keep_alive=5)
         return 0
-    except Exception:
-        print("MANAGEMENT_START_FAILED", file=sys.stderr)
+    except Exception as exc:
+        diag_enabled = bool(getattr(args, "diag", False)) or (
+            os.environ.get("SPIDERPRO_STARTUP_DIAG", "").strip().lower() in {"1", "true", "yes"}
+        )
+        if diag_enabled:
+            print(f"MANAGEMENT_START_FAILED {_format_startup_failure(exc)}", file=sys.stderr)
+        else:
+            print("MANAGEMENT_START_FAILED", file=sys.stderr)
         return 1
 
 

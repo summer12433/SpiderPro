@@ -2,7 +2,12 @@
 
 package control
 
-import "golang.org/x/sys/windows"
+import (
+	"errors"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
 
 func lockLedger(path string) (func() error, error) {
 	p, err := windows.UTF16PtrFromString(path)
@@ -24,5 +29,14 @@ func replaceLedger(source, target string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(s, t, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	// Retry transient Windows access/sharing errors (e.g. AV/indexer lock)
+	// with a strict attempt cap so a momentary lock does not permanently poison
+	// the control ledger handle.
+	for attempt := 0; ; attempt++ {
+		err = windows.MoveFileEx(s, t, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		if err == nil || attempt == 19 || (!errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION)) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

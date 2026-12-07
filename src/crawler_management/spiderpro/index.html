@@ -2434,7 +2434,7 @@ axios@1.7.7</textarea></label>
               <span></span>
               <div class="tp-modal-pager">
                 <button type="button" id="tp-user-modal-cancel" class="secondary-button">取消</button>
-                <button type="button" id="tp-user-modal-submit" data-write="true" class="primary-button tp-dark-btn">提交</button>
+                <button type="button" id="tp-user-modal-submit" data-write="true" data-admin="true" class="primary-button tp-dark-btn">提交</button>
               </div>
             </div>
           </div>
@@ -2898,10 +2898,10 @@ axios@1.7.7</textarea></label>
           <div class="tp-ai-layout sp-ai-chat-grid">
             <aside class="tp-ai-prompts-pane sp-glass-sub-island">
               <div class="sp-sub-island-head"><strong>快捷诊断指令</strong><span class="sp-mini-badge">4 项</span></div>
-              <button type="button" class="tp-ai-quick-btn" data-prompt="当前集群节点、项目与任务整体运行状态如何？"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg><span>查看当前集群节点与任务状态</span></button>
-              <button type="button" class="tp-ai-quick-btn" data-prompt="帮我排查最近失败的爬虫任务并给出修复建议"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span>排查最近失败的爬虫任务</span></button>
-              <button type="button" class="tp-ai-quick-btn" data-prompt="如何跨节点配置 Python 虚拟环境和 Node.js 环境？"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span>跨节点安装 Python 与 Node 环境</span></button>
-              <button type="button" class="tp-ai-quick-btn" data-prompt="如何配置任务失败告警并推送到飞书或钉钉群机器人？"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span>配置失败告警与群机器人推送</span></button>
+              <button type="button" class="tp-ai-quick-btn" data-write="true" data-prompt="当前集群节点、项目与任务整体运行状态如何？"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg><span>查看当前集群节点与任务状态</span></button>
+              <button type="button" class="tp-ai-quick-btn" data-write="true" data-prompt="帮我排查最近失败的爬虫任务并给出修复建议"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span>排查最近失败的爬虫任务</span></button>
+              <button type="button" class="tp-ai-quick-btn" data-write="true" data-prompt="如何跨节点配置 Python 虚拟环境和 Node.js 环境？"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span>跨节点安装 Python 与 Node 环境</span></button>
+              <button type="button" class="tp-ai-quick-btn" data-write="true" data-prompt="如何配置任务失败告警并推送到飞书或钉钉群机器人？"><svg class="tp-svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span>配置失败告警与群机器人推送</span></button>
               <div class="sp-ai-ctx-foot"><span class="sp-cluster-dot"></span><span id="sp-ai-cluster-badge">集群节点与环境实时同步中…</span></div>
             </aside>
             <div class="tp-ai-chat-box sp-glass-sub-island">
@@ -2913,7 +2913,7 @@ axios@1.7.7</textarea></label>
               <div id="tp-ai-messages-list" class="tp-ai-messages" role="log" aria-live="polite"></div>
               <div class="tp-ai-input-bar">
                 <input id="tp-ai-prompt-input" type="text" placeholder="输入问题，例如：帮我排查最近失败的任务，或询问节点与环境配置…">
-                <button id="tp-ai-send-btn" type="button" class="primary-button tp-dark-btn">发送 ↵</button>
+                <button id="tp-ai-send-btn" type="button" data-write="true" class="primary-button tp-dark-btn">发送 ↵</button>
               </div>
             </div>
           </div>
@@ -3521,8 +3521,8 @@ axios@1.7.7</textarea></label>
     <button id="tp-erm-pkgs" type="button" class="tp-pop-item">📦 编辑与依赖管理</button>
     <button id="tp-erm-edit" type="button" class="tp-pop-item">⚙ 代理与离线包设置</button>
     <button id="tp-erm-sync" type="button" class="tp-pop-item">⇄ 同步到其他节点</button>
-    <button id="tp-erm-collab" type="button" class="tp-pop-item">👥 协作者设置</button>
-    <button id="tp-erm-delete" type="button" class="tp-pop-item tp-pop-danger">🗑 删除环境</button>
+    <button id="tp-erm-collab" type="button" data-write="true" data-admin="true" class="tp-pop-item">👥 协作者设置</button>
+    <button id="tp-erm-delete" type="button" data-write="true" class="tp-pop-item tp-pop-danger">🗑 删除环境</button>
   </div>
 
   <!-- Modal: 任务执行历史弹窗 (/tasks 执行历史) -->
@@ -3550,8 +3550,8 @@ axios@1.7.7</textarea></label>
   <!-- Floating Action Menu for SpiderPro /python-versions ⋯ Row Dropdown -->
   <div id="tp-pyver-row-menu" class="tp-row-popover" hidden>
     <button id="tp-pvm-copy" type="button" class="tp-pop-item">⎘ 复制版本号</button>
-    <button id="tp-pvm-default" type="button" class="tp-pop-item">✓ 设为默认</button>
-    <button id="tp-pvm-delete" type="button" class="tp-pop-item tp-pop-danger">🗑 删除</button>
+    <button id="tp-pvm-default" type="button" data-write="true" class="tp-pop-item">✓ 设为默认</button>
+    <button id="tp-pvm-delete" type="button" data-write="true" class="tp-pop-item tp-pop-danger">🗑 删除</button>
   </div>
 
   <!-- Modal: 编辑项目信息 (/projects 编辑) -->

@@ -41,5 +41,17 @@ func requirePrivateDir(op, p string, fi os.FileInfo) error {
 func mkdirPrivate(p string) error { return os.Mkdir(p, 0o700) }
 
 func writeFilePrivate(p string, data []byte) error {
-	return os.WriteFile(p, data, 0o600)
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }

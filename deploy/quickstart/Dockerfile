@@ -56,6 +56,6 @@ USER spiderpro
 EXPOSE 18443 18446
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=6 \
-    CMD curl -skf https://127.0.0.1:18446/healthz >/dev/null || exit 1
+    CMD curl --noproxy '*' -skf https://127.0.0.1:18446/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["python3", "/app/deploy/quickstart/entrypoint.py"]

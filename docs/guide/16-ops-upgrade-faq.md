@@ -102,7 +102,7 @@ python deploy/scripts/nightly_run_audit.py \
   --only-on-issue
 ```
 
-常用参数：`--format text|json`、`--strict-tls`（开启严格 CA 校验）、`--notify-wecom`、`--only-on-issue`。退出码 `0` 表示 `[READY]`，非零表示存在 `[DEGRADED]` 异常项，可直接集成至 Prometheus / Zabbix / CI 巡检流水线。
+常用参数：`--format text|json`、`--strict-tls`（开启严格 CA 校验，可配合 `--ca-cert`）、`--sni-host`、`--notify-wecom`（支持 `--container`/`--db-user`/`--db-name`）、`--only-on-issue`。报告状态分级为 `READY` / `WARN` / `CRITICAL`：退出码 `0` 表示 `READY` 或 `WARN`，`2` 表示存在 `CRITICAL` 严重异常，`1` 表示请求或执行错误，可直接集成至 Prometheus / Zabbix / CI 巡检流水线。
 
 ---
 

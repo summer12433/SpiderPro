@@ -110,7 +110,14 @@ func (r *Runner) Run(ctx context.Context) error {
 				if errors.Is(err, ErrCallerDenied) {
 					continue
 				}
-				return ErrDeliveryFailed
+				timer := time.NewTimer(10 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				}
+				continue
 			}
 			err = r.serve(ctx, conn, id)
 			if errors.Is(err, errRunnerReapTimeout) {
@@ -156,7 +163,22 @@ func (r *Runner) Run(ctx context.Context) error {
 			if errors.Is(err, ErrCallerDenied) {
 				continue
 			}
-			return ErrDeliveryFailed
+			timer := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case ferr := <-fatal:
+				timer.Stop()
+				return ferr
+			case <-runCtx.Done():
+				timer.Stop()
+				select {
+				case ferr := <-fatal:
+					return ferr
+				default:
+					return ctx.Err()
+				}
+			}
+			continue
 		}
 		wg.Add(1)
 		go func(c transportConn, cid CallerIdentity) {

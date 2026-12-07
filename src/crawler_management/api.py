@@ -1272,7 +1272,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                     ("/api/v1/users", ("/users",)),
                     ("/api/v1/access", ("/users",)),
                     ("/api/v1/audit", ("/users", "/audit")),
-                    ("/api/v1/ai/settings", ("/alerts", "/chat", "/settings")),
+                    ("/api/v1/ai/settings", ("/", "/alerts", "/chat", "/settings")),
                     ("/api/v1/ai", ("/", "/chat", "/settings")),
                     ("/api/v1/notifications", ("/alerts", "/settings")),
                     ("/api/v1/alerts", ("/alerts",)),
@@ -1347,29 +1347,48 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             if neid:
                 _check_env_scope(p, neid)
 
-    def _enforce_workflow_id_scope(p: Credential, workflow_id: str) -> None:
+    def _enforce_workflow_id_scope(p: Credential, workflow_id: str, *, allow_create: bool = False) -> None:
         if not _is_project_scoped(p) and not _is_env_scoped(p):
             return
         nodes = None
+        wf_found = False
         if hasattr(service, "_latest_entity_map"):
             try:
                 ent = (service._latest_entity_map("workflow") or {}).get(workflow_id)
-                if isinstance(ent, dict):
+                if isinstance(ent, dict) and ent.get("action") != "DELETE":
+                    wf_found = True
                     nodes = (ent.get("payload") or {}).get("canvas_nodes")
+            except ManagementError:
+                raise
             except Exception:
                 raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
-        if nodes is None and hasattr(service, "list_taskpyro_workflows"):
+        if not wf_found and hasattr(service, "list_taskpyro_workflows"):
             try:
                 for wf in (service.list_taskpyro_workflows() or {}).get("workflows", []):
                     if wf.get("workflow_id") == workflow_id:
+                        wf_found = True
                         nodes = wf.get("canvas_nodes")
                         break
+            except ManagementError:
+                raise
             except Exception:
-                nodes = None
-        if nodes:
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+        if wf_found:
             _enforce_workflow_nodes_scope(p, nodes)
             return
-        if hasattr(service, "list_workflows"):
+        if hasattr(service, "get_workflow_scope"):
+            try:
+                wf_row = service.get_workflow_scope(workflow_id)
+            except ManagementError:
+                raise
+            except Exception:
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+            if isinstance(wf_row, dict):
+                for st in (wf_row.get("steps_json") or []):
+                    if isinstance(st, dict) and st.get("template_id"):
+                        _enforce_template_project_scope(p, str(st["template_id"]))
+                return
+        elif hasattr(service, "list_workflows"):
             try:
                 for wf in (service.list_workflows(100) or {}).get("workflows", []):
                     if wf.get("workflow_id") == workflow_id:
@@ -1381,30 +1400,48 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                 raise
             except Exception:
                 raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+        if allow_create:
+            return
+        raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
 
-    def _enforce_run_project_scope(p: Credential, run_id: str) -> None:
+    def _enforce_run_project_scope(p: Credential, run_id: str, *, allow_missing: bool = False) -> None:
         if not _is_project_scoped(p):
             return
-        proj_id = ""
         if hasattr(service, "get_run_project_scope"):
             try:
-                proj_id = str(service.get_run_project_scope(run_id) or "").strip()
-            except ManagementError:
+                raw_proj = service.get_run_project_scope(run_id)
+            except ManagementError as exc:
+                if allow_missing and exc.code == "MANAGEMENT_RUN_NOT_FOUND":
+                    return
                 raise
             except Exception:
                 raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
-        elif hasattr(service, "get_run"):
+            if raw_proj is None:
+                if allow_missing:
+                    return
+                raise ManagementError("MANAGEMENT_RUN_NOT_FOUND", 404)
+            proj_id = str(raw_proj).strip()
+            if not proj_id:
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+            _check_project_scope(p, proj_id)
+            return
+        if hasattr(service, "get_run"):
             try:
                 run_obj = service.get_run(run_id)
-                if isinstance(run_obj, dict):
-                    proj_id = str(run_obj.get("project_version_id") or "").split("@", 1)[0].strip()
-            except ManagementError:
+            except ManagementError as exc:
+                if allow_missing and exc.code == "MANAGEMENT_RUN_NOT_FOUND":
+                    return
                 raise
             except Exception:
                 raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
-        if not proj_id:
-            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
-        _check_project_scope(p, proj_id)
+            if not isinstance(run_obj, dict):
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+            proj_id = str(run_obj.get("project_version_id") or "").split("@", 1)[0].strip()
+            if not proj_id:
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+            _check_project_scope(p, proj_id)
+            return
+        raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
 
     def _is_legacy_workflow_allowed(p: Credential, wf: dict) -> bool:
         if not _is_project_scoped(p) and not _is_env_scoped(p):
@@ -1919,16 +1956,31 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         _check_project_scope(p, body.project_id)
-        res = service.upsert_git_project_and_sync(
-            p.actor_id, body.project_id, body.source_kind,
-            repo_url=body.repo_url, branch=body.branch, workdir=body.workdir,
-            description=body.description, tags=body.tags,
-            auto_pull_enabled=body.auto_pull_enabled, pull_interval_minutes=body.pull_interval_minutes,
-            auth_username=body.auth_username, auth_secret=body.auth_secret,
-            auto_deploy=body.auto_deploy, key=idempotency_key,
-        )
+        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
+        try:
+            res = service.upsert_git_project_and_sync(
+                p.actor_id, body.project_id, body.source_kind,
+                repo_url=body.repo_url, branch=body.branch, workdir=body.workdir,
+                description=body.description, tags=body.tags,
+                auto_pull_enabled=body.auto_pull_enabled, pull_interval_minutes=body.pull_interval_minutes,
+                auth_username=body.auth_username, auth_secret=body.auth_secret,
+                auto_deploy=body.auto_deploy, key=idempotency_key,
+                is_admin=(eff_tp == "admin"),
+            )
+        except TypeError as exc:
+            if "is_admin" not in str(exc):
+                raise
+            res = service.upsert_git_project_and_sync(
+                p.actor_id, body.project_id, body.source_kind,
+                repo_url=body.repo_url, branch=body.branch, workdir=body.workdir,
+                description=body.description, tags=body.tags,
+                auto_pull_enabled=body.auto_pull_enabled, pull_interval_minutes=body.pull_interval_minutes,
+                auth_username=body.auth_username, auth_secret=body.auth_secret,
+                auto_deploy=body.auto_deploy, key=idempotency_key,
+            )
         if body.source_kind == "zip":
             deployed_wids: set[str] = set()
+            deploy_failures: list[dict] = []
             if body.auto_deploy and res.get("archive_sha256") and deployment_ledger is not None and not int(res.get("deployed_workers") or 0):
                 deployed_cnt = 0
                 for w in service.list_workers():
@@ -1937,15 +1989,24 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                             deployment_ledger.issue(p.actor_id, w["worker_id"], body.project_id, res["archive_sha256"], f"{idempotency_key[:88]}-gd-{w['worker_id']}"[:128], 86400)
                             deployed_cnt += 1
                             deployed_wids.add(str(w["worker_id"]))
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            deploy_failures.append({
+                                "worker_id": str(w["worker_id"]),
+                                "error": getattr(exc, "code", type(exc).__name__),
+                            })
                 res["deployed_workers"] = deployed_cnt
+                if deploy_failures:
+                    res["deploy_failures"] = deploy_failures
             if res.get("project_version_id") and res.get("archive_sha256") and hasattr(service, "_auto_sync_project_tasks_version"):
-                res["synced_tasks"] = service._auto_sync_project_tasks_version(
-                    p.actor_id, body.project_id, res["project_version_id"], res["archive_sha256"],
-                    f"{idempotency_key[:92]}-gpsync",
-                    deployed_worker_ids=deployed_wids if (body.auto_deploy and deployment_ledger is not None) else None,
-                )
+                try:
+                    res["synced_tasks"] = service._auto_sync_project_tasks_version(
+                        p.actor_id, body.project_id, res["project_version_id"], res["archive_sha256"],
+                        f"{idempotency_key[:92]}-gpsync",
+                        deployed_worker_ids=deployed_wids if (body.auto_deploy and deployment_ledger is not None) else None,
+                    )
+                except Exception as exc:
+                    res["synced_tasks"] = 0
+                    res["sync_error"] = getattr(exc, "code", type(exc).__name__)
         return res
 
     @app.post("/api/v1/projects/{project_id}/git-pull")
@@ -1957,9 +2018,16 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         if len(request.headers.getlist("idempotency-key")) != 1:
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         _check_project_scope(p, project_id)
-        res = service.pull_git_project_now(p.actor_id, project_id, key=idempotency_key)
+        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
+        try:
+            res = service.pull_git_project_now(p.actor_id, project_id, key=idempotency_key, is_admin=(eff_tp == "admin"))
+        except TypeError as exc:
+            if "is_admin" not in str(exc):
+                raise
+            res = service.pull_git_project_now(p.actor_id, project_id, key=idempotency_key)
         if res.get("archive_sha256") and deployment_ledger is not None and not int(res.get("deployed_workers") or 0):
             deployed_cnt = 0
+            deploy_failures: list[dict] = []
             for w in service.list_workers():
                 if w.get("online"):
                     try:
@@ -1968,9 +2036,14 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                             f"{idempotency_key[:88]}-gp-{w['worker_id']}"[:128], 86400,
                         )
                         deployed_cnt += 1
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        deploy_failures.append({
+                            "worker_id": str(w["worker_id"]),
+                            "error": getattr(exc, "code", type(exc).__name__),
+                        })
             res["deployed_workers"] = deployed_cnt
+            if deploy_failures:
+                res["deploy_failures"] = deploy_failures
         return res
 
     @app.get("/api/v1/environments/python-versions")
@@ -2230,10 +2303,49 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
                 raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
         if body.entity_type == "project":
             _check_project_scope(p, body.entity_id)
-        elif body.entity_type == "environment":
-            _check_env_scope(p, body.entity_id)
+        elif body.entity_type == "pyver":
+            if _is_env_scoped(p):
+                in_pl = body.payload or {}
+                target_prof = str(in_pl.get("profile_id") or "").strip()
+                target_path = str(in_pl.get("path") or "").strip()
+                checked_any = False
+                if target_prof:
+                    _check_env_scope(p, target_prof)
+                    checked_any = True
+                wid_part, ver_part = body.entity_id.split(":", 1) if ":" in body.entity_id else ("", "")
+                if wid_part:
+                    rts_all = None
+                    if hasattr(service, "_list_all_runtimes"):
+                        try:
+                            rts_all = service._list_all_runtimes(include_deleted=False)
+                        except Exception:
+                            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+                    elif hasattr(service, "list_environments"):
+                        try:
+                            rts_all = (service.list_environments(100) or {}).get("runtimes", [])
+                        except Exception:
+                            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+                    if isinstance(rts_all, list):
+                        matched_rt = next(
+                            (
+                                r for r in rts_all
+                                if (target_prof and r.get("profile_id") == target_prof)
+                                or (target_path and r.get("worker_id") == wid_part and r.get("python_path") == target_path)
+                                or (not target_prof and not target_path and r.get("worker_id") == wid_part and str(r.get("python_version") or "") == ver_part)
+                            ),
+                            None,
+                        )
+                        if isinstance(matched_rt, dict) and matched_rt.get("profile_id"):
+                            _check_env_scope(p, str(matched_rt["profile_id"]))
+                            checked_any = True
+                if not checked_any:
+                    if wid_part and ver_part:
+                        auto_pid = f"py-{ver_part.replace('.', '')}-{wid_part}"[:64]
+                        _check_env_scope(p, auto_pid)
+                    else:
+                        raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
         elif body.entity_type == "workflow":
-            _enforce_workflow_id_scope(p, body.entity_id)
+            _enforce_workflow_id_scope(p, body.entity_id, allow_create=(body.action == "UPSERT"))
             _enforce_workflow_nodes_scope(p, (body.payload or {}).get("canvas_nodes"))
         elif body.entity_type == "task":
             if _is_project_scoped(p) or _is_env_scoped(p):
@@ -2342,7 +2454,7 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         clean_wf_id = (body.workflow_id or "").strip()
         if clean_wf_id and not clean_wf_id.startswith("new:"):
-            _enforce_workflow_id_scope(p, clean_wf_id)
+            _enforce_workflow_id_scope(p, clean_wf_id, allow_create=True)
         _enforce_workflow_nodes_scope(p, body.canvas_nodes)
         return service.save_taskpyro_visual_workflow(
             p.actor_id, body.workflow_id, body.name,
@@ -2681,53 +2793,85 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     def _enforce_template_project_scope(p: Credential, template_id: str) -> None:
         if not _is_project_scoped(p) and not _is_env_scoped(p):
             return
+        resolved = False
+        proj_id = ""
+        rt_prof = ""
         resolver = getattr(service, "_resolve_template", None)
         tpl = None
         if callable(resolver):
             try:
                 tpl = resolver(template_id)
-            except Exception:
+            except ManagementError as exc:
+                if exc.code != "MANAGEMENT_TEMPLATE_DISABLED":
+                    raise
                 tpl = None
+            except Exception:
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
         if tpl is not None:
-            proj_id = str(getattr(tpl, "project_version_id", "") or "").split("@", 1)[0]
-            if proj_id:
-                _check_project_scope(p, proj_id)
+            resolved = True
+            proj_id = str(getattr(tpl, "project_version_id", "") or "").split("@", 1)[0].strip()
             task_cfg = getattr(tpl, "task", None)
             if isinstance(task_cfg, dict):
                 rt_prof = str(task_cfg.get("runtime_profile") or "").strip()
-                if rt_prof:
-                    _check_env_scope(p, rt_prof)
-        elif hasattr(service, "list_template_catalog"):
-            try:
-                for t_row in (service.list_template_catalog(100) or {}).get("templates", []):
-                    if t_row.get("template_id") == template_id:
-                        proj_id = str(t_row.get("project_version_id") or "").split("@", 1)[0]
-                        if proj_id:
-                            _check_project_scope(p, proj_id)
-                        rt_prof = str(t_row.get("runtime_profile_id") or "").strip()
-                        if rt_prof:
-                            _check_env_scope(p, rt_prof)
-                        break
-            except ManagementError:
-                raise
-            except Exception:
-                pass
+        if (not resolved) or (_is_env_scoped(p) and not rt_prof):
+            cat_row = None
+            if hasattr(service, "get_template_catalog_scope"):
+                try:
+                    cat_row = service.get_template_catalog_scope(template_id)
+                except ManagementError:
+                    raise
+                except Exception:
+                    raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+            elif hasattr(service, "list_template_catalog"):
+                try:
+                    for t_row in (service.list_template_catalog(100) or {}).get("templates", []):
+                        if t_row.get("template_id") == template_id:
+                            cat_row = t_row
+                            break
+                except ManagementError:
+                    raise
+                except Exception:
+                    raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+            if isinstance(cat_row, dict):
+                resolved = True
+                if not proj_id:
+                    proj_id = str(cat_row.get("project_version_id") or "").split("@", 1)[0].strip()
+                if not rt_prof:
+                    rt_prof = str(cat_row.get("runtime_profile_id") or "").strip()
+                    if rt_prof == "-":
+                        rt_prof = ""
+        if not resolved:
+            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+        if _is_project_scoped(p):
+            if not proj_id:
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+            _check_project_scope(p, proj_id)
+        if _is_env_scoped(p) and rt_prof:
+            _check_env_scope(p, rt_prof)
 
     def _enforce_schedule_project_scope(p: Credential, schedule_id: str) -> None:
         if not _is_project_scoped(p) and not _is_env_scoped(p):
             return
         getter = getattr(service, "get_schedule", None)
-        if callable(getter):
-            try:
-                sched = getter(schedule_id)
-            except Exception:
-                sched = None
-            if isinstance(sched, dict):
-                proj_id = str(sched.get("project_version_id") or "").split("@", 1)[0]
-                if proj_id:
-                    _check_project_scope(p, proj_id)
-                if sched.get("template_id"):
-                    _enforce_template_project_scope(p, str(sched["template_id"]))
+        if not callable(getter):
+            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+        try:
+            sched = getter(schedule_id)
+        except Exception:
+            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+        if not isinstance(sched, dict):
+            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+        proj_id = str(sched.get("project_version_id") or "").split("@", 1)[0].strip()
+        tpl_id = str(sched.get("template_id") or "").strip()
+        if _is_project_scoped(p):
+            if proj_id:
+                _check_project_scope(p, proj_id)
+            elif not tpl_id:
+                raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
+        if tpl_id:
+            _enforce_template_project_scope(p, tpl_id)
+        elif _is_env_scoped(p):
+            raise ManagementError("MANAGEMENT_FORBIDDEN", 403)
 
     @app.post("/api/v1/runs", status_code=201)
     def create(
@@ -2884,7 +3028,12 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         return list(p.allowed_projects)
 
     def metric_operator(p: Credential = Depends(operator)):
-        if p.tp_role != 'admin' and '/metrics' not in p.allowed_paths and '*' not in p.allowed_paths:
+        if (
+            p.tp_role != 'admin'
+            and '/' not in p.allowed_paths
+            and '/metrics' not in p.allowed_paths
+            and '*' not in p.allowed_paths
+        ):
             raise ManagementError('MANAGEMENT_FORBIDDEN', 403)
         return p
 
@@ -2987,8 +3136,15 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
         if project_id:
             _check_project_scope(p, project_id)
         res = service.list_managed_files(limit, namespace=namespace, project_id=project_id)
-        if _is_project_scoped(p) and isinstance(res, dict) and isinstance(res.get("files"), list):
-            res = dict(res, files=[f for f in res["files"] if _is_project_allowed(p, f.get("project_id"))])
+        if _is_project_scoped(p) and isinstance(res, dict):
+            scoped_res = dict(res)
+            if isinstance(res.get("files"), list):
+                scoped_res["files"] = [f for f in res["files"] if _is_project_allowed(p, f.get("project_id"))]
+            if isinstance(res.get("quotas"), list):
+                scoped_res["quotas"] = [q for q in res["quotas"] if _is_project_allowed(p, q.get("project_id"))]
+            elif isinstance(res.get("quotas"), dict):
+                scoped_res["quotas"] = {k: v for k, v in res["quotas"].items() if _is_project_allowed(p, k)}
+            res = scoped_res
         return res
 
     @app.get("/api/v1/files/{file_id}")
@@ -3524,37 +3680,6 @@ def create_app(service, credentials: tuple[Credential, ...], *, worker_authentic
     @app.get("/spiderpro/redesign.css", include_in_schema=False)
     def ui_redesign_css(request: Request):
         return _serve_spiderpro_asset(request, "redesign.css", "text/css")
-
-    def _enforce_run_project_scope(p: Credential, run_id: str, *, allow_missing: bool = True) -> None:
-        eff_tp = p.tp_role or ("admin" if p.role == "operator" else "readonly")
-        if eff_tp == "admin" or not p.allowed_projects or "*" in p.allowed_projects:
-            return
-        scope_getter = getattr(service, "get_run_project_scope", None)
-        if callable(scope_getter):
-            try:
-                proj_id = scope_getter(run_id)
-            except ManagementError:
-                if not allow_missing:
-                    raise
-                proj_id = None
-            if proj_id is None:
-                return
-            if isinstance(proj_id, str):
-                if proj_id:
-                    _check_project_scope(p, proj_id)
-                return
-        getter = getattr(service, "get_run", None)
-        if callable(getter):
-            try:
-                r_obj = getter(run_id)
-            except ManagementError:
-                if not allow_missing:
-                    raise
-                r_obj = None
-            if isinstance(r_obj, dict):
-                proj_id = str(r_obj.get("project_version_id") or "").split("@", 1)[0]
-                if proj_id:
-                    _check_project_scope(p, proj_id)
 
     @app.post("/api/v1/runs/{run_id}/cancel", status_code=202)
     def cancel(run_id: str, p: Credential = Depends(operator)):

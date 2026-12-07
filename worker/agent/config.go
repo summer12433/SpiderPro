@@ -160,9 +160,6 @@ func (c Config) Validate() error {
 			return errors.New("WORKER_AGENT_KEY_PERMISSIONS_INVALID")
 		}
 	}
-	if c.HeartbeatInterval < 0 || c.HeartbeatInterval > 5*time.Minute {
-		return errors.New("WORKER_AGENT_HEARTBEAT_INTERVAL_INVALID")
-	}
 	if c.ReconnectBackoffInitial <= 0 || c.ReconnectBackoffMax < c.ReconnectBackoffInitial ||
 		c.ReconnectBackoffMax > 30*time.Minute {
 		return errors.New("WORKER_AGENT_BACKOFF_INVALID")
@@ -171,6 +168,9 @@ func (c Config) Validate() error {
 		if value <= 0 || value > 30*time.Minute {
 			return errors.New("WORKER_AGENT_TIMEOUT_INVALID")
 		}
+	}
+	if c.HeartbeatInterval <= 0 || c.HeartbeatInterval > 5*time.Minute || c.HeartbeatInterval >= c.RecvTimeout {
+		return errors.New("WORKER_AGENT_HEARTBEAT_INTERVAL_INVALID")
 	}
 	if c.MaxConcurrentTasks < 1 || c.MaxConcurrentTasks > maxAllowedConcurrent {
 		return errors.New("WORKER_AGENT_CONCURRENCY_INVALID")

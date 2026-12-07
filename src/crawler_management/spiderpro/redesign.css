@@ -5760,6 +5760,55 @@ textarea {
   border-color: var(--sp-accent) !important;
   box-shadow: 0 0 0 2px var(--sp-accent), 0 10px 28px rgba(59, 130, 246, 0.24) !important;
 }
+.tp-wfc-node-card.tp-wfc-node-done {
+  border: 1.5px solid #22c55e !important;
+  background: #f0fdf4 !important;
+}
+.tp-wfc-node-card.tp-wfc-node-fail {
+  border: 1.5px solid #ef4444 !important;
+  background: #fef2f2 !important;
+}
+#app-shell:not(.light-theme) .tp-wfc-node-card.tp-wfc-node-done {
+  border: 1.5px solid rgba(52, 211, 153, 0.65) !important;
+  background: rgba(6, 78, 59, 0.44) !important;
+  color: #ecfdf5 !important;
+}
+#app-shell:not(.light-theme) .tp-wfc-node-card.tp-wfc-node-done small {
+  color: #a7f3d0 !important;
+}
+#app-shell:not(.light-theme) .tp-wfc-node-card.tp-wfc-node-fail {
+  border: 1.5px solid rgba(248, 113, 113, 0.72) !important;
+  background: rgba(127, 29, 29, 0.44) !important;
+  color: #fef2f2 !important;
+}
+#app-shell:not(.light-theme) .tp-wfc-node-card.tp-wfc-node-fail small {
+  color: #fecaca !important;
+}
+#app-shell:not(.light-theme) .tp-wfc-palette-btn {
+  background: rgba(30, 41, 59, 0.88) !important;
+  border-color: rgba(148, 163, 184, 0.36) !important;
+  color: #e2e8f0 !important;
+}
+#app-shell:not(.light-theme) .tp-wfc-palette-btn:hover {
+  border-color: #38bdf8 !important;
+  background: rgba(14, 165, 233, 0.18) !important;
+  color: #f8fafc !important;
+}
+#app-shell:not(.light-theme) .tp-wfrt-final-bar {
+  background: rgba(15, 23, 42, 0.84) !important;
+  border-color: rgba(148, 163, 184, 0.24) !important;
+  color: #e2e8f0 !important;
+}
+#app-shell:not(.light-theme) .tp-wfh-run-card {
+  background: rgba(15, 23, 42, 0.88) !important;
+  border-color: rgba(148, 163, 184, 0.24) !important;
+  color: #e2e8f0 !important;
+}
+#app-shell:not(.light-theme) .tp-wfh-err-box {
+  background: rgba(127, 29, 29, 0.34) !important;
+  border-color: rgba(248, 113, 113, 0.44) !important;
+  color: #fecaca !important;
+}
 .tp-wfc-floating-dock {
   border-radius: 999px !important;
   background: var(--sp-glass-strong) !important;
@@ -9865,12 +9914,16 @@ main > .page {
 
 /* 9.9 Nodes: 2-Col < 1160px, 2-Col Modal Form Grid, Modal Subtitle Clearance & Disabled Card */
 @media (max-width: 1160px) {
-  .tp-dist-cards-grid.tp-dist-cols-3 {
+  .tp-dist-cards-grid.tp-dist-cols-3,
+  .tp-dist-cards-grid.tp-dist-cols-4,
+  .tp-dist-cards-grid.tp-dist-cols-6 {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
   }
 }
 @media (max-width: 720px) {
-  .tp-dist-cards-grid.tp-dist-cols-3 {
+  .tp-dist-cards-grid.tp-dist-cols-3,
+  .tp-dist-cards-grid.tp-dist-cols-4,
+  .tp-dist-cards-grid.tp-dist-cols-6 {
     grid-template-columns: 1fr !important;
   }
 }

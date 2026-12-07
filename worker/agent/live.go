@@ -93,23 +93,22 @@ func (j *Journal) finishLive(ctx context.Context, id string, terminal *v2.Worker
 	})
 }
 
-func (a *Agent) persistLiveExecution(ctx context.Context, item *attempt, result RunResult) error {
+func (a *Agent) persistLiveExecution(ctx context.Context, item *attempt, result RunResult) (*v2.WorkerTaskMessage, error) {
 	if err := validateRunResult(result); err != nil {
-		return err
+		return nil, err
 	}
 	if len(result.Stdout) > 0 || len(result.Stderr) > 0 {
-		return errors.New("WORKER_LIVE_RESULT_DUPLICATES_OUTPUT")
+		return nil, errors.New("WORKER_LIVE_RESULT_DUPLICATES_OUTPUT")
 	}
 	if result.Status == v2.TerminalStatus_SUCCEEDED && !item.startedLocally.Load() {
-		return errors.New("WORKER_AGENT_START_REQUIRED")
+		return nil, errors.New("WORKER_AGENT_START_REQUIRED")
 	}
 	terminal, err := workerMessage(item.offer.Envelope, &v2.WorkerTaskMessage_TerminalReport{TerminalReport: &v2.TerminalReport{Status: result.Status, ExitCode: result.ExitCode, Failure: result.Failure}})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err = a.journal.finishLive(ctx, item.offer.Envelope.DispatchId, terminal); err != nil {
-		return err
+		return nil, err
 	}
-	item.terminal = terminal
-	return nil
+	return terminal, nil
 }

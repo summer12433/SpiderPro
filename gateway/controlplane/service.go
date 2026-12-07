@@ -141,6 +141,8 @@ func (s *Service) RequestCancel(ctx context.Context, principal identity.Principa
 	return s.sendCancel(ctx, principal, dispatchID, reason)
 }
 
+const maxCancelDeliveryDrain = 32
+
 // RequestCancelOperator persists an operator/admin cancellation intent first,
 // then sends the same bound downstream CancelTask when a Worker session is
 // available. A downstream failure never rolls back the durable intent.
@@ -149,11 +151,11 @@ func (s *Service) RequestCancelOperator(ctx context.Context, principal OperatorP
 		return errors.New("controlplane is unavailable")
 	}
 	if store, ok := s.backend.(IntentStore); ok {
-		if _, err := store.EnqueueOperatorCancelIntent(ctx, principal, dispatchID, reason); err != nil {
+		intent, err := store.EnqueueOperatorCancelIntent(ctx, principal, dispatchID, reason)
+		if err != nil {
 			return err
 		}
-		_, err := s.RetryOnce(ctx, 30*time.Second, 5*time.Second)
-		return err
+		return s.deliverEnqueuedIntent(ctx, store, intent, 30*time.Second, 5*time.Second)
 	}
 	backend, ok := s.backend.(OperatorBackend)
 	if !ok {
@@ -166,6 +168,53 @@ func (s *Service) RequestCancelOperator(ctx context.Context, principal OperatorP
 		return err
 	}
 	return s.sendCancelOperator(ctx, principal, dispatchID, reason)
+}
+
+func (s *Service) deliverEnqueuedIntent(ctx context.Context, store IntentStore, target ControlIntent, lease, retryDelay time.Duration) error {
+	if s.downstream == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	for i := 0; i < maxCancelDeliveryDrain; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		intent, claimed, err := s.retryOnceIntent(ctx, store, lease, retryDelay)
+		if !claimed {
+			return err
+		}
+		if target.IntentID == "" || intent.IntentID == target.IntentID {
+			return err
+		}
+		if err != nil && err.Error() != "CONTROL_DOWNSTREAM_SEND_FAILED" {
+			return err
+		}
+		if _, dup := seen[intent.IntentID]; dup {
+			break
+		}
+		seen[intent.IntentID] = struct{}{}
+	}
+	// If other ready intents filled the bounded drain budget ahead of target,
+	// deliver target directly with its stable MessageID so an online worker
+	// cancels immediately while the background relay reconciles idempotently.
+	return s.sendIntentDirect(ctx, store, target)
+}
+
+func (s *Service) sendIntentDirect(ctx context.Context, store IntentStore, intent ControlIntent) error {
+	binding, err := store.ControlBindingForIntent(ctx, intent)
+	if err != nil {
+		return nil
+	}
+	task, err := controlMessageWithID(binding, &agentv2.MasterTaskMessage_CancelTask{
+		CancelTask: &agentv2.CancelTask{ReasonCode: intent.ReasonCode},
+	}, intent.MessageID)
+	if err != nil {
+		return err
+	}
+	if err := s.downstream.SendTask(ctx, binding.WorkerID, task); err != nil {
+		return errors.New("CONTROL_DOWNSTREAM_SEND_FAILED")
+	}
+	return nil
 }
 
 // RetryOnce claims one durable operator intent and attempts its downstream
@@ -181,40 +230,45 @@ func (s *Service) RetryOnce(ctx context.Context, lease, retryDelay time.Duration
 	if !ok || s.downstream == nil {
 		return false, nil
 	}
+	_, claimed, err := s.retryOnceIntent(ctx, store, lease, retryDelay)
+	return claimed, err
+}
+
+func (s *Service) retryOnceIntent(ctx context.Context, store IntentStore, lease, retryDelay time.Duration) (ControlIntent, bool, error) {
 	claimID, err := controlUUID()
 	if err != nil {
-		return false, errors.New("CONTROL_CLAIM_ID_FAILED")
+		return ControlIntent{}, false, errors.New("CONTROL_CLAIM_ID_FAILED")
 	}
 	intent, claimed, err := store.ClaimNextControlIntent(ctx, claimID, lease)
 	if err != nil || !claimed {
-		return claimed, err
+		return intent, claimed, err
 	}
 	binding, err := store.ControlBindingForIntent(ctx, intent)
 	if err != nil {
 		_, markErr := store.MarkControlIntentStale(ctx, intent.IntentID, intent.ClaimID, stableOperatorError(err))
 		if markErr != nil {
-			return true, markErr
+			return intent, true, markErr
 		}
-		return true, nil
+		return intent, true, nil
 	}
 	task, err := controlMessageWithID(binding, &agentv2.MasterTaskMessage_CancelTask{
 		CancelTask: &agentv2.CancelTask{ReasonCode: intent.ReasonCode},
 	}, intent.MessageID)
 	if err != nil {
-		return true, err
+		return intent, true, err
 	}
 	if err := s.downstream.SendTask(ctx, binding.WorkerID, task); err != nil {
 		delay := controlRetryDelay(retryDelay, intent.AttemptCount)
 		_, releaseErr := store.ReleaseControlIntent(ctx, intent.IntentID, intent.ClaimID, delay, "CONTROL_DOWNSTREAM_SEND_FAILED")
 		if releaseErr != nil {
-			return true, releaseErr
+			return intent, true, releaseErr
 		}
-		return true, errors.New("CONTROL_DOWNSTREAM_SEND_FAILED")
+		return intent, true, errors.New("CONTROL_DOWNSTREAM_SEND_FAILED")
 	}
 	if _, err := store.MarkControlIntentDelivered(ctx, intent.IntentID, intent.ClaimID); err != nil {
-		return true, err
+		return intent, true, err
 	}
-	return true, nil
+	return intent, true, nil
 }
 
 // controlRetryDelay applies bounded exponential backoff on repeated downstream
