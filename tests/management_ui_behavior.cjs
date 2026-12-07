@@ -41,6 +41,7 @@ function setup(handler = () => ({})) {
     const node = new Element(match[1]);
     if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
     if (match[2].includes("data-write")) node.dataset.write = "true";
+    if (match[2].includes("data-admin")) node.dataset.admin = "true";
     const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
     if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
     node.hidden = /\shidden\b/.test(match[2]);
@@ -2968,6 +2969,7 @@ test("real-browser login loads visible dashboard first, defers heavy tabs, and p
     const node = new Element(match[1]);
     if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
     if (match[2].includes("data-write")) node.dataset.write = "true";
+    if (match[2].includes("data-admin")) node.dataset.admin = "true";
     const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
     if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
     node.hidden = /\shidden\b/.test(match[2]);
@@ -3078,6 +3080,7 @@ test("bridge-session boot avoids stale-actor dashOps race, renders activity befo
     const node = new Element(match[1]);
     if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
     if (match[2].includes("data-write")) node.dataset.write = "true";
+    if (match[2].includes("data-admin")) node.dataset.admin = "true";
     const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
     if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
     node.hidden = /\shidden\b/.test(match[2]);
@@ -3199,6 +3202,7 @@ test("real browser suppresses duplicate throughput titles, Escape hides tooltip,
     node.style = {};
     if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
     if (match[2].includes("data-write")) node.dataset.write = "true";
+    if (match[2].includes("data-admin")) node.dataset.admin = "true";
     const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
     if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
     node.hidden = /\shidden\b/.test(match[2]);
@@ -3579,6 +3583,7 @@ function setupRealBrowserHarness(fetchHandler, extra = {}) {
     node.style = {};
     if (match[1] === "table" || match[3] === "template-detail") node.tBodies = [new Element("tbody")];
     if (match[2].includes("data-write")) node.dataset.write = "true";
+    if (match[2].includes("data-admin")) node.dataset.admin = "true";
     const page = match[2].match(/data-(?:page|view)="([^"]+)"/);
     if (page) node.dataset[match[2].includes("data-page") ? "page" : "view"] = page[1];
     node.hidden = /\shidden\b/.test(match[2]);
@@ -3594,12 +3599,17 @@ function setupRealBrowserHarness(fetchHandler, extra = {}) {
   const docEl = { lang: "zh-CN" };
   const scheduledTimeouts = [];
   const clearedTimeouts = [];
+  const historyHashes = [];
+  const downloadedBlobs = [];
   let timerSeq = 100;
+  const winLoc = { origin: "http://127.0.0.1:8080", hash: extra.hash || "#/overview" };
+  const docBody = new Element("body");
+  docBody.removeChild = (node) => { const idx = docBody.children.indexOf(node); if (idx >= 0) docBody.children.splice(idx, 1); return node; };
   const context = vm.createContext({
     document: {
       hidden: false,
       documentElement: docEl,
-      body: new Element("body"),
+      body: docBody,
       activeElement: null,
       addEventListener: () => {},
       querySelector: extra.querySelector || (() => null),
@@ -3616,9 +3626,16 @@ function setupRealBrowserHarness(fetchHandler, extra = {}) {
         sel === "[data-write]" ? [...nodes.values()].filter((n) => n.dataset.write) :
         sel === ".nav-item" ? [...nodes.values()].filter((n) => n.dataset.page) : []),
     },
+    Node: Element,
     window: {
-      location: { origin: "http://127.0.0.1:8080", hash: extra.hash || "#/overview" },
-      history: { replaceState: () => {} },
+      location: winLoc,
+      history: {
+        replaceState: (_s, _t, url) => {
+          const next = String(url || "");
+          historyHashes.push(next);
+          if (next.startsWith("#")) winLoc.hash = next;
+        },
+      },
       addEventListener: () => {},
       removeEventListener: () => {},
       scrollTo: () => {},
@@ -3649,8 +3666,8 @@ function setupRealBrowserHarness(fetchHandler, extra = {}) {
     },
     Event,
     CustomEvent: class CustomEvent extends Event {},
-    URL: { createObjectURL: () => "blob:mock", revokeObjectURL: () => {} },
-    Blob: class Blob {},
+    URL: { createObjectURL: (b) => { downloadedBlobs.push(b); return "blob:mock"; }, revokeObjectURL: () => {} },
+    Blob: class Blob { constructor(parts = [], opts = {}) { this.parts = parts; this.opts = opts; this.textContent = parts.map((p) => String(p)).join(""); } },
     FormData: class FormData {},
     AbortController,
     crypto: webcrypto,
@@ -3677,6 +3694,8 @@ function setupRealBrowserHarness(fetchHandler, extra = {}) {
     docEl,
     scheduledTimeouts,
     clearedTimeouts,
+    historyHashes,
+    downloadedBlobs,
     run: (code) => vm.runInContext(code, context),
   };
 }
@@ -3781,18 +3800,27 @@ test("Tab 2 metrics skeleton, SWR 8s TTL, telemetry_hydrating 1.5s refetch, Retr
   await coldPromise;
   assert.match(h.nodes.get("metrics-status").textContent, /2\/10/, "hydrating state must surface progress count");
   assert.ok(h.scheduledTimeouts.some((t) => t.ms === 1500), "telemetry_hydrating must schedule 1500ms refetch");
+  assert.notEqual(h.run("metricsHydrateTimer"), null, "scheduleMetricsLivePoll must NOT kill active metricsHydrateTimer");
 
   // 3. Leaving Tab 2 clears live & hydrate timers
   h.run('switchTpDashTab("overview")');
   assert.equal(h.run("metricsHydrateTimer"), null, "leaving Tab 2 must clear metricsHydrateTimer");
   assert.equal(h.run("metricsLivePollTimer"), null, "leaving Tab 2 must clear metricsLivePollTimer");
 
-  // 4. Returning to Tab 2 within 8s TTL keeps SWR cache and skips redundant fetch
+  // 4. Returning to Tab 2 while telemetry_hydrating is true bypasses TTL to finish hydration;
+  //    then returning within 8s TTL on settled cache skips redundant fetch AND resumes polling
+  h.run('tpActiveDashTab = "perf";');
+  nextMode = "ok";
+  const callsBeforeHydrateBypass = metricsCalls;
+  await h.run("loadMetrics({ respectTtl: true })");
+  assert.equal(metricsCalls, callsBeforeHydrateBypass + 1, "telemetry_hydrating=true must bypass 8s TTL to complete hydration");
+  h.run('switchTpDashTab("overview")');
+  assert.equal(h.run("metricsIdleWatchTimer"), null, "leaving Tab 2 must clear idle watcher");
   h.run('tpActiveDashTab = "perf";');
   const beforeCalls = metricsCalls;
-  nextMode = "ok";
   await h.run("loadMetrics({ respectTtl: true })");
-  assert.equal(metricsCalls, beforeCalls, "8s fresh TTL must skip redundant /metrics/overview request");
+  assert.equal(metricsCalls, beforeCalls, "8s fresh TTL on settled metrics must skip redundant /metrics/overview request");
+  assert.notEqual(h.run("metricsIdleWatchTimer"), null, "SWR TTL hit on Tab 2 return must restart live/idle polling");
 
   // 5. buildGranularityBuckets must NOT fall back to cache.runs when recent_runs is []
   const emptyBuckets = h.run(`
@@ -3940,5 +3968,433 @@ test("Projects SHA collision fix, Cmd+K RBAC + keyboard nav, EN Settings subpane
   assert.match(h.nodes.get("tp-wfrt-detail-pre").textContent, /未被执行/);
   await h.nodes.get("tp-wfrt-detail-close").click();
   assert.equal(h.nodes.get("tp-wfrt-node-detail").hidden, true);
+  h.run("resetWorkspaceSessionState();");
+});
+
+
+test("P0 v1.0.30: publishEditedVersionNow reads deployed_workers, Alerts/Bot tabs survive fresh login reset & null cache, and Tab 2 hydrating timer finishes hydration", async () => {
+  // 1. publishEditedVersionNow reads deployed_workers
+  const s = setup((url, opts) => {
+    if (opts?.method === "POST" && url.endsWith("/versions/from-edits")) {
+      return { project_id: "proj-x", project_version_id: "proj-x@" + "e".repeat(64), archive_sha256: "e".repeat(64), file_count: 1, deployed_workers: 3 };
+    }
+    return { projects: [], versions: [], workers: [], templates: [] };
+  });
+  s.nodes.get("project-id").value = "proj-x";
+  s.nodes.get("edit-file-path").value = "main.py";
+  s.nodes.get("edit-file-content").value = "print('ok')\n";
+  s.nodes.get("edit-auto-deploy").checked = true;
+  await s.run("publishEditedVersionNow()");
+  assert.match(s.nodes.get("edit-version-status").textContent, /已自动分发至 3 台在线节点/);
+
+  // 2. Alerts Center & Bot/SMTP tabs never crash after resetWorkspaceSessionState() or explicit null tpAiSettingsCache
+  let metricsSeq = 0;
+  const h = setupRealBrowserHarness((url) => {
+    if (url.startsWith("/api/v1/spiderpro/alerts-overview")) {
+      return {
+        monitoring_enabled: true,
+        online_workers: 2,
+        total_workers: 2,
+        notification: { enabled: true, notify_on_failure: true },
+        node_check: { enabled: true, interval_hours: 2 },
+        smtp: { configured: true, enabled: true, smtp_host: "smtp.example.com", smtp_port: 465, to_emails: "ops@example.com" },
+        channels: [{ name: "飞书机器人", configured: true, enabled: true }],
+        events: [{ occurred_at: "2026-12-07T00:00:00Z", event_kind: "RUN_FAILED", target: "t1", channels: "SMTP", status: "DELIVERED", summary: "ok" }],
+      };
+    }
+    if (url.startsWith("/api/v1/metrics")) {
+      metricsSeq += 1;
+      return {
+        summary: { total_runs: 5, active_runs: 0 },
+        by_project: [], by_worker: [], hourly_series: [], recent_runs: [],
+        telemetry_hydrating: metricsSeq === 1,
+        telemetry_hydrated_count: metricsSeq === 1 ? 1 : 5,
+        telemetry_total_count: 5,
+      };
+    }
+    if (url.startsWith("/api/v1/ai/settings")) return { providers: [], bots: [] };
+    if (url.startsWith("/api/v1/ai/messages")) return { messages: [] };
+    if (url.startsWith("/api/v1/settings/email")) return { smtp_host: "smtp.example.com", smtp_port: 465, enabled: true, to_emails: "ops@example.com" };
+    return {};
+  });
+
+  h.run('role = "operator"; tpRole = "admin"; resetWorkspaceSessionState();');
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run("tpAiSettingsCache"))), { providers: [], bots: [] });
+  await h.run("loadTpCleanAlertsCenter()");
+  assert.equal(h.nodes.get("tp-alt-kpi-state").textContent, "守护中");
+  assert.equal(h.nodes.get("tp-alt-kpi-channels").textContent, "2");
+  assert.equal(h.nodes.get("tp-alt-kpi-events").textContent, "1");
+
+  // Even if tpAiSettingsCache is explicitly nulled, Alerts render & Bot/SMTP tab switch succeed without TypeError
+  h.run('tpAiSettingsCache = null;');
+  h.run('switchSpAlertsSubTab("bots", "smtp");');
+  assert.equal(h.nodes.get("tp-bot-smtp-pane").hidden, false);
+  h.run('tpAiSettingsCache = null; renderTpCleanAlertsCenter({ monitoring_enabled: false, online_workers: 0, total_workers: 1, smtp: { smtp_host: "mx.local", to_emails: "a@b.c", enabled: true }, channels: [], events: [] });');
+  assert.equal(h.run("tpAiSettingsCache.smtp.smtp_host"), "mx.local");
+
+  // 3. Tab 2 telemetry_hydrating 1.5s timer survives loadMetrics and fires hydration completion
+  h.run('currentPage = "dashboard"; tpActiveDashTab = "perf"; cache.metrics = null; metricsLastLoadedAt = 0;');
+  await h.run("loadMetrics({ force: true })");
+  const hydrateId = h.run("metricsHydrateTimer");
+  assert.notEqual(hydrateId, null, "metricsHydrateTimer must remain armed when telemetry_hydrating=true");
+  assert.equal(h.clearedTimeouts.includes(hydrateId), false, "metricsHydrateTimer must NOT be cleared synchronously");
+  const hydrateCb = h.scheduledTimeouts.find((t) => t.id === hydrateId);
+  assert.ok(hydrateCb && hydrateCb.ms === 1500);
+  hydrateCb.fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(metricsSeq, 2, "1.5s hydrate callback must execute second /api/v1/metrics call");
+  assert.equal(h.run("cache.metrics.telemetry_hydrating"), false);
+  assert.notEqual(h.run("metricsIdleWatchTimer"), null, "settled idle Tab 2 must start idle poll after hydration finishes");
+  h.run("resetWorkspaceSessionState();");
+});
+
+
+test("P1 v1.0.30: Workflow Canvas cron/draft & unloaded-env preservation, #sp-gov-subnav RBAC+i18n, and Pro IDE dirtyPaths leave guard", async () => {
+  const savedPayloads = [];
+  const govPills = [
+    Object.assign(new Element("button"), { className: "sp-subnav-pill", textContent: "告警与通知", dataset: { spGov: "alerts", spTarget: "alerts" } }),
+    Object.assign(new Element("button"), { className: "sp-subnav-pill", textContent: "全局变量", dataset: { spGov: "envvar", spSettings: "envvar" } }),
+    Object.assign(new Element("button"), { className: "sp-subnav-pill", textContent: "权限与审计", dataset: { spGov: "access", spTarget: "access" } }),
+    Object.assign(new Element("button"), { className: "sp-subnav-pill", textContent: "系统维护", dataset: { spGov: "maintenance", spSettings: "maintenance" } }),
+  ];
+  const h = setupRealBrowserHarness((url, opts) => {
+    if (opts?.method === "POST" && url === "/api/v1/spiderpro/workflows/save") {
+      const body = JSON.parse(opts.body);
+      savedPayloads.push(body);
+      return { workflow_id: body.workflow_id, version_tag: "v2" };
+    }
+    if (url.startsWith("/api/v1/workflows")) return { workflows: [] };
+    return {};
+  });
+  h.nodes.get("sp-gov-subnav").querySelectorAll = (sel) => (sel === ".sp-subnav-pill" ? govPills : []);
+
+  // 1 & 2. Workflow Canvas preserves cron_expr, published=false draft, and nd.env_id/nd.worker_id before catalogs load
+  h.run(`
+    role = "operator";
+    tpRole = "admin";
+    cache.workers = [];
+    cache.runtimes = [];
+    tpDistEnvsCache = [];
+    openTpProWorkflowCanvas({
+      workflow_id: "wf-draft-cron",
+      name: "Draft Cron Flow",
+      description: "keep cron",
+      exec_mode: "SEQ",
+      cron_expr: "15 3 * * *",
+      published: false,
+      canvas_nodes: [
+        { node_id: "start_1", node_type: "start", label: "开始", x: 30, y: 120 },
+        { node_id: "script_1", node_type: "script", label: "抓取", x: 240, y: 120, worker_id: "win-node-9", env_id: "win-py311", project_id: "proj-saved", command: "python main.py" },
+        { node_id: "end_1", node_type: "end", label: "结束", x: 520, y: 120 },
+      ],
+      canvas_edges: [{ from: "start_1", to: "script_1" }, { from: "script_1", to: "end_1" }],
+    });
+  `);
+  assert.equal(h.run('tpWfcState.nodes.find((n) => n.node_id === "script_1").env_id'), "win-py311", "unloaded catalogs must NOT wipe nd.env_id");
+  assert.equal(h.nodes.get("tp-wfci-worker").value, "win-node-9", "unloaded workers must preserve saved worker_id via ensureSelectOptionExists");
+  assert.equal(h.nodes.get("tp-wfci-env").value, "win-py311", "unloaded runtimes must preserve saved env_id in inspector select");
+
+  // Once runtimes finish loading, Inspector keeps matching env_id instead of replacing with matched[0]
+  h.run(`
+    cache.workers = [{ worker_id: "win-node-9", online: true }];
+    cache.runtimes = [
+      { profile_id: "win-py310", worker_id: "win-node-9", enabled: true },
+      { profile_id: "win-py311", worker_id: "win-node-9", enabled: true },
+    ];
+    renderTpWfcInspector();
+  `);
+  assert.equal(h.run('tpWfcState.nodes.find((n) => n.node_id === "script_1").env_id'), "win-py311");
+  assert.equal(h.nodes.get("tp-wfci-env").value, "win-py311");
+
+  await h.run("saveTpProWorkflowCanvasNow()");
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].cron_expr, "15 3 * * *", "Canvas save must preserve cron_expr");
+  assert.equal(savedPayloads[0].published, false, "Canvas save must preserve draft published=false");
+
+  // 3. Governance subnav (#sp-gov-subnav) RBAC hiding + EN i18n
+  h.run('applyAllowedPathsGuard(["/alerts"], "user");');
+  assert.equal(govPills[0].hidden, false, "alerts pill visible for /alerts user");
+  assert.equal(govPills[1].hidden, true, "envvar pill hidden without /settings");
+  assert.equal(govPills[2].hidden, true, "access pill hidden without /users or /audit");
+  assert.equal(govPills[3].hidden, true, "maintenance pill hidden without /settings");
+  h.run('tpUiLang = "en"; applyTpLanguageLabels();');
+  assert.deepEqual(govPills.map((p) => p.textContent), ["Alerts", "Env Vars", "Access & Audit", "Maintenance"]);
+  h.run('tpUiLang = "zh"; applyTpLanguageLabels();');
+  assert.deepEqual(govPills.map((p) => p.textContent), ["告警与通知", "全局变量", "权限与审计", "系统维护"]);
+
+  // 4. Pro Web IDE unsaved-changes guard checks dirtyPaths/deletedPaths & #tp-pide-to-task-btn avoids double confirm
+  h.run(`
+    role = "operator";
+    tpRole = "admin";
+    currentPage = "projects";
+    $("tp-pro-ide-workspace").hidden = false;
+    tpProIdeState.mode = "project";
+    tpProIdeState.projectId = "proj-ide";
+    tpProIdeState.dirty = true;
+    tpProIdeState.dirtyPaths = new Set(["main.py"]);
+    tpProIdeState.deletedPaths = new Set(["old.py"]);
+    globalThis.__confirmCalls = 0;
+    globalThis.__confirmNext = false;
+    spConfirm = async () => { globalThis.__confirmCalls += 1; return globalThis.__confirmNext; };
+  `);
+  h.run('showPage("runs");');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.run("globalThis.__confirmCalls"), 1, "dirtyPaths/deletedPaths must trigger leave confirmation");
+  assert.equal(h.run("currentPage"), "projects", "cancelling confirm must keep user in IDE");
+
+  // Confirming leave clears dirtyPaths, deletedPaths, dirty=false and navigates
+  h.run('globalThis.__confirmNext = true; showPage("runs");');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.run("currentPage"), "runs");
+  assert.equal(h.run("tpProIdeState.dirtyPaths.size"), 0);
+  assert.equal(h.run("tpProIdeState.deletedPaths.size"), 0);
+  assert.equal(h.run("tpProIdeState.dirty"), false);
+
+  // #tp-pide-to-task-btn prompts exactly ONCE (passes { forceLeaveIde: true })
+  h.run(`
+    currentPage = "projects";
+    $("tp-pro-ide-workspace").hidden = false;
+    tpProIdeState.mode = "project";
+    tpProIdeState.projectId = "proj-ide";
+    tpProIdeState.dirty = true;
+    tpProIdeState.dirtyPaths = new Set(["main.py"]);
+    globalThis.__confirmCalls = 0;
+    globalThis.__confirmNext = true;
+  `);
+  await h.nodes.get("tp-pide-to-task-btn").click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.run("globalThis.__confirmCalls"), 1, "#tp-pide-to-task-btn must confirm once without double confirm from showPage");
+  assert.equal(h.run("currentPage"), "runs");
+  h.run("resetWorkspaceSessionState();");
+});
+
+
+test("P1 v1.0.30: exportRunLogsNow extracts plain log_text & resetWorkspaceSessionState / restoreDefaultAdminNow scrub all workspace state", async () => {
+  const h = setupRealBrowserHarness((url) => {
+    if (url === "/api/v1/runs/run-plain-1/logs/download") {
+      return { run_id: "run-plain-1", log_text: "LINE 1\nLINE 2 中文\n" };
+    }
+    if (url === "/api/v1/runs/run-missing-2/logs/download") {
+      return { run_id: "run-missing-2" };
+    }
+    if (url === "/api/v1/users/bridge-resume") return { ok: true };
+    if (url === "/api/v1/me") return { actor_id: "admin", name: "admin", role: "operator", tp_role: "admin", allowed_paths: ["*"] };
+    if (url === "/api/v1/users") return { users: [] };
+    return {};
+  }, {
+    querySelector: (sel) => (sel === 'meta[name="crawler-bridge-session"]' ? { getAttribute: () => "logged_out" } : null),
+  });
+
+  // 1. exportRunLogsNow downloads body.log_text (not raw JSON) and falls back if log_text missing
+  h.run('cookieSessionActive = true; role = "operator"; tpRole = "admin"; selectedRun = { run_id: "run-plain-1", worker_id: "w1", state: "SUCCEEDED" }; exportRunLogsNow();');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h.downloadedBlobs.length, 1);
+  assert.equal(h.downloadedBlobs[0].textContent, "LINE 1\nLINE 2 中文\n");
+  assert.doesNotMatch(h.downloadedBlobs[0].textContent, /^\s*\{/, "downloaded log must NOT be raw JSON");
+  assert.match(h.nodes.get("detail-status").textContent, /已导出完整日志/);
+
+  h.run('selectedRun = { run_id: "run-missing-2", worker_id: "w1", state: "SUCCEEDED" }; $("log-stdout").textContent = "buffered-fallback"; exportRunLogsNow();');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h.downloadedBlobs.length, 2);
+  assert.match(h.downloadedBlobs[1].textContent, /buffered-fallback/);
+
+  // 2. resetWorkspaceSessionState clears Pro IDE, Workflow canvas, focus mode, selections, caches, drawers, and identity/paths
+  h.run(`
+    tpProIdeState.projectId = "secret-proj";
+    tpProIdeState.files.set("secret.py", "TOKEN=123");
+    tpProIdeState.dirtyPaths.add("secret.py");
+    tpProIdeState.dirty = true;
+    $("tp-pro-ide-workspace").hidden = false;
+    $("app-shell").classList.add("sp-ide-focus-mode", "sp-wfc-focus-mode");
+    tpWfcState.workflowId = "secret-wf";
+    tpWfcState.nodes = [{ node_id: "n1" }];
+    $("tp-pro-wf-canvas-workspace").hidden = false;
+    tpSelectedTaskIds.add("task-a");
+    tpPipPackagesCache = [{ name: "httpx" }];
+    tpNodeScansCache = { w1: {} };
+    tpMirrorsCache = { pypi: [{ key: "tuna" }], npm: [] };
+    tpEnvShellCurrent = { profile_id: "env-a" };
+    tpPageTabState.set("settings", 1);
+    $("sp-ai-drawer").hidden = false;
+    $("tp-ai-messages-list").textContent = "private user A chat";
+    $("sp-pyver-drawer").hidden = false;
+    $("sp-profile-drawer").hidden = false;
+    $("tp-env-shell-modal").hidden = false;
+    currentActorId = "user-a";
+    currentAllowedPaths = ["/alerts"];
+    resetWorkspaceSessionState();
+  `);
+  assert.equal(h.run("tpProIdeState.projectId"), "");
+  assert.equal(h.run("tpProIdeState.files.size"), 0);
+  assert.equal(h.nodes.get("tp-pro-ide-workspace").hidden, true);
+  assert.equal(h.run("tpWfcState.workflowId"), "");
+  assert.equal(h.run("tpWfcState.nodes.length"), 0);
+  assert.equal(h.nodes.get("tp-pro-wf-canvas-workspace").hidden, true);
+  assert.doesNotMatch(h.nodes.get("app-shell").className, /sp-wfc-focus-mode|sp-ide-focus-mode/);
+  assert.equal(h.run("tpSelectedTaskIds.size"), 0);
+  assert.equal(h.run("tpPipPackagesCache.length"), 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run("tpNodeScansCache"))), {});
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run("tpMirrorsCache"))), { pypi: [], npm: [] });
+  assert.equal(h.run("tpEnvShellCurrent"), null);
+  assert.equal(h.run("tpPageTabState.size"), 0);
+  assert.equal(h.nodes.get("sp-ai-drawer").hidden, true);
+  assert.equal(h.nodes.get("tp-ai-messages-list").textContent, "");
+  assert.equal(h.nodes.get("sp-pyver-drawer").hidden, true);
+  assert.equal(h.nodes.get("sp-profile-drawer").hidden, true);
+  assert.equal(h.nodes.get("tp-env-shell-modal").hidden, true);
+  assert.equal(h.run("currentActorId"), "");
+  assert.deepEqual(JSON.parse(JSON.stringify(h.run("currentAllowedPaths"))), []);
+
+  // 3. restoreDefaultAdminNow calls resetWorkspaceSessionState before restoring admin session
+  h.run('tpSelectedTaskIds.add("stale-task"); $("sp-ai-drawer").hidden = false;');
+  await h.run("restoreDefaultAdminNow()");
+  assert.equal(h.run("tpSelectedTaskIds.size"), 0, "restoreDefaultAdminNow must clear previous user session state");
+  assert.equal(h.nodes.get("sp-ai-drawer").hidden, true);
+  assert.equal(h.run("tpRole"), "admin");
+  h.run("resetWorkspaceSessionState();");
+});
+
+
+test("P2 v1.0.30: data-admin gating, async race guards, #/metrics hash sync, Cmd+K workflows, netdisk root files, and strict int rounding", async () => {
+  const posted = [];
+  const deferredShells = [];
+  const deferredHooks = [];
+  const h = setupRealBrowserHarness((url, opts) => {
+    if (opts?.method === "POST") {
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      posted.push({ url, body });
+      if (url.endsWith("/shell")) {
+        return new Promise((resolve, reject) => {
+          deferredShells.push({ url, resolve, reject, signal: opts.signal });
+          if (opts.signal) {
+            opts.signal.addEventListener("abort", () => {
+              const e = new Error("aborted");
+              e.name = "AbortError";
+              reject(e);
+            }, { once: true });
+          }
+        });
+      }
+      if (url === "/api/v1/ai/bots") return { providers: [], bots: [{ platform: body.platform, enabled: true }] };
+      if (url === "/api/v1/spiderpro/entities" && body.entity_type === "pyver") {
+        return { status: 500, body: { code: "PYVER_ERR" } };
+      }
+      return { ok: true, packages: [], deployed_workers: 0 };
+    }
+    if (url.includes("/webhook")) {
+      return new Promise((resolve) => deferredHooks.push({ url, resolve }));
+    }
+    if (url === "/api/v1/spiderpro/alerts-overview") {
+      posted.push({ url, body: null });
+      return { monitoring_enabled: true, online_workers: 1, total_workers: 1, channels: [], events: [], smtp: {} };
+    }
+    return { workflows: [], runs: [], workers: [], projects: [], templates: [], schedules: [] };
+  }, { hash: "#/metrics" });
+
+  // 1. #/metrics deep link preserved on load & Tab 1 <-> Tab 2 syncs hash
+  assert.equal(h.run("tpActiveDashTab"), "perf");
+  h.run('role = "operator"; tpRole = "admin"; showPage("metrics");');
+  assert.equal(h.historyHashes.at(-1), "#/metrics", "showPage('metrics') must preserve #/metrics hash");
+  h.run('switchTpDashTab("overview");');
+  assert.equal(h.historyHashes.at(-1), "#/", "switching to Tab 1 must sync hash to #/");
+  h.run('switchTpDashTab("perf");');
+  assert.equal(h.historyHashes.at(-1), "#/metrics", "switching to Tab 2 must sync hash to #/metrics");
+
+  // 2. data-admin="true" buttons disabled for non-admin operator (tpRole="user"), enabled for admin
+  h.run('role = "operator"; tpRole = "user"; updatePermissions();');
+  for (const id of ["tp-collab-save", "tp-open-add-node-btn", "tp-envvar-create-btn", "tp-aicfg-fetch-models-btn", "tp-aicfg-save-btn", "tp-aicfg-del-btn", "tp-an-generate-btn"]) {
+    assert.equal(h.nodes.get(id).disabled, true, id + " must be disabled for non-admin user");
+  }
+  h.run(`
+    cache.tpEnvVars = [{ name: "API_KEY", value: "****", is_secret: true, description: "", updated_at: "" }];
+    renderTpEnvVarsTable();
+    cache.workersOverview = [{ worker_id: "linux-worker-02", online: true, status: "ACTIVE", os: "linux", telemetry: {} }];
+    renderTpDistributionNodes();
+  `);
+  const envBtns = childrenByLabel(h.nodes.get("tp-envvars-table").tBodies[0], "删除");
+  assert.equal(envBtns[0].disabled, true, "dynamic envvar delete button must be disabled for non-admin user");
+  const nodeDelBtns = childrenByLabel(h.nodes.get("tp-dist-node-cards"), "🗑 删除");
+  assert.equal(nodeDelBtns[0].disabled, true, "dynamic worker delete button must be disabled for non-admin user");
+
+  h.run('role = "operator"; tpRole = "admin"; updatePermissions();');
+  for (const id of ["tp-collab-save", "tp-open-add-node-btn", "tp-envvar-create-btn", "tp-aicfg-save-btn", "tp-aicfg-del-btn", "tp-an-generate-btn"]) {
+    assert.equal(h.nodes.get(id).disabled, false, id + " must be enabled for admin");
+  }
+
+  // 3. Env Shell race guard: aborting Env A on opening Env B must NOT pollute Env B output or buttons
+  const openA = h.run('openTpEnvShellModal({ profile_id: "env-a", worker_id: "w1" }, "shell")');
+  await new Promise((r) => setTimeout(r, 0));
+  const openB = h.run('openTpEnvShellModal({ profile_id: "env-b", worker_id: "w1" }, "shell")');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h.nodes.get("tp-es-stop-btn").disabled, false, "Env B stop button must stay enabled while Env B runs");
+  assert.equal(h.nodes.get("tp-es-run-btn").disabled, true, "Env B run button must stay disabled while Env B runs");
+  assert.doesNotMatch(h.nodes.get("tp-es-shell-out").textContent, /\[ERROR\]/, "aborted Env A must not write error into Env B terminal");
+  deferredShells[1].resolve({ command: "pip list", output: "httpx==0.27", exit_code: 0 });
+  await Promise.all([openA, openB]);
+  assert.match(h.nodes.get("tp-es-shell-out").textContent, /httpx==0\.27/);
+
+  // 4. Webhook modal race guard: stale wf-a response cannot overwrite wf-b modal
+  const hookA = h.run('openTpWfWebhookModal({ workflow_id: "wf-a", name: "Flow A" })');
+  const hookB = h.run('openTpWfWebhookModal({ workflow_id: "wf-b", name: "Flow B" })');
+  await new Promise((r) => setTimeout(r, 0));
+  deferredHooks[1].resolve({ enabled: true, token_preview: "tok-B" });
+  await hookB;
+  deferredHooks[0].resolve({ enabled: true, token_preview: "tok-A" });
+  await hookA;
+  assert.match(h.nodes.get("tp-wh-state-badge").textContent, /tok-B/, "stale wf-a webhook response must not overwrite wf-b");
+
+  // 5. Cmd+K includes Workflows (流程编排) gated by /workflows or /tasks
+  h.run('role = "viewer"; tpRole = "readonly"; currentAllowedPaths = ["/tasks"]; runGlobalCommandSearch("流程");');
+  assert.match(h.nodes.get("global-command-results").textContent, /流程编排/);
+  h.run('currentAllowedPaths = ["/alerts"]; runGlobalCommandSearch("workflow");');
+  assert.doesNotMatch(h.nodes.get("global-command-results").textContent, /流程编排/);
+
+  // 6. Netdisk sidebar top-level folder click matches root-level PROJECT_DATA files without "/"
+  h.run(`
+    cache.managedFiles = [
+      { file_id: "f1", namespace: "PROJECT_DATA", project_id: "demo", relative_path: "seeds.csv", size_bytes: 120, created_at: "2026-12-07T00:00:00Z" },
+      { file_id: "f2", namespace: "PROJECT_DATA", project_id: "other", relative_path: "other.csv", size_bytes: 50, created_at: "2026-12-07T00:00:00Z" },
+    ];
+    tpNetdiskPrefix = "demo";
+    renderTpNetdiskExplorer();
+  `);
+  assert.match(h.nodes.get("tp-netdisk-tbody").textContent, /seeds\.csv/);
+  assert.doesNotMatch(h.nodes.get("tp-netdisk-tbody").textContent, /other\.csv/);
+
+  // 7. Minor cleanups: #tp-wfs-save preserves version_tag, #tp-bot-save-btn refreshes alerts, #tp-pvm-default catches errors, PINNED strategy, strict int rounding
+  h.run('role = "operator"; tpRole = "admin"; tpCurrentSchedWf = { workflow_id: "wf-v4", name: "V4", version_tag: "v4" }; $("tp-wfs-cron").value = "0 4 * * *";');
+  await h.nodes.get("tp-wfs-save").click();
+  const wfsReq = posted.find((p) => p.url === "/api/v1/spiderpro/entities" && p.body.entity_type === "workflow");
+  assert.equal(wfsReq.body.payload.version_tag, "v4", "#tp-wfs-save must preserve existing version_tag");
+
+  const alertsCallsBefore = posted.filter((p) => p.url === "/api/v1/spiderpro/alerts-overview").length;
+  h.run('tpActiveBotTab = "feishu";');
+  await h.nodes.get("tp-bot-save-btn").click();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(posted.filter((p) => p.url === "/api/v1/spiderpro/alerts-overview").length > alertsCallsBefore, "#tp-bot-save-btn must refresh Alerts Center");
+
+  // #tp-pvm-default catches server error cleanly without unhandled rejection
+  h.run('tpPyVerPopoverTarget = { worker_id: "w1", version: "3.11" };');
+  await h.nodes.get("tp-pvm-default").click();
+  assert.match(h.nodes.get("error").textContent, /PYVER_ERR/);
+
+  // _populateTpCreateTaskDropdowns treats PINNED like SPECIFIC (selects editTask.workerId)
+  h.run(`
+    cache.workers = [{ worker_id: "node-pin-1", online: true }];
+    _populateTpCreateTaskDropdowns(true, { id: "t-pin", nodeStrategy: "PINNED", workerId: "node-pin-1", projectId: "p1" });
+  `);
+  assert.equal(h.nodes.get("tp-ct-worker").value, "node-pin-1");
+
+  // Strict int rounding for SMTP port and alerts rule_cooldown_minutes
+  h.nodes.get("tp-smtp-port").value = "587.6";
+  await h.nodes.get("tp-smtp-save-btn").click();
+  const smtpReq = posted.filter((p) => p.url === "/api/v1/settings/email").at(-1);
+  assert.equal(smtpReq.body.smtp_port, 588);
+
+  h.nodes.get("tp-alt-rule-cooldown").value = "45.4";
+  await h.nodes.get("tp-alt-save-policy-btn").click();
+  const policyReq = posted.filter((p) => p.url === "/api/v1/spiderpro/alerts-action").at(-1);
+  assert.equal(policyReq.body.rule_cooldown_minutes, 45);
+
   h.run("resetWorkspaceSessionState();");
 });

@@ -192,11 +192,14 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 					if pruneKeep < 1 {
 						pruneKeep = 1
 					}
-					_, _ = compactProjectVersionsFile(ctx, o.VersionsFile, o.Root, pruneKeep)
+					_, _ = compactProjectVersionsFileWithLimit(ctx, o.VersionsFile, o.Root, pruneKeep, o.MaxVersions-1)
 					now := time.Now().UTC()
 					_, _ = PruneUnusedProjectVersions(o.Root, o.VersionsFile, pruneKeep, defaultProjectMinAge, now)
 					if after, rErr := os.ReadDir(versions); rErr == nil && len(after) >= o.MaxVersions {
 						_, _ = PruneUnusedProjectVersions(o.Root, o.VersionsFile, pruneKeep, 0, now)
+					}
+					if after, rErr := os.ReadDir(versions); rErr == nil && len(after) >= o.MaxVersions {
+						_, _ = PruneUnusedProjectVersions(o.Root, o.VersionsFile, 1, 0, now)
 					}
 					if refreshed, rErr := ReadProjectVersions(o.VersionsFile); rErr == nil {
 						bindings = refreshed
@@ -238,7 +241,7 @@ func InstallProject(ctx context.Context, o ProjectInstallOptions) (ProjectInstal
 	if o.MaxVersions < retainLimit {
 		retainLimit = o.MaxVersions
 	}
-	updated, err := writeProjectVersionsWithRetain(ctx, o.VersionsFile, o.Root, version, o.Digest, retainLimit)
+	updated, err := writeProjectVersionsWithLimit(ctx, o.VersionsFile, o.Root, version, o.Digest, retainLimit, o.MaxVersions)
 	if err != nil {
 		return result, err
 	}

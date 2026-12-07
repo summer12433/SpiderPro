@@ -2037,5 +2037,778 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertEqual(sent["messages"][-1]["content"], "current question")
 
 
+class V1030BackendAuditFixesTest(unittest.TestCase):
+    """Regression tests for SpiderPro v1.0.30 P0/P1/P2 backend audit fixes."""
+
+    def test_p0_pro_web_ide_online_edit_accepts_and_forwards_auto_deploy(self):
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+
+        seen_calls: list[dict] = []
+
+        class _IdeSvc:
+            def publish_project_version_from_edits(
+                self, actor, project_id, edits, *,
+                base_archive_sha256=None, deleted_paths=None, note="", auto_deploy=True, key="",
+            ):
+                seen_calls.append({
+                    "actor": actor,
+                    "project_id": project_id,
+                    "edits": edits,
+                    "deleted_paths": deleted_paths,
+                    "note": note,
+                    "auto_deploy": auto_deploy,
+                    "key": key,
+                })
+                return {"project_version_id": f"{project_id}@{'a'*64}", "archive_sha256": "a" * 64, "deployed_workers": 1 if auto_deploy else 0}
+
+        tok = "ide-tok-" + "a" * 36
+        cred = Credential("admin", "operator", digest(tok.encode()))
+        client = TestClient(create_app(_IdeSvc(), (cred,)))
+        hdrs = {"Authorization": f"Bearer {tok}", "Idempotency-Key": "ide-key-1"}
+
+        r1 = client.post(
+            "/api/v1/projects/demo-proj/versions/from-edits",
+            headers=hdrs,
+            json={"edits": [{"path": "main.py", "content_text": "print(1)\n"}], "deleted_paths": [], "note": "edit", "auto_deploy": True},
+        )
+        self.assertEqual(r1.status_code, 201, r1.text)
+        self.assertTrue(seen_calls[-1]["auto_deploy"])
+
+        r2 = client.post(
+            "/api/v1/projects/demo-proj/versions/from-edits",
+            headers={**hdrs, "Idempotency-Key": "ide-key-2"},
+            json={"edits": [{"path": "main.py", "content_text": "print(2)\n"}], "deleted_paths": [], "note": "draft", "auto_deploy": False},
+        )
+        self.assertEqual(r2.status_code, 201, r2.text)
+        self.assertFalse(seen_calls[-1]["auto_deploy"])
+
+    def test_p0_entities_reserved_prefixes_admin_gates_and_task_scope_bypass(self):
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+
+        recorded: list[tuple] = []
+
+        class _EntSvc:
+            def _latest_entity_map(self, entity_type: str):
+                if entity_type == "task":
+                    return {
+                        "task-proj-b": {"action": "UPSERT", "payload": {"project_id": "proj-b", "env_id": "env-b"}},
+                        "task-proj-a": {"action": "UPSERT", "payload": {"project_id": "proj-a", "env_id": "env-a"}},
+                        "task-unresolved": {"action": "UPSERT", "payload": {}},
+                    }
+                return {}
+
+            def record_entity_lifecycle(self, actor, entity_type, entity_id, action, payload, *, key):
+                recorded.append((actor, entity_type, entity_id, action, payload))
+                return {"entity_type": entity_type, "entity_id": entity_id, "action": action, "replayed": False}
+
+        admin_tok = "adm-" + "a" * 36
+        scoped_tok = "scp-" + "b" * 36
+        creds = (
+            Credential("admin", "operator", digest(admin_tok.encode()), tp_role="admin", allowed_paths=("*",)),
+            Credential(
+                "scoped", "operator", digest(scoped_tok.encode()),
+                tp_role="user",
+                allowed_paths=("/", "/tasks", "/alerts", "/settings", "/distribution"),
+                allowed_projects=("proj-a",),
+                allowed_environments=("env-a",),
+            ),
+        )
+        client = TestClient(create_app(_EntSvc(), creds))
+        adm_h = {"Authorization": f"Bearer {admin_tok}", "Idempotency-Key": "k-ent-adm"}
+        scp_h = {"Authorization": f"Bearer {scoped_tok}", "Idempotency-Key": "k-ent-scp"}
+
+        # Reserved internal prefixes/IDs rejected even for admin on external /entities API
+        for bad_eid in (
+            "tpl_args:tpl-1",
+            "runtpl:00000000-0000-4000-8000-000000000001",
+            "ai_custom_provider:custom",
+            "system_update:config",
+            "license_pro",
+            "alert_policy:default",
+            "alert_history",
+            "alert_rule_notify:state",
+            "ai_clear:default",
+            "heartbeat:worker-1",
+        ):
+            r = client.post(
+                "/api/v1/spiderpro/entities",
+                headers=adm_h,
+                json={"entity_type": "notification_config", "entity_id": bad_eid, "action": "UPSERT", "payload": {}},
+            )
+            self.assertEqual(r.status_code, 403, f"expected 403 for {bad_eid}, got {r.status_code}")
+
+        # Non-admin blocked from notification_config and node DELETE
+        r_notif = client.post(
+            "/api/v1/spiderpro/entities",
+            headers=scp_h,
+            json={"entity_type": "notification_config", "entity_id": "custom-key", "action": "UPSERT", "payload": {}},
+        )
+        self.assertEqual(r_notif.status_code, 403)
+        r_node = client.post(
+            "/api/v1/spiderpro/entities",
+            headers=scp_h,
+            json={"entity_type": "node", "entity_id": "worker-1", "action": "DELETE", "payload": {}},
+        )
+        self.assertEqual(r_node.status_code, 403)
+
+        # Scoped user cannot spoof payload.project_id="proj-a" to delete/overwrite proj-b task
+        r_spoof_del = client.post(
+            "/api/v1/spiderpro/entities",
+            headers=scp_h,
+            json={"entity_type": "task", "entity_id": "task-proj-b", "action": "DELETE", "payload": {"project_id": "proj-a", "env_id": "env-a"}},
+        )
+        self.assertEqual(r_spoof_del.status_code, 403)
+
+        # Scoped user fails closed when existing task has unresolved project_id
+        r_unres = client.post(
+            "/api/v1/spiderpro/entities",
+            headers=scp_h,
+            json={"entity_type": "task", "entity_id": "task-unresolved", "action": "DELETE", "payload": {"project_id": "proj-a", "env_id": "env-a"}},
+        )
+        self.assertEqual(r_unres.status_code, 403)
+
+        # Scoped user cannot reassign own task to out-of-scope env
+        r_bad_env = client.post(
+            "/api/v1/spiderpro/entities",
+            headers=scp_h,
+            json={"entity_type": "task", "entity_id": "task-proj-a", "action": "UPSERT", "payload": {"project_id": "proj-a", "env_id": "env-b"}},
+        )
+        self.assertEqual(r_bad_env.status_code, 403)
+
+        # Scoped user CAN delete own in-scope task
+        r_ok = client.post(
+            "/api/v1/spiderpro/entities",
+            headers=scp_h,
+            json={"entity_type": "task", "entity_id": "task-proj-a", "action": "DELETE", "payload": {}},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(len(recorded), 1)
+
+    def test_p0_local_shell_and_debug_run_strip_master_secrets_and_forbidden_overrides(self):
+        import os as _os
+        import subprocess as _subp
+
+        captured_envs: list[dict] = []
+
+        def fake_run(argv, **kw):
+            captured_envs.append(dict(kw.get("env") or {}))
+            return _subp.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+        svc = object.__new__(ManagementService)
+        svc._is_local_master_worker = lambda wid: True
+        svc._fetch_runtime = lambda cur, pid: {
+            "profile_id": pid, "worker_id": "master-node-01",
+            "python_path": sys.executable, "python_version": "3.11",
+            "node_path": "", "node_version": "",
+        }
+        svc.list_runtime_packages = lambda pid: {"packages": []}
+        svc.list_runtime_npm_packages = lambda pid: {"packages": []}
+        svc._default_mirror_url = lambda eco: ""
+        svc._active_global_env_map = lambda: {"SECRET_DB_TOKEN": "top-secret-val", "PUBLIC_FLAG": "yes"}
+        svc.list_global_env_vars = lambda: {"env_vars": [
+            {"name": "SECRET_DB_TOKEN", "is_secret": True},
+            {"name": "PUBLIC_FLAG", "is_secret": False},
+        ]}
+        svc._resolve_runtime_exec = lambda rt_id, wid: {
+            "profile_id": "master-py", "worker_id": "master-node-01",
+            "python_bin": sys.executable, "node_bin": "node", "local_node_available": False,
+        }
+        svc.list_project_versions = lambda pid: {"versions": []}
+        svc.projects = None
+        svc.deployments = None
+
+        class _Cur:
+            def execute(self, sql, params=None):
+                pass
+
+            def fetchone(self):
+                return None
+
+        @contextmanager
+        def fake_tx():
+            yield _Cur()
+
+        svc.transaction = fake_tx
+
+        with patch.dict(_os.environ, {"DATABASE_URL": "postgres://secret-dsn", "MASTER_API_SECRET": "master-key-xyz"}, clear=False):
+            with patch("subprocess.run", side_effect=fake_run):
+                # Non-admin local /shell strips Master os.environ secrets AND is_secret=True global env vars
+                res_sh = svc.execute_env_shell_command(
+                    "op1", "master-py", "python --version", is_admin=False, key="k-sh-sec-1",
+                )
+                self.assertEqual(res_sh["exit_code"], 0)
+                sh_env = captured_envs[-1]
+                self.assertNotIn("DATABASE_URL", sh_env)
+                self.assertNotIn("MASTER_API_SECRET", sh_env)
+                self.assertNotIn("SECRET_DB_TOKEN", sh_env)
+                self.assertEqual(sh_env.get("PUBLIC_FLAG"), "yes")
+
+                # Non-admin local /shell rejects sensitive system workdir
+                with self.assertRaises(ManagementError):
+                    svc.execute_env_shell_command(
+                        "op1", "master-py", "python --version", workdir="/etc", is_admin=False, key="k-sh-sec-2",
+                    )
+
+                # Local debug_run strips Master secrets, filters FORBIDDEN_ENV_VAR_NAMES, and strips is_secret for non-admin
+                res_dbg = svc.debug_run_project_code(
+                    "op1", "demo-proj",
+                    files=[{"path": "main.py", "content_text": "print('hi')\n"}],
+                    env_overrides={
+                        "LD_PRELOAD": "/tmp/evil.so",
+                        "PYTHONPATH": "/tmp/hijack",
+                        "PATH": "/tmp/badbin",
+                        "DATABASE_URL": "postgres://evil",
+                        "SAFE_CUSTOM": "123",
+                    },
+                    is_admin=False,
+                )
+                self.assertTrue(res_dbg["ok"])
+                dbg_env = captured_envs[-1]
+                self.assertNotIn("MASTER_API_SECRET", dbg_env)
+                self.assertNotIn("DATABASE_URL", dbg_env)
+                self.assertNotIn("LD_PRELOAD", dbg_env)
+                self.assertNotIn("PYTHONPATH", dbg_env)
+                self.assertNotIn("SECRET_DB_TOKEN", dbg_env)
+                self.assertEqual(dbg_env.get("SAFE_CUSTOM"), "123")
+                self.assertNotEqual(dbg_env.get("PATH"), "/tmp/badbin")
+
+    def test_p0_plain_http_lan_login_logout_cookie_secure_flag(self):
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+
+        class _AuthSvc:
+            def login_platform_user(self, username, password, *, ttl_seconds=0):
+                return {
+                    "access_token": "tpsess_" + "x" * 40,
+                    "user": {"username": username, "name": username, "role": "admin"},
+                }
+
+            def logout_session_token(self, actor, token_sha256):
+                return {"logged_out": True}
+
+        tok = "adm-" + "c" * 36
+        cred = Credential("admin", "operator", digest(tok.encode()))
+        app = create_app(_AuthSvc(), (cred,))
+
+        # Even with https:// upstream loopback, X-Forwarded-Proto: http disables Secure cookie for LAN HTTP
+        with TestClient(app, base_url="https://127.0.0.1:18443") as client:
+            r_http = client.post(
+                "/api/v1/users/login",
+                headers={"X-Forwarded-Proto": "http"},
+                json={"username": "admin", "password": "secret", "cookie_only": True},
+            )
+            self.assertEqual(r_http.status_code, 200)
+            sc_http = r_http.headers.get("set-cookie", "").lower()
+            self.assertIn("httponly", sc_http)
+            self.assertNotIn("; secure", sc_http)
+
+            r_lo_http = client.post(
+                "/api/v1/users/logout",
+                headers={"Authorization": f"Bearer {tok}", "X-Forwarded-Proto": "http"},
+                json={},
+            )
+            self.assertEqual(r_lo_http.status_code, 200)
+            self.assertNotIn("; secure", r_lo_http.headers.get("set-cookie", "").lower())
+
+            # With X-Forwarded-Proto: https -> Secure IS set
+            r_https = client.post(
+                "/api/v1/users/login",
+                headers={"X-Forwarded-Proto": "https"},
+                json={"username": "admin", "password": "secret", "cookie_only": True},
+            )
+            self.assertEqual(r_https.status_code, 200)
+            self.assertIn("secure", r_https.headers.get("set-cookie", "").lower())
+
+            # Without X-Forwarded-Proto on https:// scheme -> Secure IS set
+            r_scheme = client.post(
+                "/api/v1/users/login",
+                json={"username": "admin", "password": "secret", "cookie_only": True},
+            )
+            self.assertEqual(r_scheme.status_code, 200)
+            self.assertIn("secure", r_scheme.headers.get("set-cookie", "").lower())
+
+    def test_p0_savepoint_protects_pg_transaction_in_delete_worker_and_list_environments(self):
+        class _PgSimCur:
+            def __init__(self, fail_on: str):
+                self.connection = object()
+                self.fail_on = fail_on
+                self.aborted = False
+                self.savepoints: list[str] = []
+                self.executed: list[str] = []
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self.executed.append(s)
+                if s.startswith("SAVEPOINT "):
+                    self.savepoints.append(s.split()[1])
+                    return
+                if s.startswith("ROLLBACK TO SAVEPOINT "):
+                    self.aborted = False
+                    return
+                if s.startswith("RELEASE SAVEPOINT "):
+                    if self.savepoints:
+                        self.savepoints.pop()
+                    return
+                if self.aborted:
+                    raise RuntimeError("InFailedSqlTransaction")
+                if self.fail_on in s:
+                    self.aborted = True
+                    raise RuntimeError("simulated SQL failure")
+
+            def fetchone(self):
+                return None
+
+            def fetchall(self):
+                return []
+
+        # 1) delete_worker_node recovers via SAVEPOINT and runs fallback set_worker_registry_status + audit
+        cur_del = _PgSimCur("crawler.decommission_worker_node")
+        svc = object.__new__(ManagementService)
+        svc._is_local_master_worker = lambda wid: False
+        svc.list_workers_overview = lambda: {"workers": []}
+        svc.list_environments = lambda *a, **kw: {"runtimes": []}
+        svc._latest_entity_map = lambda et: {}
+        svc.record_entity_lifecycle = lambda *a, **kw: {"ok": True}
+        svc._cache_pop = lambda *a, **kw: None
+        svc.operations_audit = lambda cur, actor, action, res: cur.execute("INSERT INTO crawler.operations_hub_audit VALUES (%s)", (res,))
+
+        @contextmanager
+        def tx_del():
+            yield cur_del
+
+        svc.transaction = tx_del
+        out_del = svc.delete_worker_node("admin", "worker-x", key="k-del-sp")
+        self.assertTrue(out_del["deleted"])
+        self.assertFalse(cur_del.aborted)
+        self.assertTrue(any("ROLLBACK TO SAVEPOINT" in s for s in cur_del.executed))
+        self.assertTrue(any("set_worker_registry_status" in s for s in cur_del.executed))
+        self.assertTrue(any("operations_hub_audit" in s for s in cur_del.executed))
+
+        # 2) list_environments recovers via SAVEPOINT when platform_env_admin_revisions fails
+        cur_env = _PgSimCur("platform_env_admin_revisions")
+
+        @contextmanager
+        def tx_env():
+            yield cur_env
+
+        svc2 = object.__new__(ManagementService)
+        svc2.transaction = tx_env
+        svc2._RUNTIME_SELECT = ManagementService._RUNTIME_SELECT
+        res_env = svc2.list_environments(10)
+        self.assertEqual(res_env["runtimes"], [])
+        self.assertFalse(cur_env.aborted)
+        self.assertTrue(any("ROLLBACK TO SAVEPOINT" in s for s in cur_env.executed))
+        self.assertTrue(any("FROM crawler.browser_profiles" in s for s in cur_env.executed))
+
+    def test_p1_scope_admin_gaps_bodybounds_and_ai_copilot_gate(self):
+        from fastapi.testclient import TestClient
+        from crawler_management.api import Credential, create_app
+        from crawler_management.service import TaskTemplate
+
+        class _ScopeSvc:
+            def _latest_entity_map(self, et):
+                if et == "task":
+                    return {"t-other": {"action": "UPSERT", "payload": {"project_id": "proj-b", "env_id": "env-b"}}}
+                if et == "workflow":
+                    return {"wf-other": {"action": "PUBLISH", "payload": {"canvas_nodes": [{"project_id": "proj-b", "env_id": "env-b"}]}}}
+                return {}
+
+            def _resolve_template(self, tid, cur=None):
+                return TaskTemplate(
+                    template_id=tid,
+                    project_version_id="proj-a@" + "a" * 64,
+                    worker_ids=("w1",),
+                    task={"entrypoint": {"mode": "argv", "argv": ["python", "main.py"], "workdir": "."}, "timeout_sec": 30, "runtime_profile": "env-b"},
+                )
+
+            def fetch_ai_models(self, *a, **kw):
+                return {"models": ["m1"]}
+
+            def list_ai_chat_messages(self, sid):
+                return {"session_id": sid, "messages": []}
+
+            def get_workflow_webhook_info(self, wid):
+                return {"workflow_id": wid, "enabled": True}
+
+            def get_managed_file(self, fid):
+                return {"file_id": fid, "project_id": "proj-b"}
+
+            def list_managed_files(self, *a, **kw):
+                return {"files": [{"file_id": "f1", "project_id": "proj-a"}, {"file_id": "f2", "project_id": "proj-b"}]}
+
+            def list_template_catalog(self, *a, **kw):
+                return {"templates": [
+                    {"template_id": "t1", "project_version_id": "proj-a@v1", "runtime_profile_id": "env-a"},
+                    {"template_id": "t2", "project_version_id": "proj-b@v1", "runtime_profile_id": "env-b"},
+                ]}
+
+            def cleanup_task_log_files(self, *a, **kw):
+                return {"log_files": []}
+
+            def list_task_log_files(self, *a, **kw):
+                return {"log_files": [
+                    {"task_name": "t-a", "project_id": "proj-a"},
+                    {"task_name": "t-other", "project_id": "proj-b"},
+                ]}
+
+            def create_run(self, *a, **kw):
+                return {"run_id": "r1"}
+
+        adm_tok = "adm-s-" + "a" * 34
+        usr_tok = "usr-s-" + "b" * 34
+        home_tok = "tpsess_" + "c" * 36
+
+        class _HomeAuthSvc(_ScopeSvc):
+            def authenticate_session_token(self, tok):
+                if tok in (home_tok, digest(home_tok.encode())):
+                    return {
+                        "username": "home-only", "name": "Home", "role": "user",
+                        "allowed_paths": ["/"], "allowed_projects": ["proj-a"], "allowed_environments": ["env-a"],
+                    }
+                return None
+
+        creds = (
+            Credential("admin", "operator", digest(adm_tok.encode()), tp_role="admin", allowed_paths=("*",)),
+            Credential(
+                "scoped", "operator", digest(usr_tok.encode()),
+                tp_role="user",
+                allowed_paths=("/", "/tasks", "/workflows", "/projects", "/environments", "/settings", "/logs", "/metrics", "/chat"),
+                allowed_projects=("proj-a",),
+                allowed_environments=("env-a",),
+            ),
+        )
+        client = TestClient(create_app(_HomeAuthSvc(), creds))
+        ah = {"Authorization": f"Bearer {adm_tok}", "Idempotency-Key": "k-scope-a"}
+        uh = {"Authorization": f"Bearer {usr_tok}", "Idempotency-Key": "k-scope-u"}
+
+        # 1) POST /api/v1/ai/models requires admin_principal
+        self.assertEqual(client.post("/api/v1/ai/models", headers=uh, json={"provider": "custom"}).status_code, 403)
+        self.assertEqual(client.post("/api/v1/ai/models", headers=ah, json={"provider": "custom"}).status_code, 200)
+
+        # 2) GET /api/v1/ai/messages allows non-admin with allowed_paths=["/"]
+        self.assertEqual(client.get("/api/v1/ai/messages", headers={"Authorization": f"Bearer {home_tok}"}).status_code, 200)
+
+        # 3) Overwriting cross-project task or visual workflow blocked
+        self.assertEqual(client.post(
+            "/api/v1/spiderpro/tasks", headers=uh,
+            json={"name": "t-other", "worker_id": "w1", "project_id": "proj-a", "env_id": "env-a"},
+        ).status_code, 403)
+        self.assertEqual(client.post(
+            "/api/v1/spiderpro/workflows/save", headers=uh,
+            json={"workflow_id": "wf-other", "name": "hijack", "canvas_nodes": [{"node_id": "n1", "project_id": "proj-a", "env_id": "env-a"}]},
+        ).status_code, 403)
+
+        # 4) Webhook, files, templates, logs cleanup, runs env scope
+        self.assertEqual(client.get("/api/v1/workflows/wf-other/webhook", headers=uh).status_code, 403)
+        self.assertEqual(client.get("/api/v1/files/f2", headers=uh).status_code, 403)
+        self.assertEqual(len(client.get("/api/v1/files", headers=uh).json()["files"]), 1)
+        self.assertEqual(len(client.get("/api/v1/templates/catalog", headers=uh).json()["templates"]), 1)
+        self.assertEqual(len(client.get("/api/v1/logs/files", headers=uh).json()["log_files"]), 1)
+        self.assertEqual(client.post("/api/v1/logs/cleanup", headers=uh, json={"retention_days": 7, "target_task": ""}).status_code, 403)
+        self.assertEqual(client.post("/api/v1/runs", headers=uh, json={"template_id": "tpl-env-b", "worker_id": "w1"}).status_code, 403)
+
+        # 5) BodyBounds allows >4096 bytes on /api/v1/metrics/deletions/preview (100 keys + filters)
+        big_keys = [f"00000000-0000-4000-8000-{i:012d}" for i in range(100)]
+        payload_bytes = json.dumps({
+            "scope": "runs",
+            "keys": big_keys,
+            "project_id": "proj-long-filter-name-012345678901234567890123456789",
+            "worker_id": "worker-long-filter-name-012345678901234567890123456789",
+        }).encode("utf-8")
+        self.assertGreater(len(payload_bytes), 4096)
+        r_big = client.post(
+            "/api/v1/metrics/deletions/preview",
+            headers={**ah, "Content-Type": "application/json"},
+            content=payload_bytes,
+        )
+        self.assertNotEqual(r_big.status_code, 413)
+
+    def test_p1_trigger_schedule_native_allow_overlap_and_workflow_cron_and_disabled(self):
+        # 1) Native schedule (no SpiderPro task entity) with overlap_policy="ALLOW" allows overlap
+        now_dt = datetime.now(timezone.utc)
+        sched_row = {
+            "schedule_id": "native-allow", "template_id": "tpl-1", "worker_id": "w1",
+            "trigger_kind": "INTERVAL", "cron_expr": None, "interval_seconds": 60,
+            "once_at": None, "timezone": "UTC", "overlap_policy": "ALLOW",
+            "enabled": True, "status": "ACTIVE", "next_run_at": now_dt, "active_run_id": "00000000-0000-4000-8000-000000000001",
+        }
+        from crawler_management.service import TaskTemplate
+
+        class _SchedCur:
+            def __init__(self):
+                self._one = None
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self._one = None
+                if "FROM crawler.workers w JOIN crawler.worker_presence" in s:
+                    self._one = {"worker_id": "w1"}
+                elif "commit_dispatch_admission" in s:
+                    self._one = {"out_fencing_generation": 1}
+                elif "INSERT INTO crawler.schedule_triggers" in s:
+                    self._one = {"triggered_at": now_dt}
+
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_s():
+            yield _SchedCur()
+
+        svc = object.__new__(ManagementService)
+        svc.transaction = tx_s
+        svc.protocol = type("P", (), {"validate_task": lambda *a: None})()
+        svc._fetch_schedule = lambda cur, sid: dict(sched_row)
+        svc._latest_entity_map = lambda et: {}
+        svc._resolve_template = lambda tid, cur=None: TaskTemplate(
+            template_id="tpl-1", project_version_id="preinstalled", worker_ids=("w1",),
+            task={"entrypoint": {"mode": "argv", "argv": ["python", "main.py"], "workdir": "."}, "timeout_sec": 60},
+        )
+        svc.audit = lambda *a, **kw: None
+        svc.schedule_audit = lambda *a, **kw: None
+        res_allow = svc.trigger_schedule("ops", "native-allow", "k-native-allow-1")
+        self.assertEqual(res_allow["outcome"], "TRIGGERED")
+
+        # 2) trigger_workflow rejects initial_enabled=False with 409
+        class _WfDisCur:
+            def __init__(self):
+                self._one = None
+
+            def execute(self, sql, params=None):
+                if "FROM crawler.workflows WHERE workflow_id=" in " ".join(sql.split()):
+                    self._one = {"workflow_id": "wf-off", "name": "Off", "steps_json": [{"step_name": "s1", "template_id": "t1", "worker_id": "w1"}], "initial_enabled": False}
+                else:
+                    self._one = None
+
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_wf():
+            yield _WfDisCur()
+
+        svc_wf = object.__new__(ManagementService)
+        svc_wf.transaction = tx_wf
+        with self.assertRaises(ManagementError) as ctx_wf:
+            svc_wf.trigger_workflow("ops", "wf-off", "k-wf-off")
+        self.assertEqual(ctx_wf.exception.status, 409)
+        self.assertEqual(ctx_wf.exception.code, "MANAGEMENT_WORKFLOW_DISABLED")
+
+        # 3) _patrol_run_due_visual_workflows fires published visual workflow once per cron slot and skips drafts/bad cron
+        fired: list[tuple] = []
+        saved_slots: dict[str, dict] = {}
+        svc_cron = object.__new__(ManagementService)
+        svc_cron._latest_entity_map = lambda et: (
+            {
+                "wf-due": {"action": "PUBLISH", "payload": {"is_visual_workflow": True, "published": True, "cron_expr": "*/5 * * * *", "timezone": "UTC"}},
+                "wf-draft": {"action": "UNPUBLISH", "payload": {"is_visual_workflow": True, "published": False, "cron_expr": "*/5 * * * *", "timezone": "UTC"}},
+                "wf-bad": {"action": "PUBLISH", "payload": {"is_visual_workflow": True, "published": True, "cron_expr": "not a cron", "timezone": "UTC"}},
+            } if et == "workflow" else dict(saved_slots)
+        )
+        svc_cron.run_taskpyro_workflow_with_inputs = lambda actor, wid, **kw: fired.append((wid, kw.get("trigger_source"), kw.get("key"))) or {"ok": True}
+        svc_cron.record_entity_lifecycle = lambda actor, et, eid, act, pl, *, key: saved_slots.__setitem__(eid, {"action": act, "payload": dict(pl)}) or {"ok": True}
+
+        slot_t = datetime(2026, 11, 4, 10, 5, 12, tzinfo=timezone.utc)
+        out1 = svc_cron._patrol_run_due_visual_workflows("patrol", "k-pat-1", now=slot_t)
+        self.assertEqual([x["workflow_id"] for x in out1], ["wf-due"])
+        # Same slot does not double fire
+        out2 = svc_cron._patrol_run_due_visual_workflows("patrol", "k-pat-2", now=slot_t + timedelta(seconds=20))
+        self.assertEqual(out2, [])
+        self.assertEqual(len(fired), 1)
+
+    def test_p1_idempotency_replays_pep503_pyver_git_alerts_and_onboarding(self):
+        # 1) change_own_password deterministic replay + conflict + ops-operator->admin normalization
+        salt, dk = ManagementService._hash_user_password("oldpass123")
+        user_revs: list[dict] = [{
+            "username": "admin", "display_name": "Admin", "tp_role": "admin", "action": "UPSERT",
+            "password_salt_hex": salt, "password_pbkdf2_sha256": dk,
+            "allowed_paths": ["*"], "allowed_projects": ["*"], "allowed_environments": ["*"],
+            "actor_id": "admin", "idempotency_key_sha256": "init", "request_sha256": "init",
+        }]
+
+        class _PwdCur:
+            def __init__(self):
+                self._one = None
+
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                self._one = None
+                if "SELECT request_sha256 FROM crawler.platform_user_revisions" in s:
+                    actor, kh = params
+                    hit = next((r for r in user_revs if r["actor_id"] == actor and r["idempotency_key_sha256"] == kh), None)
+                    self._one = {"request_sha256": hit["request_sha256"]} if hit else None
+                elif "FROM crawler.platform_user_revisions WHERE username=" in s:
+                    uname = params[0] if params else "admin"
+                    matches = [r for r in user_revs if r["username"] == uname]
+                    self._one = dict(matches[-1]) if matches else None
+                elif s.startswith("INSERT INTO crawler.platform_user_revisions("):
+                    _, uname, dname, role, ns, nh, ap, apr, ae, actor, kh, rh = params
+                    user_revs.append({
+                        "username": uname, "display_name": dname, "tp_role": role, "action": "UPSERT",
+                        "password_salt_hex": ns, "password_pbkdf2_sha256": nh,
+                        "allowed_paths": json.loads(ap), "allowed_projects": json.loads(apr), "allowed_environments": json.loads(ae),
+                        "actor_id": actor, "idempotency_key_sha256": kh, "request_sha256": rh,
+                    })
+
+            def fetchone(self):
+                return self._one
+
+        @contextmanager
+        def tx_pwd():
+            yield _PwdCur()
+
+        svc_pwd = object.__new__(ManagementService)
+        svc_pwd.transaction = tx_pwd
+        svc_pwd._lock_user_sessions = lambda cur, u: None
+        svc_pwd._revoke_user_sessions = lambda cur, u, a: None
+        r1 = svc_pwd.change_own_password("ops-operator", "oldpass123", "newpass456", key="k-pwd-1")
+        self.assertEqual(r1["username"], "admin")
+        # Replay with same key & password succeeds cleanly (no random-salt 409!)
+        r2 = svc_pwd.change_own_password("ops-operator", "oldpass123", "newpass456", key="k-pwd-1")
+        self.assertTrue(r2["replayed"])
+        # Replay with conflicting password raises 409
+        with self.assertRaises(ManagementError) as ctx_c:
+            svc_pwd.change_own_password("ops-operator", "oldpass123", "different789", key="k-pwd-1")
+        self.assertEqual(ctx_c.exception.status, 409)
+
+        # 2) PEP 503 chronological sort: install scikit_learn then uninstall scikit-learn -> stays uninstalled
+        t_old = datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc)
+        t_new = datetime(2026, 11, 1, 11, 0, tzinfo=timezone.utc)
+
+        class _PkgCur:
+            def __init__(self):
+                self._all = []
+
+            def execute(self, sql, params=None):
+                if "platform_runtime_package_revisions" in sql:
+                    # Alphabetical order puts 'scikit-learn' (newer UNINSTALL) BEFORE 'scikit_learn' (older INSTALL)
+                    self._all = [
+                        {"revision_id": "2", "profile_id": "rt-1", "package_name": "scikit-learn", "version_spec": "removed", "action": "UNINSTALL", "sync_run_id": None, "actor_id": "ops", "recorded_at": t_new},
+                        {"revision_id": "1", "profile_id": "rt-1", "package_name": "scikit_learn", "version_spec": "1.5.0", "action": "INSTALL", "sync_run_id": None, "actor_id": "ops", "recorded_at": t_old},
+                    ]
+                else:
+                    self._all = []
+
+            def fetchall(self):
+                return list(self._all)
+
+        @contextmanager
+        def tx_pkg():
+            yield _PkgCur()
+
+        svc_pkg = object.__new__(ManagementService)
+        svc_pkg.transaction = tx_pkg
+        svc_pkg._fetch_runtime = lambda cur, pid: {"profile_id": pid, "worker_id": "w1", "python_version": "3.11", "python_path": "/usr/bin/python3", "created_at": t_old}
+        svc_pkg._probe_live_pip_packages = lambda pid, rt: []
+        pkgs = [p["name"] for p in svc_pkg.list_runtime_packages("rt-1")["packages"]]
+        self.assertNotIn("scikit_learn", pkgs)
+        self.assertNotIn("scikit-learn", pkgs)
+
+        # 3) list_managed_python_versions honors explicit SET_DEFAULT over stale is_default=True
+        class _PyCur:
+            def __init__(self):
+                self._all = []
+
+            def execute(self, sql, params=None):
+                if "platform_python_version_installs" in sql:
+                    self._all = [
+                        {"version_spec": "3.11", "worker_id": "w1", "executable_path": "/opt/py311/bin/python", "is_default": True, "status": "READY", "recorded_at": t_old},
+                        {"version_spec": "3.12", "worker_id": "w1", "executable_path": "/opt/py312/bin/python", "is_default": True, "status": "READY", "recorded_at": t_new},
+                    ]
+                else:
+                    self._all = []
+
+            def fetchall(self):
+                return list(self._all)
+
+        @contextmanager
+        def tx_py():
+            yield _PyCur()
+
+        svc_py = object.__new__(ManagementService)
+        svc_py.transaction = tx_py
+        svc_py.list_environments = lambda *a, **kw: {"runtimes": []}
+        svc_py.list_templates = lambda: []
+        svc_py.list_schedules = lambda *a, **kw: {"schedules": []}
+        svc_py.list_template_catalog = lambda *a, **kw: {"templates": []}
+        svc_py._latest_entity_map = lambda et: ({"w1:3.11": {"action": "SET_DEFAULT", "payload": {}}} if et == "pyver" else {})
+        svc_py._deleted_worker_ids = lambda: set()
+        svc_py._is_worker_path_excluded = lambda wid, path: False
+        svc_py._evaluate_runtime_protection = lambda *a, **kw: (False, "")
+        py_items = {it["version"]: it["is_default"] for it in svc_py.list_managed_python_versions()["python_versions"]}
+        self.assertTrue(py_items["3.11"])
+        self.assertFalse(py_items["3.12"])
+
+        # 4) pull_git_project_now refuses deleted project with 404
+        svc_git = object.__new__(ManagementService)
+        svc_git._latest_entity_map = lambda et: {"del-proj": {"action": "DELETE", "payload": {}}} if et == "project" else {}
+        with self.assertRaises(ManagementError) as ctx_git:
+            svc_git.pull_git_project_now("ops", "del-proj", key="k-git-del")
+        self.assertEqual(ctx_git.exception.status, 404)
+
+        # 5) _is_alert_sample_acknowledged handles WORKER_OFFLINE (sample_run_id=None)
+        class _AckCur:
+            def __init__(self):
+                self.last_sql = ""
+
+            def execute(self, sql, params=None):
+                self.last_sql = " ".join(sql.split())
+
+            def fetchone(self):
+                return {"acked": True}
+
+        ack_cur = _AckCur()
+
+        @contextmanager
+        def tx_ack():
+            yield ack_cur
+
+        svc_ack = object.__new__(ManagementService)
+        svc_ack.transaction = tx_ack
+        self.assertTrue(svc_ack._is_alert_sample_acknowledged("rule-offline", None, sample_worker_id="w-down"))
+        self.assertIn("sample_worker_id = %s", ack_cur.last_sql)
+
+        # 6) Windows manual onboarding guide: UTF-8 no-BOM WriteAllText, data\staging + icacls, tls\worker.pem
+        guide = ManagementService._build_worker_manual_guide(
+            "win-01", "windows", "amd64", "win-host", r"C:\CrawlerWorker", "a" * 64,
+        )
+        script = guide["script"]
+        self.assertIn("WriteAllText", script)
+        self.assertIn("UTF8Encoding($false)", script)
+        self.assertNotIn("Set-Content", script)
+        self.assertIn(r"data\staging", script)
+        self.assertIn("icacls", script)
+        self.assertIn(r"tls\worker.pem", script)
+        self.assertNotIn(r"tls\worker.der", script)
+
+        # 7) _get_ai_provider_secret_cfg returns thinking_mode for custom & deepseek
+        svc_ai = object.__new__(ManagementService)
+        svc_ai._latest_entity_map = lambda et: {
+            "ai_custom_provider:custom": {
+                "action": "UPSERT",
+                "payload": {"model_name": "m1", "base_url": "https://x.invalid/v1", "api_key_secret": "sk-1", "thinking_mode": True},
+            }
+        }
+        self.assertTrue(svc_ai._get_ai_provider_secret_cfg("custom")["thinking_mode"])
+
+        # 8) list_unified_audit treats empty actor_id="" as None
+        class _EmptyActorCur:
+            def execute(self, sql, params=None):
+                self.last_sql = sql
+
+            def fetchall(self):
+                return []
+
+        @contextmanager
+        def tx_ea():
+            yield _EmptyActorCur()
+
+        svc_ea = object.__new__(ManagementService)
+        svc_ea.transaction = tx_ea
+        self.assertEqual(svc_ea.list_unified_audit(limit=10, actor_id="")["events"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

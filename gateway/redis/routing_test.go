@@ -32,6 +32,7 @@ func (r *routedStream) XAutoClaim(context.Context, string, string, string, time.
 	return PendingStart, nil, nil
 }
 func (r *routedStream) XAck(context.Context, string, string, ...string) (int64, error) { return 0, nil }
+func (r *routedStream) XDel(context.Context, string, ...string) (int64, error)          { return 0, nil }
 
 func (r *routedStream) XReadGroup(_ context.Context, group, consumer, stream string, count int, _ time.Duration) ([]StreamEntry, error) {
 	if group == "" || consumer == "" || stream == "" || count < 1 {

@@ -50,17 +50,53 @@ func NewLocalServer(service *Service, socket string, policy OperatorPolicy) (*Lo
 	return &LocalServer{service: service, socket: socket, policy: policy, done: make(chan struct{})}, nil
 }
 
+const controlSocketProbeTimeout = 500 * time.Millisecond
+
+func prepareControlSocket(
+	socketPath string,
+	lstat func(string) (os.FileInfo, error),
+	dial func(string, time.Duration) (net.Conn, error),
+	refused func(error) bool,
+	remove func(string) error,
+) error {
+	info, err := lstat(socketPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return errors.New("CONTROL_LOCAL_SOCKET_INVALID")
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return errors.New("CONTROL_LOCAL_SOCKET_OCCUPIED")
+	}
+	conn, dialErr := dial(socketPath, controlSocketProbeTimeout)
+	if dialErr == nil {
+		_ = conn.Close()
+		return errors.New("CONTROL_LOCAL_SOCKET_OCCUPIED")
+	}
+	if !refused(dialErr) {
+		return errors.New("CONTROL_LOCAL_SOCKET_OCCUPIED")
+	}
+	if rmErr := remove(socketPath); rmErr != nil && !os.IsNotExist(rmErr) {
+		return errors.New("CONTROL_LOCAL_SOCKET_OCCUPIED")
+	}
+	return nil
+}
+
 func (s *LocalServer) Start() error {
 	if s == nil || s.service == nil || runtime.GOOS != "linux" {
 		return errors.New("CONTROL_LOCAL_UNSUPPORTED_PLATFORM")
 	}
-	if info, err := os.Lstat(s.socket); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return errors.New("CONTROL_LOCAL_SOCKET_OCCUPIED")
-		}
-		return errors.New("CONTROL_LOCAL_SOCKET_OCCUPIED")
-	} else if !os.IsNotExist(err) {
-		return errors.New("CONTROL_LOCAL_SOCKET_INVALID")
+	if err := prepareControlSocket(
+		s.socket,
+		os.Lstat,
+		func(path string, timeout time.Duration) (net.Conn, error) {
+			return net.DialTimeout("unix", path, timeout)
+		},
+		isConnRefused,
+		os.Remove,
+	); err != nil {
+		return err
 	}
 	listener, err := net.Listen("unix", s.socket)
 	if err != nil {

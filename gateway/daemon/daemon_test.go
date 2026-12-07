@@ -134,6 +134,10 @@ func (s *idleStream) XAck(context.Context, string, string, ...string) (int64, er
 	s.calls++
 	return 0, nil
 }
+func (s *idleStream) XDel(context.Context, string, ...string) (int64, error) {
+	s.calls++
+	return 0, nil
+}
 
 func validConfig(t *testing.T) Config {
 	t.Helper()

@@ -20,6 +20,10 @@ type ackCall struct {
 	stream, group string
 	ids           []string
 }
+type delCall struct {
+	stream string
+	ids    []string
+}
 
 // fakeUniversal implements only the six Streams commands GoRedisClient is
 // allowed to issue. The full interface is embedded as a nil value, so any
@@ -34,6 +38,7 @@ type fakeUniversal struct {
 	readArgs  []*redis.XReadGroupArgs
 	claimArgs []*redis.XAutoClaimArgs
 	ackCalls  []ackCall
+	delCalls  []delCall
 
 	addID     string
 	addErr    error
@@ -45,6 +50,8 @@ type fakeUniversal struct {
 	claimErr  error
 	ackVal    int64
 	ackErr    error
+	delVal    int64
+	delErr    error
 }
 
 var _ redis.UniversalClient = (*fakeUniversal)(nil)
@@ -118,6 +125,18 @@ func (f *fakeUniversal) XAck(ctx context.Context, stream, group string, ids ...s
 		cmd.SetErr(f.ackErr)
 	} else {
 		cmd.SetVal(f.ackVal)
+	}
+	return cmd
+}
+
+func (f *fakeUniversal) XDel(ctx context.Context, stream string, ids ...string) *redis.IntCmd {
+	f.record("xdel")
+	f.delCalls = append(f.delCalls, delCall{stream: stream, ids: append([]string(nil), ids...)})
+	cmd := redis.NewIntCmd(ctx, "xdel", stream)
+	if f.delErr != nil {
+		cmd.SetErr(f.delErr)
+	} else {
+		cmd.SetVal(f.delVal)
 	}
 	return cmd
 }
@@ -638,4 +657,40 @@ func TestAdapterOnlyIssuesSupportedStreamsCommands(t *testing.T) {
 	if !reflect.DeepEqual(fake.calls, want) {
 		t.Fatalf("command surface widened: %v want %v", fake.calls, want)
 	}
+}
+
+func TestXDelGuardsForwardAndStableErrorCode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stream string
+		ids    []string
+	}{
+		{"empty stream", "", []string{"1-1"}},
+		{"no ids", "s", nil},
+		{"blank id", "s", []string{"1-1", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeUniversal{}
+			n, err := newAdapter(t, fake).XDel(context.Background(), tc.stream, tc.ids...)
+			expectCode(t, err, "REDIS_XDEL_ARGUMENT_INVALID")
+			if n != 0 {
+				t.Fatalf("count=%d want 0", n)
+			}
+			assertNoCalls(t, fake)
+		})
+	}
+
+	fake := &fakeUniversal{delVal: 2}
+	n, err := newAdapter(t, fake).XDel(context.Background(), DefaultStream+":worker-01", "1-1", "1-2")
+	if err != nil || n != 2 || len(fake.delCalls) != 1 || !reflect.DeepEqual(fake.delCalls[0].ids, []string{"1-1", "1-2"}) {
+		t.Fatalf("XDel n=%d err=%v calls=%+v", n, err, fake.delCalls)
+	}
+
+	failFake := &fakeUniversal{delErr: errors.New("CLUSTERDOWN: " + leakMarker)}
+	n, err = newAdapter(t, failFake).XDel(context.Background(), "s", "1-1")
+	if n != 0 {
+		t.Fatalf("count on error=%d want 0", n)
+	}
+	expectCode(t, err, "REDIS_XDEL_FAILED")
+	assertNoLeak(t, err)
 }

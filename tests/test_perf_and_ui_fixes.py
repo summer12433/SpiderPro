@@ -807,5 +807,183 @@ class ProxyAllowlistAndLogScopePerfTests(unittest.TestCase):
         self.assertIn("%smtp!_100!%%", params)
 
 
+class V1030CachePoolAndTelemetryHardeningTests(unittest.TestCase):
+    def test_latest_entity_map_excludes_runtpl_and_never_caches_empty_on_db_error(self):
+        from collections import OrderedDict
+        from contextlib import contextmanager
+
+        svc = object.__new__(mgmt_service.ManagementService)
+        svc._cache_lock = threading.Lock()
+        svc._entity_map_cache = OrderedDict()
+        svc._entity_map_cache_enabled = True
+        seen_sqls: list[str] = []
+
+        class _OkCur:
+            def execute(self, sql, params=None):
+                seen_sqls.append(" ".join(sql.split()))
+
+            def fetchall(self):
+                return [{"entity_id": "alert_policy:default", "action": "UPSERT", "payload_json": {"enabled": True}, "recorded_at": None}]
+
+        @contextmanager
+        def ok_tx():
+            yield _OkCur()
+
+        svc.transaction = ok_tx
+        res = svc._latest_entity_map("notification_config")
+        self.assertIn("alert_policy:default", res)
+        self.assertIn("NOT LIKE 'runtpl:%%'", seen_sqls[-1])
+        self.assertIn("NOT LIKE 'tpl_args:%%'", seen_sqls[-1])
+
+        # Force cache expiry, then simulate DB error -> must preserve stale cache and NEVER cache {}
+        svc._entity_map_cache["notification_config"] = (time.monotonic() - 30.0, dict(res))
+
+        @contextmanager
+        def fail_tx():
+            raise RuntimeError("pg timeout")
+            yield
+
+        svc.transaction = fail_tx
+        fallback = svc._latest_entity_map("notification_config")
+        self.assertIn("alert_policy:default", fallback)
+
+        # Uncached entity type failing SQL must NOT poison _entity_map_cache with {}
+        empty_err = svc._latest_entity_map("task")
+        self.assertEqual(empty_err, {})
+        self.assertNotIn("task", svc._entity_map_cache)
+
+    def test_live_pkg_cache_generation_drops_stale_swr_and_skips_exception_caching(self):
+        from collections import OrderedDict
+
+        svc = object.__new__(mgmt_service.ManagementService)
+        svc._cache_lock = threading.Lock()
+        svc._live_pkg_cache = OrderedDict()
+        svc._live_pkg_inflight = set()
+        svc._live_pkg_gen = {}
+        svc._is_local_master_worker = lambda wid: True
+
+        # 1) Stale SWR thread invalidated mid-flight must NOT overwrite _live_pkg_cache
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_probe():
+            started.set()
+            release.wait(timeout=2.0)
+            return [{"name": "stale-pkg", "version": "1.0"}]
+
+        svc._schedule_live_pkg_refresh("pip:rt-gen", slow_probe)
+        self.assertTrue(started.wait(timeout=1.0))
+        svc._invalidate_live_pkg_cache("pip:rt-gen")
+        release.set()
+        for _ in range(40):
+            if "pip:rt-gen" not in svc._live_pkg_inflight:
+                break
+            time.sleep(0.02)
+        self.assertIsNone(svc._cache_get("_live_pkg_cache", "pip:rt-gen"))
+
+        # 2) Probe raising exception must NOT cache []
+        svc._run_live_pip_probe = lambda rt, **kw: (_ for _ in ()).throw(RuntimeError("pip timeout"))
+        out = svc._probe_live_pip_packages("rt-err", {"worker_id": "master-node-01"}, cold_swr=False)
+        self.assertEqual(out, [])
+        self.assertIsNone(svc._cache_get("_live_pkg_cache", "pip:rt-err"))
+
+    def test_telemetry_truncation_breaks_and_caches_sealed_truncated_summary(self):
+        from collections import OrderedDict
+        from datetime import timedelta
+
+        svc = object.__new__(mgmt_service.ManagementService)
+        svc._telemetry_cache = OrderedDict()
+        svc._telemetry_cache_lock = threading.Lock()
+        svc._telemetry_cache_max = 64
+
+        old_done = datetime.now(timezone.utc) - timedelta(seconds=30)
+        run_meta = {"run-big": {"state": "SUCCEEDED", "finished_at": old_done, "attempt_id": "att-big"}}
+        big_chunk = b"x" * (33 * 1024 * 1024)
+        batches_fetched = 0
+
+        class _BigCur:
+            def __init__(self):
+                self._step = 0
+
+            def execute(self, sql, params=None):
+                self._is_sig = "COUNT(*) AS rec_cnt" in sql
+                self._step = 0
+
+            def fetchall(self):
+                return [{
+                    "run_id": "run-big", "attempt_id": "att-big", "stream": "STDOUT",
+                    "rec_cnt": 10, "min_seq": 0, "max_seq": 9,
+                }]
+
+            def fetchmany(self, size=2048):
+                nonlocal batches_fetched
+                if self._step >= 5:
+                    return []
+                self._step += 1
+                batches_fetched += 1
+                return [
+                    {"run_id": "run-big", "stream": "STDOUT", "seq": self._step * 2, "data": big_chunk},
+                    {"run_id": "run-big", "stream": "STDOUT", "seq": self._step * 2 + 1, "data": big_chunk},
+                    {"run_id": "run-big", "stream": "STDOUT", "seq": self._step * 2 + 2, "data": big_chunk},
+                ]
+
+        out = svc._get_runs_telemetry_cached(_BigCur(), ["run-big"], run_meta=run_meta)
+        self.assertTrue(out["run-big"].get("truncated"))
+        # Must break immediately after exceeding 64 MiB on batch 1, never fetching remaining batches
+        self.assertEqual(batches_fetched, 1)
+        # Sealed truncated summary IS cached so subsequent calls execute 0 SQL
+        ck = ("run-big", ("STDOUT", "STDERR", "EVENT"))
+        self.assertIn(ck, svc._telemetry_cache)
+        self.assertEqual(svc._telemetry_cache[ck][0], "SEALED")
+
+    def test_log_bytes_cache_waits_10s_grace_before_caching_terminal_run(self):
+        from collections import OrderedDict
+        from contextlib import contextmanager
+        from datetime import timedelta
+
+        now = datetime.now(timezone.utc)
+        fresh_done = now - timedelta(seconds=2)
+        sealed_done = now - timedelta(seconds=30)
+
+        class _LogCur:
+            def __init__(self):
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, params=None):
+                self._one = None
+                self._all = []
+                if "FROM crawler.platform_log_cleanups" in sql and "LIMIT 1" in sql:
+                    self._one = {"retention_days": 7, "auto_clean_enabled": True}
+                elif "SUM(pg_column_size(data))" in sql:
+                    self._all = [{"rid": rid, "total_bytes": 128} for rid in params[0]]
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._all)
+
+        @contextmanager
+        def tx_log():
+            yield _LogCur()
+
+        svc = object.__new__(mgmt_service.ManagementService)
+        svc._cache_lock = threading.Lock()
+        svc._run_log_bytes_cache = OrderedDict()
+        svc._run_log_bytes_cache_max = 64
+        svc.transaction = tx_log
+        svc.list_schedules = lambda limit=100: {"schedules": []}
+        svc._resolve_runs_ownership = lambda runs: ({}, {})
+        svc.list_runs = lambda limit=100: [
+            {"run_id": "run-fresh", "state": "SUCCEEDED", "finished_at": fresh_done, "created_at": fresh_done, "worker_id": "w1", "project_version_id": "p@1"},
+            {"run_id": "run-sealed", "state": "SUCCEEDED", "finished_at": sealed_done, "created_at": sealed_done, "worker_id": "w1", "project_version_id": "p@1"},
+        ]
+
+        svc.list_task_log_files()
+        self.assertNotIn("run-fresh", svc._run_log_bytes_cache)
+        self.assertEqual(svc._run_log_bytes_cache.get("run-sealed"), 128)
+
+
 if __name__ == "__main__":
     unittest.main()

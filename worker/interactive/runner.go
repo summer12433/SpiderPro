@@ -261,6 +261,12 @@ func (r *Runner) serve(ctx context.Context, conn transportConn, id CallerIdentit
 		_ = writeFrame(conn, KindReject, RejectFrame{RequestID: request.RequestID, Code: "RUNNER_REQUEST_POLICY_DENIED"})
 		return ErrRequestDenied
 	}
+	// Handshake is complete: disable the server idle read timeout so silent
+	// headed runs rely on ctx, process Timeout, and deliver's IdleWriteTimeout
+	// rather than killing quiet children after idlePipeReadTimeout (60s).
+	if rt, ok := conn.(interface{ SetReadTimeout(time.Duration) }); ok {
+		rt.SetReadTimeout(0)
+	}
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	ack := make(chan DeliveryAckFrame, 1)

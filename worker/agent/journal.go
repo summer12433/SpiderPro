@@ -33,8 +33,25 @@ type Journal struct {
 	unlock                func() error
 	closed, poisoned      bool
 	persist               func(string, []byte) error
+	streaming             bool
 	liveStreamByteLimit   int64
 	liveStreamRecordLimit uint64
+}
+
+// SetStreaming switches journal reserve accounting between live-streaming mode
+// (bounded per-attempt terminal reserve; output compacts via DurableAck) and
+// buffered mode (4 MiB per-attempt result reserve).
+func (j *Journal) SetStreaming(enabled bool) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	j.streaming = enabled
+	j.mu.Unlock()
+}
+
+func (j *Journal) fits(image journalImage, serializedBytes int) bool {
+	return journalFitsForMode(image, serializedBytes, j != nil && j.streaming)
 }
 
 func (j *Journal) maxLiveBytes() int64 {
@@ -204,7 +221,7 @@ func (j *Journal) supersedeOlder(ctx context.Context, run string, generation uin
 		return errors.New("WORKER_JOURNAL_TRANSITION_INVALID")
 	}
 	raw, err := json.Marshal(next)
-	if err != nil || !journalFits(next, len(raw)) {
+	if err != nil || !j.fits(next, len(raw)) {
 		return errors.New("WORKER_JOURNAL_QUOTA")
 	}
 	if err = j.persist(j.path, raw); err != nil {
@@ -345,7 +362,7 @@ func (j *Journal) PruneStaleExecuting(ctx context.Context, maxAge time.Duration)
 		return 0, errors.New("WORKER_JOURNAL_TRANSITION_INVALID")
 	}
 	raw, err := json.Marshal(next)
-	if err != nil || !journalFits(next, len(raw)) {
+	if err != nil || !j.fits(next, len(raw)) {
 		return 0, errors.New("WORKER_JOURNAL_QUOTA")
 	}
 	if err = j.persist(j.path, raw); err != nil {
@@ -386,11 +403,11 @@ func (j *Journal) changeWithCompaction(ctx context.Context, id, compactForRunID 
 		return errors.New("WORKER_JOURNAL_TRANSITION_INVALID")
 	}
 	raw, err := json.Marshal(next)
-	if err == nil && !journalFits(next, len(raw)) && compactForRunID != "" {
+	if err == nil && !j.fits(next, len(raw)) && compactForRunID != "" {
 		if candidates == nil {
 			candidates = evictableCommittedCandidates(next.Records, id, compactForRunID)
 		}
-		for !journalFits(next, len(raw)) && len(candidates) > 0 {
+		for !j.fits(next, len(raw)) && len(candidates) > 0 {
 			delete(next.Records, candidates[0].id)
 			candidates = candidates[1:]
 			raw, err = json.Marshal(next)
@@ -399,7 +416,7 @@ func (j *Journal) changeWithCompaction(ctx context.Context, id, compactForRunID 
 			}
 		}
 	}
-	if err != nil || !journalFits(next, len(raw)) {
+	if err != nil || !j.fits(next, len(raw)) {
 		return errors.New("WORKER_JOURNAL_QUOTA")
 	}
 	if err = j.persist(j.path, raw); err != nil {

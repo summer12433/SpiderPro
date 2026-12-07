@@ -22,6 +22,7 @@ const (
 	pipeBufferBytes    = 64 << 10
 	pipeMaxInstances   = 1
 	pipeWaitInfinite   = uint32(0xFFFFFFFF)
+	pipeWaitTimeout    = uint32(0x00000102)
 )
 
 var (
@@ -163,6 +164,12 @@ func newPipeConn(handle windows.Handle, pid uint32) (*pipeConn, error) {
 	return &pipeConn{handle: handle, pid: pid, readEv: rev, writeEv: wev}, nil
 }
 
+func (c *pipeConn) SetReadTimeout(timeout time.Duration) {
+	c.mu.Lock()
+	c.readTimeout = timeout
+	c.mu.Unlock()
+}
+
 func (c *pipeConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -174,6 +181,7 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 		c.mu.Unlock()
 		return 0, io.EOF
 	}
+	timeout := c.readTimeout
 	var done uint32
 	var ov windows.Overlapped
 	ov.HEvent = c.readEv
@@ -195,13 +203,33 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 	default:
 		return 0, err
 	}
-	event, waitErr := windows.WaitForSingleObject(c.readEv, c.waitMilliseconds(c.readTimeout))
-	if waitErr != nil {
-		_ = windows.CancelIoEx(c.handle, &ov)
-		_ = windows.GetOverlappedResult(c.handle, &ov, &done, true)
-		return 0, waitErr
-	}
-	if event != windows.WAIT_OBJECT_0 {
+	for {
+		event, waitErr := windows.WaitForSingleObject(c.readEv, c.waitMilliseconds(timeout))
+		if waitErr != nil {
+			_ = windows.CancelIoEx(c.handle, &ov)
+			_ = windows.GetOverlappedResult(c.handle, &ov, &done, true)
+			return 0, waitErr
+		}
+		if event == windows.WAIT_OBJECT_0 {
+			break
+		}
+		if event == pipeWaitTimeout {
+			// Re-check readTimeout in case the caller disabled idle read timeouts
+			// (e.g. after accepting KindRequest) while this Read was already pending.
+			c.mu.Lock()
+			dead := c.dead
+			nextTimeout := c.readTimeout
+			c.mu.Unlock()
+			if dead {
+				_ = windows.CancelIoEx(c.handle, &ov)
+				_ = windows.GetOverlappedResult(c.handle, &ov, &done, true)
+				return 0, io.EOF
+			}
+			if nextTimeout <= 0 {
+				timeout = 0
+				continue
+			}
+		}
 		_ = windows.CancelIoEx(c.handle, &ov)
 		_ = windows.GetOverlappedResult(c.handle, &ov, &done, true)
 		return 0, context.DeadlineExceeded
@@ -227,6 +255,7 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 		c.mu.Unlock()
 		return 0, nil
 	}
+	writeTimeout := c.writeTimeout
 	var done uint32
 	var ov windows.Overlapped
 	ov.HEvent = c.writeEv
@@ -245,7 +274,7 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 	default:
 		return 0, err
 	}
-	event, waitErr := windows.WaitForSingleObject(c.writeEv, c.waitMilliseconds(c.writeTimeout))
+	event, waitErr := windows.WaitForSingleObject(c.writeEv, c.waitMilliseconds(writeTimeout))
 	if waitErr != nil {
 		_ = windows.CancelIoEx(c.handle, &ov)
 		_ = windows.GetOverlappedResult(c.handle, &ov, &done, true)

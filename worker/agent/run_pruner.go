@@ -19,7 +19,49 @@ const (
 var (
 	attemptPruneMu   sync.Mutex
 	attemptLastPrune = map[string]time.Time{}
+	activeAttemptsMu sync.RWMutex
+	activeAttempts   = map[string]int{}
 )
+
+// registerActiveAttempt pins attemptID against workspace pruning until the
+// returned release function is called. Safe for concurrent and nested calls.
+func registerActiveAttempt(attemptID string) func() {
+	if attemptID == "" {
+		return func() {}
+	}
+	activeAttemptsMu.Lock()
+	activeAttempts[attemptID]++
+	activeAttemptsMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			activeAttemptsMu.Lock()
+			if n := activeAttempts[attemptID]; n <= 1 {
+				delete(activeAttempts, attemptID)
+			} else {
+				activeAttempts[attemptID] = n - 1
+			}
+			activeAttemptsMu.Unlock()
+		})
+	}
+}
+
+func snapshotActiveAttempts(extra ...string) map[string]struct{} {
+	activeAttemptsMu.RLock()
+	protected := make(map[string]struct{}, len(activeAttempts)+len(extra))
+	for id, count := range activeAttempts {
+		if count > 0 && id != "" {
+			protected[id] = struct{}{}
+		}
+	}
+	activeAttemptsMu.RUnlock()
+	for _, id := range extra {
+		if id != "" {
+			protected[id] = struct{}{}
+		}
+	}
+	return protected
+}
 
 type attemptDirEntry struct {
 	name    string
@@ -43,8 +85,8 @@ func dirSizeBytes(root string) int64 {
 
 // PruneAttemptWorkspaces removes expired or excess completed attempt-<uuid>
 // directories directly beneath runRoot while strictly preserving non-attempt
-// directories (such as persistent crawler checkpoints/), symlinks, active
-// keepAttemptID, and any attempt modified within graceAge.
+// directories (such as persistent crawler checkpoints/), symlinks, keepAttemptID,
+// all currently executing active attempts, and any attempt modified within graceAge.
 func PruneAttemptWorkspaces(runRoot, keepAttemptID string, maxAge time.Duration, maxKeep int, graceAge time.Duration) (int, int64) {
 	if err := privateRunRoot(runRoot); err != nil {
 		return 0, 0
@@ -54,10 +96,7 @@ func PruneAttemptWorkspaces(runRoot, keepAttemptID string, maxAge time.Duration,
 		return 0, 0
 	}
 	now := time.Now()
-	keepName := ""
-	if keepAttemptID != "" {
-		keepName = "attempt-" + keepAttemptID
-	}
+	protected := snapshotActiveAttempts(keepAttemptID)
 	var candidates []attemptDirEntry
 	for _, entry := range entries {
 		name := entry.Name()
@@ -68,7 +107,7 @@ func PruneAttemptWorkspaces(runRoot, keepAttemptID string, maxAge time.Duration,
 		if !uuidPattern.MatchString(suffix) {
 			continue
 		}
-		if name == keepName {
+		if _, isActive := protected[suffix]; isActive {
 			continue
 		}
 		full := filepath.Join(runRoot, name)

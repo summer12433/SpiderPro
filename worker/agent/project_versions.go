@@ -102,6 +102,10 @@ func splitCanonicalProjectVersionKey(versionID, digest string) (string, bool) {
 }
 
 func compactVersionMap(versions map[string]string, projectRoot, protectVersionID string, keepPerProject int) int {
+	return compactVersionMapWithLimit(versions, projectRoot, protectVersionID, keepPerProject, 0)
+}
+
+func compactVersionMapWithLimit(versions map[string]string, projectRoot, protectVersionID string, keepPerProject, maxTotal int) int {
 	if keepPerProject < 1 {
 		keepPerProject = defaultProjectKeepPerProject
 	}
@@ -132,10 +136,7 @@ func compactVersionMap(versions map[string]string, projectRoot, protectVersionID
 		byProject[projID] = append(byProject[projID], e)
 	}
 	removed := 0
-	for _, items := range byProject {
-		if len(items) <= keepPerProject {
-			continue
-		}
+	for projID, items := range byProject {
 		sort.Slice(items, func(i, j int) bool {
 			if items[i].protected != items[j].protected {
 				return items[i].protected
@@ -148,9 +149,53 @@ func compactVersionMap(versions map[string]string, projectRoot, protectVersionID
 			}
 			return items[i].versionID > items[j].versionID
 		})
-		for _, drop := range items[keepPerProject:] {
-			delete(versions, drop.versionID)
-			removed++
+		if len(items) > keepPerProject {
+			for _, drop := range items[keepPerProject:] {
+				delete(versions, drop.versionID)
+				removed++
+			}
+			items = items[:keepPerProject]
+		}
+		byProject[projID] = items
+	}
+	if maxTotal > 0 && len(versions) > maxTotal {
+		maxLen := 0
+		for _, items := range byProject {
+			if len(items) > maxLen {
+				maxLen = len(items)
+			}
+		}
+		// Global quota fallback: shrink per-project retention step-by-step down to 1,
+		// evicting globally oldest (LRU) surplus entries at each tier while keeping
+		// every project's latest active version (index 0) and protectVersionID intact.
+		for tier := maxLen - 1; tier >= 1 && len(versions) > maxTotal; tier-- {
+			var surplus []entry
+			for _, items := range byProject {
+				if len(items) > tier {
+					cand := items[tier]
+					if !cand.protected {
+						surplus = append(surplus, cand)
+					}
+				}
+			}
+			sort.Slice(surplus, func(i, j int) bool {
+				if projectRoot != "" && surplus[i].onDisk != surplus[j].onDisk {
+					return !surplus[i].onDisk
+				}
+				if !surplus[i].modTime.Equal(surplus[j].modTime) {
+					return surplus[i].modTime.Before(surplus[j].modTime)
+				}
+				return surplus[i].versionID < surplus[j].versionID
+			})
+			for _, drop := range surplus {
+				if len(versions) <= maxTotal {
+					break
+				}
+				if _, exists := versions[drop.versionID]; exists {
+					delete(versions, drop.versionID)
+					removed++
+				}
+			}
 		}
 	}
 	return removed
@@ -191,6 +236,10 @@ func writeProjectVersions(ctx context.Context, path, versionID, archiveDigest st
 }
 
 func writeProjectVersionsWithRetain(ctx context.Context, path, projectRoot, versionID, archiveDigest string, keepPerProject int) (bool, error) {
+	return writeProjectVersionsWithLimit(ctx, path, projectRoot, versionID, archiveDigest, keepPerProject, 0)
+}
+
+func writeProjectVersionsWithLimit(ctx context.Context, path, projectRoot, versionID, archiveDigest string, keepPerProject, maxTotal int) (bool, error) {
 	if err := validateMapPath(path); err != nil {
 		return false, err
 	}
@@ -216,7 +265,7 @@ func writeProjectVersionsWithRetain(ctx context.Context, path, projectRoot, vers
 		return false, nil
 	}
 	versions[versionID] = archiveDigest
-	compactVersionMap(versions, projectRoot, versionID, keepPerProject)
+	compactVersionMapWithLimit(versions, projectRoot, versionID, keepPerProject, maxTotal)
 	if len(versions) > 1024 {
 		return false, errors.New("WORKER_PROJECT_MAP_QUOTA")
 	}
@@ -227,6 +276,10 @@ func writeProjectVersionsWithRetain(ctx context.Context, path, projectRoot, vers
 }
 
 func compactProjectVersionsFile(ctx context.Context, path, projectRoot string, keepPerProject int) (int, error) {
+	return compactProjectVersionsFileWithLimit(ctx, path, projectRoot, keepPerProject, 0)
+}
+
+func compactProjectVersionsFileWithLimit(ctx context.Context, path, projectRoot string, keepPerProject, maxTotal int) (int, error) {
 	if err := validateMapPath(path); err != nil {
 		return 0, err
 	}
@@ -245,7 +298,7 @@ func compactProjectVersionsFile(ctx context.Context, path, projectRoot string, k
 	if err != nil {
 		return 0, err
 	}
-	removed := compactVersionMap(versions, projectRoot, "", keepPerProject)
+	removed := compactVersionMapWithLimit(versions, projectRoot, "", keepPerProject, maxTotal)
 	if removed == 0 {
 		return 0, nil
 	}

@@ -46,13 +46,18 @@ type fakeStream struct {
 	added        []map[string]string
 	addedStreams []string
 	addErr       error
+	addErrAt     int // 1-based call index to fail XAdd (0 = use addErr on every call)
+	addCalls     int
 	entries      []StreamEntry
 	pending      []StreamEntry
 	acked        []string
+	deleted      []string
 	readCounts   []int
 	groupCalls   int
 	ackErr       error
 	ackZero      bool
+	delErr       error
+	delZero      bool
 	nextPending  string
 }
 
@@ -61,7 +66,8 @@ func (f *fakeStream) XGroupCreate(context.Context, string, string, string, bool)
 	return nil
 }
 func (f *fakeStream) XAdd(_ context.Context, stream string, values map[string]string) (string, error) {
-	if f.addErr != nil {
+	f.addCalls++
+	if f.addErr != nil && (f.addErrAt == 0 || f.addCalls == f.addErrAt) {
 		return "", f.addErr
 	}
 	f.added = append(f.added, values)
@@ -83,6 +89,16 @@ func (f *fakeStream) XAck(_ context.Context, _ string, _ string, ids ...string) 
 		return 0, nil
 	}
 	f.acked = append(f.acked, ids...)
+	return int64(len(ids)), nil
+}
+func (f *fakeStream) XDel(_ context.Context, _ string, ids ...string) (int64, error) {
+	if f.delErr != nil {
+		return 0, f.delErr
+	}
+	if f.delZero {
+		return 0, nil
+	}
+	f.deleted = append(f.deleted, ids...)
 	return int64(len(ids)), nil
 }
 
@@ -287,4 +303,143 @@ func TestSourceDiscardStale(t *testing.T) {
 			t.Fatalf("accepted invalid discard %q/%q", bad[0], bad[1])
 		}
 	}
+}
+
+func TestPublisherContinuesAfterInvalidItemAndReleasesRemainingOnAbort(t *testing.T) {
+	t.Run("per_item_stream_values_error_skips_and_publishes_valid_rest", func(t *testing.T) {
+		bad := relayMessage(`{"schema":"crawler.task.v2","id":"bad"}`)
+		bad.DispatchID = uuid1
+		bad.ClaimID = uuid1
+		bad.PayloadSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+		good1 := relayMessage(`{"schema":"crawler.task.v2","id":"good1"}`)
+		good1.DispatchID = uuid2
+		good1.ClaimID = uuid2
+
+		good2 := relayMessage(`{"schema":"crawler.task.v2","id":"good2"}`)
+		good2.DispatchID = uuid3
+		good2.ClaimID = uuid3
+
+		store := &fakeStore{messages: []RelayMessage{bad, good1, good2}}
+		stream := &fakeStream{}
+		pub, err := NewPublisher(store, stream, DefaultStream, 8, 30*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, pubErr := pub.Publish(context.Background())
+		if pubErr == nil {
+			t.Fatal("expected first per-item validation error to be surfaced")
+		}
+		if report.Claimed != 3 || report.Published != 2 || report.Released != 1 {
+			t.Fatalf("report=%+v want Claimed=3 Published=2 Released=1", report)
+		}
+		if !reflect.DeepEqual(store.released, []string{uuid1 + ":" + uuid1}) {
+			t.Fatalf("released=%v want only bad item", store.released)
+		}
+		if !reflect.DeepEqual(store.marked, []string{uuid2 + ":" + uuid2, uuid3 + ":" + uuid3}) {
+			t.Fatalf("marked=%v want both valid items", store.marked)
+		}
+	})
+
+	t.Run("xadd_abort_releases_failing_and_all_remaining_claims", func(t *testing.T) {
+		m1 := relayMessage(`{"schema":"crawler.task.v2","id":"m1"}`)
+		m1.DispatchID, m1.ClaimID = uuid1, uuid1
+		m2 := relayMessage(`{"schema":"crawler.task.v2","id":"m2"}`)
+		m2.DispatchID, m2.ClaimID = uuid2, uuid2
+		m3 := relayMessage(`{"schema":"crawler.task.v2","id":"m3"}`)
+		m3.DispatchID, m3.ClaimID = uuid3, uuid3
+
+		store := &fakeStore{messages: []RelayMessage{m1, m2, m3}}
+		stream := &fakeStream{addErr: errors.New("redis down"), addErrAt: 2}
+		pub, _ := NewPublisher(store, stream, DefaultStream, 8, 30*time.Second)
+		report, err := pub.Publish(context.Background())
+		if err == nil {
+			t.Fatal("expected XAdd failure")
+		}
+		if report.Claimed != 3 || report.Published != 1 || report.Released != 2 {
+			t.Fatalf("report=%+v want Claimed=3 Published=1 Released=2", report)
+		}
+		if !reflect.DeepEqual(store.released, []string{uuid2 + ":" + uuid2, uuid3 + ":" + uuid3}) {
+			t.Fatalf("unprocessed remaining claims not released: %v", store.released)
+		}
+	})
+
+	t.Run("mark_published_abort_releases_unprocessed_remaining_claims_only", func(t *testing.T) {
+		m1 := relayMessage(`{"schema":"crawler.task.v2","id":"m1"}`)
+		m1.DispatchID, m1.ClaimID = uuid1, uuid1
+		m2 := relayMessage(`{"schema":"crawler.task.v2","id":"m2"}`)
+		m2.DispatchID, m2.ClaimID = uuid2, uuid2
+		m3 := relayMessage(`{"schema":"crawler.task.v2","id":"m3"}`)
+		m3.DispatchID, m3.ClaimID = uuid3, uuid3
+
+		store := &fakeStore{messages: []RelayMessage{m1, m2, m3}, markErr: errors.New("pg down")}
+		stream := &fakeStream{}
+		pub, _ := NewPublisher(store, stream, DefaultStream, 8, 30*time.Second)
+		report, err := pub.Publish(context.Background())
+		if err == nil {
+			t.Fatal("expected MarkPublished failure")
+		}
+		if report.Claimed != 3 || report.Published != 0 || report.Released != 2 {
+			t.Fatalf("report=%+v want Claimed=3 Published=0 Released=2", report)
+		}
+		if !reflect.DeepEqual(store.released, []string{uuid2 + ":" + uuid2, uuid3 + ":" + uuid3}) {
+			t.Fatalf("remaining unprocessed claims not released (item 0 must stay at-least-once): %v", store.released)
+		}
+	})
+}
+
+func TestSourceAckResolvedAndDiscardStaleCallBestEffortXDel(t *testing.T) {
+	delivery := Delivery{
+		StreamEntryID: "1700000000000-1", AdmissionID: uuid6, DispatchID: uuid2,
+		RunID: uuid4, AttemptID: uuid5, WorkerID: "worker-01",
+		FencingGeneration: 1, PayloadSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+
+	t.Run("ack_resolved_calls_xdel_and_ignores_xdel_errors", func(t *testing.T) {
+		stream := &fakeStream{}
+		source, _ := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+		acked, err := source.AckResolved(context.Background(), delivery, fakeResolution{resolved: true})
+		if err != nil || !acked {
+			t.Fatalf("acked=%v err=%v", acked, err)
+		}
+		if !reflect.DeepEqual(stream.deleted, []string{"1700000000000-1"}) {
+			t.Fatalf("expected XDel after XAck, deleted=%v", stream.deleted)
+		}
+
+		// XDel error or zero return must never undo a committed XAck.
+		for _, tc := range []struct {
+			name    string
+			delErr  error
+			delZero bool
+		}{
+			{"xdel_err", errors.New("xdel transient"), false},
+			{"xdel_zero", nil, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s2 := &fakeStream{delErr: tc.delErr, delZero: tc.delZero}
+				src2, _ := NewSource(s2, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+				ok, e := src2.AckResolved(context.Background(), delivery, fakeResolution{resolved: true})
+				if e != nil || !ok {
+					t.Fatalf("best-effort XDel broke AckResolved: ok=%v err=%v", ok, e)
+				}
+			})
+		}
+	})
+
+	t.Run("discard_stale_calls_xdel_and_ignores_xdel_errors", func(t *testing.T) {
+		stream := &fakeStream{}
+		source, _ := NewSource(stream, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+		if err := source.DiscardStale(context.Background(), "worker-01", "1700000000000-9"); err != nil {
+			t.Fatalf("discard err=%v", err)
+		}
+		if !reflect.DeepEqual(stream.deleted, []string{"1700000000000-9"}) {
+			t.Fatalf("expected XDel after DiscardStale XAck, deleted=%v", stream.deleted)
+		}
+
+		streamErr := &fakeStream{delErr: errors.New("xdel failed")}
+		srcErr, _ := NewSource(streamErr, DefaultStream, DefaultGroup, "gateway-01", 1, 0, 0)
+		if err := srcErr.DiscardStale(context.Background(), "worker-01", "1700000000000-10"); err != nil {
+			t.Fatalf("best-effort XDel broke DiscardStale: %v", err)
+		}
+	})
 }

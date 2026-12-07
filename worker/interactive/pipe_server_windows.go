@@ -24,9 +24,13 @@ const (
 	pipeReadModeByte               = uint32(0)
 	processQueryLimitedInformation = uint32(0x1000)
 	tokenQueryAccessConst          = uint32(0x0008)
-	idlePipeReadTimeout            = time.Minute
 	idlePipeWriteTimeout           = 30 * time.Second
 )
+
+// idlePipeReadTimeout bounds the initial handshake read before KindRequest is
+// accepted; Runner.serve clears readTimeout once execution begins so quiet
+// headed tasks are not killed after 60s of silence. Var for unit tests.
+var idlePipeReadTimeout = time.Minute
 
 // errOperationAborted is ERROR_OPERATION_ABORTED: a connect or overlapped I/O
 // canceled through CancelIoEx, treated as context cancellation.

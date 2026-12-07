@@ -37,6 +37,10 @@ func TestOwnedRunnerChild(t *testing.T) {
 		fmt.Fprint(os.Stdout, "runner-head")
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
+	case "quiet":
+		time.Sleep(350 * time.Millisecond)
+		fmt.Fprint(os.Stdout, "quiet-ok")
+		os.Exit(0)
 	}
 }
 func runnerRequest(t *testing.T, mode string) workerexec.Request {
@@ -450,5 +454,58 @@ func TestRunnerClientIgnoresLateChunkAfterCancelWithoutCallbackError(t *testing.
 	}
 	if sErr := <-serverErr; sErr != nil {
 		t.Fatalf("mock runner protocol error: %v", sErr)
+	}
+}
+
+func TestRunnerNativePipeQuietTaskSurvivesPastIdleReadTimeout(t *testing.T) {
+	sid, session, err := currentIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session == 0 {
+		t.Skip("no existing user Session; native Runner must refuse Session0")
+	}
+	prevTimeout := idlePipeReadTimeout
+	idlePipeReadTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { idlePipeReadTimeout = prevTimeout })
+
+	nonce, err := newNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := RunnerConfig{
+		PipeName:          `\\.\pipe\crawler-quiet-` + nonce,
+		Policy:            SessionPolicy{AllowedSessionIDs: []uint32{session}, AllowedUserSIDs: []string{sid}, AllowDisconnected: true},
+		AllowedCallerSIDs: []string{sid},
+		HandshakeTimeout:  2 * time.Second,
+		IdleWriteTimeout:  2 * time.Second,
+	}
+	r, err := New(cfg)
+	if err != nil {
+		t.Fatalf("Runner initialization: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("native pipe Runner did not stop")
+		}
+	}()
+	c, err := NewClient(ClientConfig{PipeName: cfg.PipeName, ExpectedRunnerSID: sid, ConnectTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The "quiet" helper emits nothing for 350ms (>3x idlePipeReadTimeout=100ms),
+	// verifying that clearing readTimeout after KindRequest keeps quiet headed runs alive.
+	req := runnerRequest(t, "quiet")
+	req.Timeout = 5 * time.Second
+	result, err := c.Run(context.Background(), req)
+	if err != nil || !result.Success() || string(result.Stdout) != "quiet-ok" {
+		t.Fatalf("quiet headed task killed or failed past idle read timeout: err=%v res=%s stdout=%q stderr=%q",
+			err, result, result.Stdout, result.Stderr)
 	}
 }

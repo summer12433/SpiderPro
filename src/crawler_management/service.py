@@ -62,6 +62,64 @@ DEFAULT_ADMIN_USERNAME = "admin"
 DEFAULT_ADMIN_INITIAL_PASSWORD = "admin123"
 ENV_VAR_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 FORBIDDEN_ENV_VAR_NAMES = {"PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "DATABASE_URL"}
+_FORBIDDEN_SUBPROCESS_OVERRIDE_ENV_NAMES = FORBIDDEN_ENV_VAR_NAMES | {
+    "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "NODE_OPTIONS", "BASH_ENV", "PYTHONINSPECT", "PYTHONUSERBASE",
+}
+_SAFE_LOCAL_SUBPROCESS_BASE_ENV_KEYS = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+    "TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "PIP_CACHE_DIR", "NPM_CONFIG_CACHE", "NO_PROXY", "no_proxy",
+    "SYSTEMROOT", "COMSPEC", "WINDIR", "OS", "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", "SYSTEMDRIVE",
+})
+_SENSITIVE_LOCAL_WORKDIR_PREFIXES = (
+    "/etc", "/root", "/proc", "/sys", "/boot", "/dev", "/run", "/var/run",
+    "/var/lib/postgresql", "/var/lib/spiderpro", "/var/lib/crawler", "/var/log",
+    "c:/windows", "c:/programdata/crawler", "c:/users/administrator",
+)
+
+
+def _sanitized_local_subprocess_env() -> dict[str, str]:
+    """Return an allowlisted OS base environment without Master secrets/DSN/tokens."""
+    out: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _SAFE_LOCAL_SUBPROCESS_BASE_ENV_KEYS or k.upper() in _SAFE_LOCAL_SUBPROCESS_BASE_ENV_KEYS:
+            out[k] = v
+    return out
+
+
+def _is_sensitive_local_workdir(raw_path: str) -> bool:
+    norm = str(raw_path or "").strip().replace("\\", "/").rstrip("/").lower()
+    if not norm:
+        return False
+    if any(tok in norm for tok in ("/secrets", "/tls", "/.ssh", "/.gnupg")):
+        return True
+    for pfx in _SENSITIVE_LOCAL_WORKDIR_PREFIXES:
+        if norm == pfx or norm.startswith(pfx + "/"):
+            return True
+    return False
+
+
+def _run_with_savepoint(cur, sp_name: str, fn):
+    """Run *fn()* inside a PostgreSQL SAVEPOINT when *cur* backs a real DB connection."""
+    safe_sp = re.sub(r"[^A-Za-z0-9_]", "_", str(sp_name or "sp_guard"))[:48] or "sp_guard"
+    if getattr(cur, "connection", None) is None:
+        return fn()
+    cur.execute(f"SAVEPOINT {safe_sp}")
+    try:
+        res = fn()
+    except Exception:
+        try:
+            cur.execute(f"ROLLBACK TO SAVEPOINT {safe_sp}")
+            cur.execute(f"RELEASE SAVEPOINT {safe_sp}")
+        except Exception:
+            pass
+        raise
+    else:
+        cur.execute(f"RELEASE SAVEPOINT {safe_sp}")
+        return res
 TASKPYRO_ALLOWED_PATHS = (
     "/",
     "/tasks",
@@ -1989,6 +2047,7 @@ class ManagementService:
         self._cache_lock = threading.Lock()
         self._live_pkg_cache: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
         self._live_pkg_inflight: set[str] = set()
+        self._live_pkg_gen: dict[str, int] = {}
         self._run_log_bytes_cache: OrderedDict[str, int] = OrderedDict()
         self._run_log_bytes_cache_max = 512
         self._run_tpl_cache: OrderedDict[str, str] = OrderedDict()
@@ -2001,6 +2060,7 @@ class ManagementService:
         self._telemetry_run_locks: OrderedDict[str, threading.Lock] = OrderedDict()
         self._telemetry_run_locks_guard = threading.Lock()
         self._telemetry_hydrating_runs: set[str] = set()
+        self._telemetry_hydrator_pool = None
         self._probe_upload_lock = threading.Lock()
         self._portable_probe_locks: OrderedDict[str, threading.Lock] = OrderedDict()
         self._portable_probe_locks_guard = threading.Lock()
@@ -3099,31 +3159,31 @@ class ManagementService:
             if t is None:
                 raise ManagementError("MANAGEMENT_TEMPLATE_WORKER_NOT_ALLOWED", 409)
             eff_worker_id = sched["worker_id"]
-            task_strategy = "SPECIFIC"
-            task_env_id = ""
-            task_max_concurrency = 1
-            is_spiderpro_task = False
-            try:
-                task_meta_map = self._latest_entity_map("task")
-                for tid_k, tm_ent in task_meta_map.items():
-                    if (tm_ent or {}).get("action") == "DELETE":
-                        continue
-                    pl_t = (tm_ent or {}).get("payload") or {}
-                    if tid_k == schedule_id or pl_t.get("active_schedule_id") == schedule_id:
-                        is_spiderpro_task = True
-                        task_strategy = str(pl_t.get("node_strategy") or "SPECIFIC").strip().upper()
-                        task_env_id = str(pl_t.get("env_id") or "")
-                        task_max_concurrency = max(1, min(5, int(pl_t.get("max_concurrency") or 1)))
-                        break
-            except Exception:
-                task_strategy = "SPECIFIC"
-                task_env_id = ""
-                task_max_concurrency = 1
-            if eff_worker_id not in t.worker_ids and task_strategy not in {"AUTO", "ROUND_ROBIN", "LEAST_LOADED", "LINUX_POOL", "WINDOWS_POOL"}:
-                raise ManagementError("MANAGEMENT_TEMPLATE_WORKER_NOT_ALLOWED", 409)
             cur.execute("SELECT archive_sha256 FROM crawler.project_versions WHERE project_version_id=%s",
                         (t.project_version_id,))
             uploaded = cur.fetchone()
+        task_strategy = "SPECIFIC"
+        task_env_id = ""
+        task_max_concurrency = 0
+        is_spiderpro_task = False
+        try:
+            task_meta_map = self._latest_entity_map("task")
+            for tid_k, tm_ent in task_meta_map.items():
+                if (tm_ent or {}).get("action") == "DELETE":
+                    continue
+                pl_t = (tm_ent or {}).get("payload") or {}
+                if tid_k == schedule_id or pl_t.get("active_schedule_id") == schedule_id:
+                    is_spiderpro_task = True
+                    task_strategy = str(pl_t.get("node_strategy") or "SPECIFIC").strip().upper()
+                    task_env_id = str(pl_t.get("env_id") or "")
+                    task_max_concurrency = max(1, min(5, int(pl_t.get("max_concurrency") or 1)))
+                    break
+        except Exception:
+            task_strategy = "SPECIFIC"
+            task_env_id = ""
+            task_max_concurrency = 0
+        if eff_worker_id not in t.worker_ids and task_strategy not in {"AUTO", "ROUND_ROBIN", "LEAST_LOADED", "LINUX_POOL", "WINDOWS_POOL"}:
+            raise ManagementError("MANAGEMENT_TEMPLATE_WORKER_NOT_ALLOWED", 409)
         if uploaded is None and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}@[0-9a-f]{64}", t.project_version_id):
             raise ManagementError("MANAGEMENT_PROJECT_VERSION_NOT_FOUND", 409)
         if task_strategy in {"AUTO", "ROUND_ROBIN", "LEAST_LOADED", "LINUX_POOL", "WINDOWS_POOL"}:
@@ -3205,12 +3265,14 @@ class ManagementService:
                 active_limit_hit = True
             elif sched["overlap_policy"] == "ALLOW" and task_max_concurrency >= 1:
                 try:
-                    cur.execute("""SELECT count(*)::int AS cnt
-                        FROM crawler.schedule_triggers st
-                        JOIN crawler.runs r ON r.run_id = st.run_id
-                        WHERE st.schedule_id = %s AND st.outcome = 'TRIGGERED'
-                          AND r.state IN ('LEASED', 'RUNNING')""", (schedule_id,))
-                    cnt_row = cur.fetchone()
+                    def _count_sched_active():
+                        cur.execute("""SELECT count(*)::int AS cnt
+                            FROM crawler.schedule_triggers st
+                            JOIN crawler.runs r ON r.run_id = st.run_id
+                            WHERE st.schedule_id = %s AND st.outcome = 'TRIGGERED'
+                              AND r.state IN ('LEASED', 'RUNNING')""", (schedule_id,))
+                        return cur.fetchone()
+                    cnt_row = _run_with_savepoint(cur, "sp_sched_active_cnt", _count_sched_active)
                     if cnt_row and int(cnt_row.get("cnt") or 0) >= task_max_concurrency:
                         active_limit_hit = True
                 except Exception:
@@ -3427,11 +3489,14 @@ class ManagementService:
                     rt["node_version"] = None
                     rt["node_path"] = None
             try:
-                cur.execute("""SELECT DISTINCT ON (profile_id) profile_id, action
-                    FROM crawler.platform_env_admin_revisions
-                    ORDER BY profile_id, recorded_at DESC, revision_id DESC""")
+                def _fetch_del_rts():
+                    cur.execute("""SELECT DISTINCT ON (profile_id) profile_id, action
+                        FROM crawler.platform_env_admin_revisions
+                        ORDER BY profile_id, recorded_at DESC, revision_id DESC""")
+                    return cur.fetchall()
                 deleted_rt_ids = {
-                    r["profile_id"] for r in cur.fetchall() if r["action"] == "DELETE"
+                    r["profile_id"] for r in _run_with_savepoint(cur, "sp_list_env_del", _fetch_del_rts)
+                    if r["action"] == "DELETE"
                 }
             except Exception:
                 deleted_rt_ids = set()
@@ -4289,6 +4354,56 @@ class ManagementService:
                 locks.popitem(last=False)
             return lk
 
+    @staticmethod
+    def _build_telemetry_run_meta(rows: list[dict]) -> dict[str, dict] | None:
+        meta: dict[str, dict] = {}
+        has_att = False
+        for r in rows or []:
+            if not isinstance(r, dict) or not r.get("run_id"):
+                continue
+            aid = r.get("attempt_id") if r.get("attempt_id") is not None else r.get("active_attempt_id")
+            if aid is not None:
+                has_att = True
+            meta[str(r["run_id"])] = {
+                "state": r.get("state"),
+                "finished_at": r.get("finished_at"),
+                "attempt_id": aid,
+            }
+        return meta if (meta and has_att) else None
+
+    def _call_runs_telemetry_cached(
+        self,
+        cur,
+        run_ids: list,
+        *,
+        include_stderr: bool = True,
+        run_meta: dict[str, dict] | None = None,
+        max_cold_seconds: float | None = None,
+    ) -> dict[str, dict]:
+        kwargs: dict[str, object] = {"include_stderr": include_stderr}
+        if run_meta is not None:
+            kwargs["run_meta"] = run_meta
+        if max_cold_seconds is not None:
+            kwargs["max_cold_seconds"] = max_cold_seconds
+        try:
+            return self._get_runs_telemetry_cached(cur, run_ids, **kwargs)
+        except TypeError:
+            if "run_meta" in kwargs or "max_cold_seconds" in kwargs:
+                return self._get_runs_telemetry_cached(cur, run_ids, include_stderr=include_stderr)
+            raise
+
+    def _get_telemetry_hydrator_pool(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with self._get_cache_lock():
+            pool = getattr(self, "_telemetry_hydrator_pool", None)
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sp-tel-hydrate")
+                try:
+                    self._telemetry_hydrator_pool = pool
+                except Exception:
+                    pass
+            return pool
+
     def _schedule_telemetry_hydration(
         self,
         remaining_items: list[tuple[object, dict | None]],
@@ -4334,7 +4449,12 @@ class ManagementService:
                     for rid, _ in to_run:
                         hydrating.discard(str(rid))
 
-        threading.Thread(target=_hydrate_bg, name="sp-tel-hydrate", daemon=True).start()
+        try:
+            self._get_telemetry_hydrator_pool().submit(_hydrate_bg)
+        except Exception:
+            with self._get_cache_lock():
+                for rid, _ in to_run:
+                    hydrating.discard(str(rid))
 
     def warm_recent_runs_telemetry(self, limit: int = 100, batch_size: int = 5, stop_event=None) -> int:
         bounded_limit = max(1, min(200, int(limit or 100)))
@@ -4768,11 +4888,11 @@ class ManagementService:
                                     break
                                 if bytes_used >= max_bytes_per_run:
                                     truncated = True
-                                    continue
+                                    break
                                 rec_bytes = rec.get("data")
                                 bytes_used += len(rec_bytes) if isinstance(rec_bytes, (bytes, bytearray, memoryview)) else 0
                                 acc.feed_records([rec])
-                            if truncated and chunks_seen > max_chunks_per_run:
+                            if truncated:
                                 break
                     else:
                         for rec in cur.fetchall():
@@ -4782,14 +4902,16 @@ class ManagementService:
                                 break
                             if bytes_used >= max_bytes_per_run:
                                 truncated = True
-                                continue
+                                break
                             rec_bytes = rec.get("data")
                             bytes_used += len(rec_bytes) if isinstance(rec_bytes, (bytes, bytearray, memoryview)) else 0
                             acc.feed_records([rec])
 
                     parsed = acc.snapshot()
+                    if truncated:
+                        parsed["truncated"] = True
                     result[rk] = self._clone_telemetry(parsed)
-                    if cache is not None and lock is not None and rk in sig_maps and sig_key is not None and not truncated:
+                    if cache is not None and lock is not None and rk in sig_maps and sig_key is not None and (not truncated or sealable):
                         ck = (rk, stream_key)
                         with lock:
                             cache[ck] = ("SEALED", str(att_id), sig_key, parsed) if sealable else (sig_key, acc, parsed)
@@ -5537,7 +5659,7 @@ class ManagementService:
                 if matched:
                     sample_worker = matched[0]["worker_id"]
             elif cond == "RUN_NO_DATA":
-                cur.execute("""SELECT r.run_id, a.worker_id
+                cur.execute("""SELECT r.run_id, r.state, r.finished_at, a.attempt_id, a.worker_id
                     FROM crawler.runs r
                     LEFT JOIN crawler.run_attempts a ON a.attempt_id = r.active_attempt_id
                     WHERE r.state = 'SUCCEEDED'
@@ -5549,7 +5671,8 @@ class ManagementService:
                     (win, wid, wid, pid, pid))
                 succ_runs = cur.fetchall()
                 s_ids = [r["run_id"] for r in succ_runs]
-                s_tel_by_run = self._get_runs_telemetry_cached(cur, s_ids, include_stderr=False) if s_ids else {}
+                s_meta = self._build_telemetry_run_meta(succ_runs)
+                s_tel_by_run = self._call_runs_telemetry_cached(cur, s_ids, include_stderr=False, run_meta=s_meta) if s_ids else {}
                 no_data = []
                 for sr in succ_runs:
                     t = s_tel_by_run.get(str(sr["run_id"])) or self._parse_run_telemetry([])
@@ -5560,7 +5683,7 @@ class ManagementService:
                     sample_run = no_data[0]["run_id"]
                     sample_worker = no_data[0]["worker_id"] or sample_worker
             elif cond == "RUN_HIGH_TECH_FAIL_RATE":
-                cur.execute("""SELECT r.run_id, a.worker_id
+                cur.execute("""SELECT r.run_id, r.state, r.finished_at, a.attempt_id, a.worker_id
                     FROM crawler.runs r
                     LEFT JOIN crawler.run_attempts a ON a.attempt_id = r.active_attempt_id
                     WHERE r.state IN ('SUCCEEDED', 'FAILED', 'TIMED_OUT')
@@ -5572,7 +5695,8 @@ class ManagementService:
                     (win, wid, wid, pid, pid))
                 cand_runs = cur.fetchall()
                 c_ids = [r["run_id"] for r in cand_runs]
-                c_tel_by_run = self._get_runs_telemetry_cached(cur, c_ids, include_stderr=True) if c_ids else {}
+                c_meta = self._build_telemetry_run_meta(cand_runs)
+                c_tel_by_run = self._call_runs_telemetry_cached(cur, c_ids, include_stderr=True, run_meta=c_meta) if c_ids else {}
                 observed = 0
                 for cr in cand_runs:
                     t = c_tel_by_run.get(str(cr["run_id"]))
@@ -5655,15 +5779,18 @@ class ManagementService:
         if status == "FIRING":
             try:
                 notif_data = self.list_notifications(limit=50)
-                for ch in notif_data.get("channels", []):
-                    if ch.get("enabled"):
-                        sub_key = f"auto:{key[:36]}:{ch['channel_id']}"[:128]
+            except Exception:
+                notif_data = {}
+            for ch in (notif_data or {}).get("channels", []):
+                if ch.get("enabled"):
+                    sub_key = f"auto:{key[:36]}:{ch['channel_id']}"[:128]
+                    try:
                         dl = self.dispatch_notification(
                             actor, ch["channel_id"], sub_key, alert_id=str(alert_id),
                         )
                         auto_deliveries.append(dl)
-            except Exception:
-                pass
+                    except Exception:
+                        pass
         result_event["auto_deliveries"] = auto_deliveries
         return result_event
 
@@ -6542,7 +6669,7 @@ class ManagementService:
             (SELECT count(*)::int FROM crawler.alert_events) AS alert_events_count,
             (SELECT count(*)::int FROM crawler.access_policies) AS access_policies_count,
             (SELECT count(*)::int FROM crawler.managed_files) AS managed_files_count,
-            (SELECT coalesce(sum(size_bytes),0)::int FROM crawler.managed_files) AS managed_files_bytes,
+            (SELECT coalesce(sum(size_bytes),0)::bigint FROM crawler.managed_files) AS managed_files_bytes,
             (SELECT count(*)::int FROM crawler.notification_channels) AS notification_channels_count
         """)
         counts = cur.fetchone()
@@ -7349,10 +7476,15 @@ class ManagementService:
             rt_by_w = {r["worker_id"]: list(r["runtime_profiles"] or []) for r in cur.fetchall()}
             deleted_rt_set: set[str] = set()
             try:
-                cur.execute("""SELECT DISTINCT ON (profile_id) profile_id, action
-                    FROM crawler.platform_env_admin_revisions
-                    ORDER BY profile_id, recorded_at DESC, revision_id DESC""")
-                deleted_rt_set = {r["profile_id"] for r in cur.fetchall() if r["action"] == "DELETE"}
+                def _fetch_ov_del_rts():
+                    cur.execute("""SELECT DISTINCT ON (profile_id) profile_id, action
+                        FROM crawler.platform_env_admin_revisions
+                        ORDER BY profile_id, recorded_at DESC, revision_id DESC""")
+                    return cur.fetchall()
+                deleted_rt_set = {
+                    r["profile_id"] for r in _run_with_savepoint(cur, "sp_workers_ov_del_rt", _fetch_ov_del_rts)
+                    if r["action"] == "DELETE"
+                }
             except Exception:
                 deleted_rt_set = set()
             if deleted_rt_set:
@@ -7572,12 +7704,13 @@ class ManagementService:
         cfg_json = json.dumps(cfg, ensure_ascii=False, indent=2)
         if os_name == "windows":
             steps = [
-                f"# [Step 1] 在 Windows 节点 ({host_label}) 创建受控目录并放置 mTLS 证书 (CA + Worker Cert/Key)",
-                f"New-Item -ItemType Directory -Force -Path '{install_dir}\\tls', '{install_dir}\\bin', '{install_dir}\\etc', '{install_dir}\\state', '{install_dir}\\runs', '{install_dir}\\projects', '{install_dir}\\envs'",
+                f"# [Step 1] 在 Windows 节点 ({host_label}) 创建受控目录、收紧私有目录 ACL 并放置 mTLS 证书 (CA + Worker Cert/Key)",
+                f"New-Item -ItemType Directory -Force -Path '{install_dir}\\tls', '{install_dir}\\bin', '{install_dir}\\etc', '{install_dir}\\state', '{install_dir}\\runs', '{install_dir}\\projects', '{install_dir}\\envs', '{install_dir}\\data\\staging'",
+                f"icacls '{install_dir}' /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' /grant:r '*S-1-5-32-544:(OI)(CI)F'",
                 f"# 校验客户端证书 SHA-256 指纹与平台登记一致: {cert_sha256}",
-                f"(Get-FileHash -Path '{install_dir}\\tls\\worker.der' -Algorithm SHA256).Hash.ToLower()",
-                f"# [Step 2] 生成 Worker 配置文件 {install_dir}\\etc\\worker.json (主动连接 Master {master_ep}，不直连 PG/Redis)",
-                f"@'\n{cfg_json}\n'@ | Set-Content -Path '{install_dir}\\etc\\worker.json' -Encoding UTF8",
+                f"$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 '{install_dir}\\tls\\worker.pem'; [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData)).Replace('-','').ToLower()",
+                f"# [Step 2] 生成 Worker 配置文件 {install_dir}\\etc\\worker.json (UTF-8 无 BOM，主动连接 Master {master_ep}，不直连 PG/Redis)",
+                f"[System.IO.File]::WriteAllText('{install_dir}\\etc\\worker.json', @'\n{cfg_json}\n'@, (New-Object System.Text.UTF8Encoding($false)))",
                 f"# [Step 3] 校验配置并注册启动 Windows 原生服务 CrawlerWorkerAgent",
                 f"& '{install_dir}\\bin\\worker-agent.exe' --config '{install_dir}\\etc\\worker.json' --check-config",
                 f"sc.exe create CrawlerWorkerAgent binPath= '\"{install_dir}\\bin\\worker-agent.exe\" --config \"{install_dir}\\etc\\worker.json\"' start= auto",
@@ -7664,20 +7797,21 @@ class ManagementService:
                 ) VALUES (%s,'node',%s,'UPSERT',%s::jsonb,%s,%s,%s)
                 ON CONFLICT (actor_id, idempotency_key_sha256) DO NOTHING""",
                 (uuid4(), worker_id, restore_payload, actor, restore_key_hash, restore_req_hash))
-            return {
-                "onboarding_id": str(onboarding_id),
-                "worker_id": worker_id,
-                "os": os_name,
-                "arch": arch,
-                "host_label": clean_host,
-                "install_dir": clean_dir,
-                "certificate_sha256": clean_sha,
-                "validity_days": validity_days,
-                "actor_id": actor,
-                "onboarded_at": onboarded_at,
-                "manual_guide": guide,
-                "replayed": False,
-            }
+        self._cache_pop("_entity_map_cache", "node")
+        return {
+            "onboarding_id": str(onboarding_id),
+            "worker_id": worker_id,
+            "os": os_name,
+            "arch": arch,
+            "host_label": clean_host,
+            "install_dir": clean_dir,
+            "certificate_sha256": clean_sha,
+            "validity_days": validity_days,
+            "actor_id": actor,
+            "onboarded_at": onboarded_at,
+            "manual_guide": guide,
+            "replayed": False,
+        }
 
     def report_worker_telemetry(
         self, actor: str, worker_id: str, os_name: str | None,
@@ -7926,8 +8060,12 @@ class ManagementService:
         mod = (module or "ALL").upper()
         if mod not in allowed_modules:
             raise ManagementError("MANAGEMENT_AUDIT_LIST_INVALID")
-        if actor_id is not None and (not isinstance(actor_id, str) or not IDENTIFIER.fullmatch(actor_id)):
-            raise ManagementError("MANAGEMENT_AUDIT_LIST_INVALID")
+        if actor_id is not None:
+            if not isinstance(actor_id, str):
+                raise ManagementError("MANAGEMENT_AUDIT_LIST_INVALID")
+            actor_id = actor_id.strip() or None
+            if actor_id is not None and not IDENTIFIER.fullmatch(actor_id):
+                raise ManagementError("MANAGEMENT_AUDIT_LIST_INVALID")
         clean_q = None
         if q is not None:
             if not isinstance(q, str) or len(q) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in q):
@@ -8939,7 +9077,19 @@ class ManagementService:
                 "replayed": False,
             }
 
-    def _workflow_step_condition_met(self, cur, run_id, run_state: str, run_when: str) -> tuple[bool, str]:
+    def _call_workflow_step_condition_met(
+        self, cur, run_id, run_state: str, run_when: str, *, run_meta: dict[str, dict] | None = None,
+    ) -> tuple[bool, str]:
+        if run_meta is None:
+            return self._workflow_step_condition_met(cur, run_id, run_state, run_when)
+        try:
+            return self._workflow_step_condition_met(cur, run_id, run_state, run_when, run_meta=run_meta)
+        except TypeError:
+            return self._workflow_step_condition_met(cur, run_id, run_state, run_when)
+
+    def _workflow_step_condition_met(
+        self, cur, run_id, run_state: str, run_when: str, *, run_meta: dict[str, dict] | None = None,
+    ) -> tuple[bool, str]:
         cond = str(run_when or "ON_SUCCESS").strip().upper()
         st = str(run_state or "").strip().upper()
         if cond == "ON_SUCCESS":
@@ -8951,7 +9101,7 @@ class ManagementService:
         if cond == "ON_PARTIAL_TECH_FAIL":
             if st != "FAILED":
                 return False, f"state={st}"
-            tel_map = self._get_runs_telemetry_cached(cur, [run_id], include_stderr=True) if run_id else {}
+            tel_map = self._call_runs_telemetry_cached(cur, [run_id], include_stderr=True, run_meta=run_meta) if run_id else {}
             tel = tel_map.get(str(run_id)) or {}
             req_ok = int(tel.get("requests_succeeded") or 0)
             req_fail = int(tel.get("requests_failed") or 0)
@@ -8963,6 +9113,25 @@ class ManagementService:
             matched = bool(req_tot > 0 and tech_fail > 0 and health_pct is not None and float(health_pct) >= 80.0)
             return matched, f"req={req_ok}/{req_tot},tech_fail={tech_fail},health={health_pct}"
         return False, f"unknown_condition={cond}"
+
+    def _get_workflow_dispatch_lock(self, workflow_id: str) -> threading.Lock:
+        with self._get_cache_lock():
+            locks = getattr(self, "_wf_dispatch_locks", None)
+            if not isinstance(locks, OrderedDict):
+                locks = OrderedDict()
+                try:
+                    self._wf_dispatch_locks = locks
+                except Exception:
+                    return threading.Lock()
+            lk = locks.get(workflow_id)
+            if lk is None:
+                lk = threading.Lock()
+                locks[workflow_id] = lk
+            else:
+                locks.move_to_end(workflow_id)
+            while len(locks) > 512:
+                locks.popitem(last=False)
+            return lk
 
     def trigger_workflow(self, actor: str, workflow_id: str, key: str, *,
                          workflow_run_id: str | None = None, source: str = "MANUAL"):
@@ -8981,105 +9150,132 @@ class ManagementService:
             "workflow_run_id": str(wf_run_uuid) if wf_run_uuid else None,
             "source": source,
         }, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-        with self.transaction() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,290005))", ("wf:" + workflow_id,))
-            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,290007))", (actor + ":" + key_hash,))
-            cur.execute("""SELECT step_run_id, workflow_run_id, workflow_id, step_index, step_name,
-                    template_id, worker_id, run_id, attempt_id, dispatch_id, fencing_generation,
-                    trigger_source, dispatched_at, request_sha256
-                FROM crawler.workflow_step_runs
-                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
-            previous = cur.fetchone()
-            if previous:
-                if previous.pop("request_sha256") != request_hash:
-                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
-                self.automation_audit(cur, actor, "workflow.step.replayed", f"{workflow_id}:{previous['step_index']}")
-                return dict(previous, status="DISPATCHED", replayed=True)
-            cur.execute("""SELECT workflow_id, name, steps_json, initial_enabled
-                FROM crawler.workflows WHERE workflow_id=%s""", (workflow_id,))
-            wf = cur.fetchone()
-            if not wf:
-                raise ManagementError("MANAGEMENT_WORKFLOW_NOT_FOUND", 404)
-            steps = list(wf["steps_json"] or [])
-            if wf_run_uuid is None:
-                wf_run_uuid = uuid4()
-                next_idx = 0
-                trig_src = source
-            else:
-                cur.execute("""SELECT sr.step_index, sr.run_id, r.state AS run_state
-                    FROM crawler.workflow_step_runs sr
-                    JOIN crawler.runs r ON r.run_id = sr.run_id
-                    WHERE sr.workflow_run_id=%s AND sr.workflow_id=%s
-                    ORDER BY sr.step_index DESC LIMIT 1""", (wf_run_uuid, workflow_id))
-                last_step = cur.fetchone()
-                if not last_step:
-                    raise ManagementError("MANAGEMENT_WORKFLOW_RUN_NOT_FOUND", 404)
-                if last_step["run_state"] in {"LEASED", "RUNNING", "PENDING", "QUEUED"}:
-                    raise ManagementError("MANAGEMENT_WORKFLOW_STEP_RUNNING", 409)
-                next_idx = int(last_step["step_index"]) + 1
-                if next_idx >= len(steps):
-                    if last_step["run_state"] != "SUCCEEDED":
-                        raise ManagementError("MANAGEMENT_WORKFLOW_PREVIOUS_STEP_FAILED", 409)
-                    return {
-                        "workflow_id": workflow_id,
-                        "workflow_run_id": wf_run_uuid,
-                        "status": "COMPLETED",
-                        "total_steps": len(steps),
-                        "replayed": False,
-                    }
-                next_cond = str(steps[next_idx].get("run_when") or "ON_SUCCESS").strip().upper()
-                cond_ok, _cond_note = self._workflow_step_condition_met(
-                    cur, last_step["run_id"], last_step["run_state"], next_cond,
-                )
-                if not cond_ok:
-                    if next_cond == "ON_SUCCESS" and last_step["run_state"] != "SUCCEEDED":
-                        raise ManagementError("MANAGEMENT_WORKFLOW_PREVIOUS_STEP_FAILED", 409)
-                    return {
-                        "workflow_id": workflow_id,
-                        "workflow_run_id": wf_run_uuid,
-                        "status": "SKIPPED_CONDITION",
-                        "condition": next_cond,
-                        "previous_state": last_step["run_state"],
-                        "total_steps": len(steps),
-                        "replayed": False,
-                    }
-                trig_src = "STEP_ADVANCE"
-        step_spec = steps[next_idx]
-        sub_key = f"wfstep:{key[:36]}:{next_idx}"[:128]
-        created_run = self.create_run(actor, step_spec["template_id"], step_spec["worker_id"], sub_key)
-        step_run_id = uuid4()
-        with self.transaction() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,290005))", ("wf:" + workflow_id,))
-            cur.execute("""INSERT INTO crawler.workflow_step_runs(
-                step_run_id,workflow_run_id,workflow_id,step_index,step_name,
-                template_id,worker_id,run_id,attempt_id,dispatch_id,fencing_generation,
-                trigger_source,actor_id,idempotency_key_sha256,request_sha256)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                RETURNING dispatched_at""",
-                (step_run_id, wf_run_uuid, workflow_id, next_idx, step_spec["step_name"],
-                 step_spec["template_id"], step_spec["worker_id"],
-                 created_run["run_id"], created_run["attempt_id"], created_run["dispatch_id"],
-                 created_run["fencing_generation"], trig_src, actor, key_hash, request_hash))
-            dispatched_at = cur.fetchone()["dispatched_at"]
-            self.automation_audit(cur, actor, "workflow.step.dispatched", f"{workflow_id}:step-{next_idx}")
-            return {
-                "step_run_id": step_run_id,
-                "workflow_run_id": wf_run_uuid,
-                "workflow_id": workflow_id,
-                "step_index": next_idx,
-                "total_steps": len(steps),
-                "step_name": step_spec["step_name"],
-                "template_id": step_spec["template_id"],
-                "worker_id": step_spec["worker_id"],
-                "run_id": created_run["run_id"],
-                "attempt_id": created_run["attempt_id"],
-                "dispatch_id": created_run["dispatch_id"],
-                "fencing_generation": created_run["fencing_generation"],
-                "trigger_source": trig_src,
-                "dispatched_at": dispatched_at,
-                "status": "DISPATCHED",
-                "replayed": False,
-            }
+        wf_lock = self._get_workflow_dispatch_lock(workflow_id)
+        with wf_lock:
+            with self.transaction() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,290005))", ("wf:" + workflow_id,))
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,290007))", (actor + ":" + key_hash,))
+                cur.execute("""SELECT step_run_id, workflow_run_id, workflow_id, step_index, step_name,
+                        template_id, worker_id, run_id, attempt_id, dispatch_id, fencing_generation,
+                        trigger_source, dispatched_at, request_sha256
+                    FROM crawler.workflow_step_runs
+                    WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+                previous = cur.fetchone()
+                if previous:
+                    if previous.pop("request_sha256") != request_hash:
+                        raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                    self.automation_audit(cur, actor, "workflow.step.replayed", f"{workflow_id}:{previous['step_index']}")
+                    return dict(previous, status="DISPATCHED", replayed=True)
+                cur.execute("""SELECT workflow_id, name, steps_json, initial_enabled
+                    FROM crawler.workflows WHERE workflow_id=%s""", (workflow_id,))
+                wf = cur.fetchone()
+                if not wf:
+                    raise ManagementError("MANAGEMENT_WORKFLOW_NOT_FOUND", 404)
+                if not wf["initial_enabled"]:
+                    raise ManagementError("MANAGEMENT_WORKFLOW_DISABLED", 409)
+                steps = list(wf["steps_json"] or [])
+                if wf_run_uuid is None:
+                    wf_run_uuid = uuid4()
+                    next_idx = 0
+                    trig_src = source
+                else:
+                    cur.execute("""SELECT sr.step_index, sr.run_id, r.state AS run_state,
+                            r.finished_at, r.active_attempt_id AS attempt_id
+                        FROM crawler.workflow_step_runs sr
+                        JOIN crawler.runs r ON r.run_id = sr.run_id
+                        WHERE sr.workflow_run_id=%s AND sr.workflow_id=%s
+                        ORDER BY sr.step_index DESC LIMIT 1""", (wf_run_uuid, workflow_id))
+                    last_step = cur.fetchone()
+                    if not last_step:
+                        raise ManagementError("MANAGEMENT_WORKFLOW_RUN_NOT_FOUND", 404)
+                    if last_step["run_state"] in {"LEASED", "RUNNING", "PENDING", "QUEUED"}:
+                        raise ManagementError("MANAGEMENT_WORKFLOW_STEP_RUNNING", 409)
+                    next_idx = int(last_step["step_index"]) + 1
+                    if next_idx >= len(steps):
+                        if last_step["run_state"] != "SUCCEEDED":
+                            raise ManagementError("MANAGEMENT_WORKFLOW_PREVIOUS_STEP_FAILED", 409)
+                        return {
+                            "workflow_id": workflow_id,
+                            "workflow_run_id": wf_run_uuid,
+                            "status": "COMPLETED",
+                            "total_steps": len(steps),
+                            "replayed": False,
+                        }
+                    next_cond = str(steps[next_idx].get("run_when") or "ON_SUCCESS").strip().upper()
+                    step_meta = self._build_telemetry_run_meta([{
+                        "run_id": last_step["run_id"],
+                        "state": last_step["run_state"],
+                        "finished_at": last_step.get("finished_at"),
+                        "attempt_id": last_step.get("attempt_id"),
+                    }])
+                    cond_ok, _cond_note = self._call_workflow_step_condition_met(
+                        cur, last_step["run_id"], last_step["run_state"], next_cond, run_meta=step_meta,
+                    )
+                    if not cond_ok:
+                        if next_cond == "ON_SUCCESS" and last_step["run_state"] != "SUCCEEDED":
+                            raise ManagementError("MANAGEMENT_WORKFLOW_PREVIOUS_STEP_FAILED", 409)
+                        return {
+                            "workflow_id": workflow_id,
+                            "workflow_run_id": wf_run_uuid,
+                            "status": "SKIPPED_CONDITION",
+                            "condition": next_cond,
+                            "previous_state": last_step["run_state"],
+                            "total_steps": len(steps),
+                            "replayed": False,
+                        }
+                    trig_src = "STEP_ADVANCE"
+            step_spec = steps[next_idx]
+            sub_key = f"wfstep:{key_hash[:48]}:{next_idx}"[:128]
+            created_run = self.create_run(actor, step_spec["template_id"], step_spec["worker_id"], sub_key)
+            step_run_id = uuid4()
+            with self.transaction() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,290005))", ("wf:" + workflow_id,))
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,290007))", (actor + ":" + key_hash,))
+                cur.execute("""SELECT step_run_id, workflow_run_id, workflow_id, step_index, step_name,
+                        template_id, worker_id, run_id, attempt_id, dispatch_id, fencing_generation,
+                        trigger_source, dispatched_at, request_sha256
+                    FROM crawler.workflow_step_runs
+                    WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+                previous2 = cur.fetchone()
+                if previous2:
+                    if previous2.pop("request_sha256") != request_hash:
+                        raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                    return dict(previous2, status="DISPATCHED", replayed=True)
+                cur.execute("""SELECT step_run_id FROM crawler.workflow_step_runs
+                    WHERE workflow_run_id=%s AND workflow_id=%s AND step_index=%s LIMIT 1""",
+                    (wf_run_uuid, workflow_id, next_idx))
+                if cur.fetchone():
+                    raise ManagementError("MANAGEMENT_WORKFLOW_STEP_ALREADY_DISPATCHED", 409)
+                cur.execute("""INSERT INTO crawler.workflow_step_runs(
+                    step_run_id,workflow_run_id,workflow_id,step_index,step_name,
+                    template_id,worker_id,run_id,attempt_id,dispatch_id,fencing_generation,
+                    trigger_source,actor_id,idempotency_key_sha256,request_sha256)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    RETURNING dispatched_at""",
+                    (step_run_id, wf_run_uuid, workflow_id, next_idx, step_spec["step_name"],
+                     step_spec["template_id"], step_spec["worker_id"],
+                     created_run["run_id"], created_run["attempt_id"], created_run["dispatch_id"],
+                     created_run["fencing_generation"], trig_src, actor, key_hash, request_hash))
+                dispatched_at = cur.fetchone()["dispatched_at"]
+                self.automation_audit(cur, actor, "workflow.step.dispatched", f"{workflow_id}:step-{next_idx}")
+                return {
+                    "step_run_id": step_run_id,
+                    "workflow_run_id": wf_run_uuid,
+                    "workflow_id": workflow_id,
+                    "step_index": next_idx,
+                    "total_steps": len(steps),
+                    "step_name": step_spec["step_name"],
+                    "template_id": step_spec["template_id"],
+                    "worker_id": step_spec["worker_id"],
+                    "run_id": created_run["run_id"],
+                    "attempt_id": created_run["attempt_id"],
+                    "dispatch_id": created_run["dispatch_id"],
+                    "fencing_generation": created_run["fencing_generation"],
+                    "trigger_source": trig_src,
+                    "dispatched_at": dispatched_at,
+                    "status": "DISPATCHED",
+                    "replayed": False,
+                }
 
     def run_automation_tick(self, actor: str, key: str, *,
                             due_limit: int = 20, expired_min_seconds: int = 300,
@@ -9689,13 +9885,15 @@ class ManagementService:
         wf_advanced = []
         if cfg.get("advance_workflows", True):
             with self.transaction() as cur:
-                cur.execute("""SELECT DISTINCT ON (sr.workflow_id)
+                cur.execute("""SELECT DISTINCT ON (sr.workflow_run_id)
                         sr.workflow_run_id, sr.workflow_id, sr.step_index, sr.run_id, r.state AS run_state,
+                        r.finished_at, r.active_attempt_id AS attempt_id,
                         w.steps_json, jsonb_array_length(w.steps_json) AS total_steps
                     FROM crawler.workflow_step_runs sr
                     JOIN crawler.workflows w ON w.workflow_id = sr.workflow_id
                     JOIN crawler.runs r ON r.run_id = sr.run_id
-                    ORDER BY sr.workflow_id, sr.dispatched_at DESC, sr.step_index DESC LIMIT 20""")
+                    WHERE w.initial_enabled = true
+                    ORDER BY sr.workflow_run_id, sr.step_index DESC, sr.dispatched_at DESC LIMIT 50""")
                 wf_candidates = []
                 for row in cur.fetchall():
                     cand = dict(row)
@@ -9703,7 +9901,15 @@ class ManagementService:
                     steps_list = list(cand.get("steps_json") or [])
                     if nidx < int(cand["total_steps"]) and nidx < len(steps_list):
                         run_when = str(steps_list[nidx].get("run_when") or "ON_SUCCESS").strip().upper()
-                        cond_ok, _ = self._workflow_step_condition_met(cur, cand["run_id"], cand["run_state"], run_when)
+                        c_meta = self._build_telemetry_run_meta([{
+                            "run_id": cand["run_id"],
+                            "state": cand["run_state"],
+                            "finished_at": cand.get("finished_at"),
+                            "attempt_id": cand.get("attempt_id"),
+                        }])
+                        cond_ok, _ = self._call_workflow_step_condition_met(
+                            cur, cand["run_id"], cand["run_state"], run_when, run_meta=c_meta,
+                        )
                         if cond_ok:
                             wf_candidates.append(cand)
             for cand in wf_candidates:
@@ -9760,11 +9966,16 @@ class ManagementService:
         except Exception:
             pass
         backfills_dispatched: list[dict] = []
+        visual_workflows_triggered: list[dict] = []
         if cfg.get("advance_workflows", True):
             try:
                 backfills_dispatched = self._patrol_auto_backfill_partial_failures(actor, key)
             except Exception:
                 backfills_dispatched = []
+            try:
+                visual_workflows_triggered = self._patrol_run_due_visual_workflows(actor, key)
+            except Exception:
+                visual_workflows_triggered = []
         rule_alerts_dispatched = 0
         patrol_alerts_dispatched = 0
         disk_alerts_dispatched = 0
@@ -9796,6 +10007,7 @@ class ManagementService:
             "due_triggered": due_cnt,
             "retried": retry_cnt,
             "workflows_advanced": wf_advanced,
+            "visual_workflows_triggered": visual_workflows_triggered,
             "backfills_dispatched": backfills_dispatched,
             "alerts_evaluated": alerts_eval,
             "rule_alerts_dispatched": rule_alerts_dispatched,
@@ -9814,7 +10026,7 @@ class ManagementService:
             for a in alerts_eval
         )
         had_activity = bool(
-            due_cnt or retry_cnt or wf_advanced or backfills_dispatched or alerts_triggered
+            due_cnt or retry_cnt or wf_advanced or visual_workflows_triggered or backfills_dispatched or alerts_triggered
             or rule_alerts_dispatched or patrol_alerts_dispatched or disk_alerts_dispatched
             or cert_alerts_dispatched or git_projects_pulled or files_purged_cnt or rec_cnt
             or grants_renewed or journals_maintained
@@ -11380,18 +11592,12 @@ if __name__ == "__main__":
             raise ManagementError("MANAGEMENT_REQUEST_INVALID")
         if not isinstance(current_password, str) or not (1 <= len(current_password) <= 128):
             raise ManagementError("MANAGEMENT_USER_PASSWORD_INVALID")
-        new_salt, new_hash = self._hash_user_password(new_password)
+        if not isinstance(new_password, str) or not (6 <= len(new_password) <= 128):
+            raise ManagementError("MANAGEMENT_USER_PASSWORD_INVALID")
         key_hash = digest(key.encode())
-        req_hash = digest(f"change-pwd:{username}:{new_hash[:16]}".encode("utf-8"))
+        cur_pwd_sha = digest(current_password.encode("utf-8"))
+        new_pwd_sha = digest(new_password.encode("utf-8"))
         with self.transaction() as cur:
-            self._lock_user_sessions(cur, username)
-            cur.execute("""SELECT request_sha256 FROM crawler.platform_user_revisions
-                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (username, key_hash))
-            existing_idem = cur.fetchone()
-            if existing_idem:
-                if existing_idem["request_sha256"] != req_hash:
-                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
-                return {"username": username, "password_updated": True}
             cur.execute("""SELECT display_name, tp_role, action, password_salt_hex, password_pbkdf2_sha256,
                     allowed_paths, allowed_projects, allowed_environments
                 FROM crawler.platform_user_revisions
@@ -11399,18 +11605,26 @@ if __name__ == "__main__":
             latest = cur.fetchone()
             if (not latest or latest["action"] != "UPSERT") and username in {"ops-operator", "quickstart-operator"}:
                 username = "admin"
-                self._lock_user_sessions(cur, username)
-                req_hash = digest(f"change-pwd:{username}:{new_hash[:16]}".encode("utf-8"))
                 cur.execute("""SELECT display_name, tp_role, action, password_salt_hex, password_pbkdf2_sha256,
                         allowed_paths, allowed_projects, allowed_environments
                     FROM crawler.platform_user_revisions
                     WHERE username='admin' ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""")
                 latest = cur.fetchone()
+            self._lock_user_sessions(cur, username)
+            req_hash = digest(f"change-pwd:{username}:{cur_pwd_sha}:{new_pwd_sha}".encode("utf-8"))
+            cur.execute("""SELECT request_sha256 FROM crawler.platform_user_revisions
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (username, key_hash))
+            existing_idem = cur.fetchone()
+            if existing_idem:
+                if existing_idem["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return {"username": username, "password_updated": True, "replayed": True}
             if not latest or latest["action"] != "UPSERT":
                 raise ManagementError("MANAGEMENT_USER_NOT_FOUND", 404)
             _, cand_dk = self._hash_user_password(current_password if len(current_password) >= 6 else ("invalid-" + current_password), latest["password_salt_hex"])
             if len(current_password) < 6 or not hmac.compare_digest(cand_dk, latest["password_pbkdf2_sha256"]):
                 raise ManagementError("MANAGEMENT_CURRENT_PASSWORD_INCORRECT", 400)
+            new_salt, new_hash = self._hash_user_password(new_password)
             paths_j = json.dumps(latest["allowed_paths"] if isinstance(latest["allowed_paths"], list) else json.loads(latest["allowed_paths"]))
             projs_j = json.dumps(latest["allowed_projects"] if isinstance(latest["allowed_projects"], list) else json.loads(latest["allowed_projects"]))
             envs_j = json.dumps(latest["allowed_environments"] if isinstance(latest["allowed_environments"], list) else json.loads(latest["allowed_environments"]))
@@ -11547,6 +11761,41 @@ if __name__ == "__main__":
         m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._+-]{0,63})", raw)
         return m.group(1) if m else "latest"
 
+    def _invalidate_live_pkg_cache(self, cache_key: str) -> None:
+        with self._get_cache_lock():
+            gen_map = getattr(self, "_live_pkg_gen", None)
+            if not isinstance(gen_map, dict):
+                gen_map = {}
+                try:
+                    self._live_pkg_gen = gen_map
+                except Exception:
+                    pass
+            gen_map[cache_key] = int(gen_map.get(cache_key) or 0) + 1
+            cache = getattr(self, "_live_pkg_cache", None)
+            if isinstance(cache, dict):
+                cache.pop(cache_key, None)
+
+    def _get_live_pkg_gen(self, cache_key: str) -> int:
+        with self._get_cache_lock():
+            gen_map = getattr(self, "_live_pkg_gen", None)
+            return int(gen_map.get(cache_key) or 0) if isinstance(gen_map, dict) else 0
+
+    def _set_live_pkg_if_gen(self, cache_key: str, expected_gen: int, ts_val: float, found: list[dict]) -> bool:
+        cache = getattr(self, "_live_pkg_cache", None)
+        if not isinstance(cache, dict):
+            return False
+        with self._get_cache_lock():
+            gen_map = getattr(self, "_live_pkg_gen", None)
+            cur_gen = int(gen_map.get(cache_key) or 0) if isinstance(gen_map, dict) else 0
+            if cur_gen != expected_gen:
+                return False
+            cache[cache_key] = (ts_val, found)
+            if isinstance(cache, OrderedDict):
+                cache.move_to_end(cache_key)
+                while len(cache) > self._LIVE_PKG_CACHE_MAX:
+                    cache.popitem(last=False)
+            return True
+
     def _schedule_live_pkg_refresh(self, cache_key: str, worker_fn) -> None:
         """Refresh expired live package cache in the background at most once per key."""
         inflight = getattr(self, "_live_pkg_inflight", None)
@@ -11556,11 +11805,13 @@ if __name__ == "__main__":
             if cache_key in inflight:
                 return
             inflight.add(cache_key)
+            gen_map = getattr(self, "_live_pkg_gen", None)
+            start_gen = int(gen_map.get(cache_key) or 0) if isinstance(gen_map, dict) else 0
 
         def _bg():
             try:
                 found = worker_fn()
-                self._cache_set("_live_pkg_cache", cache_key, (time.monotonic(), found), self._LIVE_PKG_CACHE_MAX)
+                self._set_live_pkg_if_gen(cache_key, start_gen, time.monotonic(), found)
             except Exception:
                 pass
             finally:
@@ -11569,7 +11820,7 @@ if __name__ == "__main__":
 
         threading.Thread(target=_bg, name="sp-live-pkg-swr", daemon=True).start()
 
-    def _run_live_pip_probe(self, rt: dict, *, node_ent_map: dict | None = None) -> list[dict]:
+    def _run_live_pip_probe(self, rt: dict, *, node_ent_map: dict | None = None, raise_on_error: bool = False) -> list[dict]:
         import subprocess
         found: list[dict] = []
         wid = str(rt.get("worker_id") or "")
@@ -11594,7 +11845,11 @@ if __name__ == "__main__":
                                 "updated_by": "host-scan",
                                 "updated_at": rt.get("created_at"),
                             })
+                elif raise_on_error:
+                    raise RuntimeError(f"pip_list_rc={proc.returncode}")
             except Exception:
+                if raise_on_error:
+                    raise
                 found = []
         elif wid and py_path:
             try:
@@ -11642,6 +11897,8 @@ if __name__ == "__main__":
                                 })
                         break
             except Exception:
+                if raise_on_error:
+                    raise
                 found = []
         return found
 
@@ -11653,18 +11910,22 @@ if __name__ == "__main__":
         cached = self._cache_get("_live_pkg_cache", cache_key)
         if cached:
             if (now_ts - cached[0]) >= 180.0:
-                self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_pip_probe(rt))
+                self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_pip_probe(rt, raise_on_error=True))
             return list(cached[1])
         use_cold_swr = bool(getattr(_LIVE_PKG_COLD_SWR, "enabled", False)) if cold_swr is None else bool(cold_swr)
         wid = str(rt.get("worker_id") or "")
         if use_cold_swr and self._is_local_master_worker(wid):
-            self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_pip_probe(rt))
+            self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_pip_probe(rt, raise_on_error=True))
             return []
-        found = self._run_live_pip_probe(rt, node_ent_map=node_ent_map)
-        self._cache_set("_live_pkg_cache", cache_key, (now_ts, found), self._LIVE_PKG_CACHE_MAX)
+        start_gen = self._get_live_pkg_gen(cache_key)
+        try:
+            found = self._run_live_pip_probe(rt, node_ent_map=node_ent_map, raise_on_error=True)
+        except Exception:
+            return []
+        self._set_live_pkg_if_gen(cache_key, start_gen, time.monotonic(), found)
         return list(found)
 
-    def _run_live_npm_probe(self, rt: dict) -> list[dict]:
+    def _run_live_npm_probe(self, rt: dict, *, raise_on_error: bool = False) -> list[dict]:
         import subprocess
         found: list[dict] = []
         wid = str(rt.get("worker_id") or "")
@@ -11673,7 +11934,7 @@ if __name__ == "__main__":
             npm_bin = self._resolve_local_npm_bin(nd_path)
             if npm_bin and Path(npm_bin).is_file():
                 try:
-                    sub_env = dict(os.environ)
+                    sub_env = _sanitized_local_subprocess_env()
                     sub_env["PATH"] = str(Path(nd_path).parent) + os.pathsep + sub_env.get("PATH", "")
                     sub_env.setdefault("PYTHONUTF8", "1")
                     sub_env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -11694,7 +11955,11 @@ if __name__ == "__main__":
                                 "updated_by": "host-scan",
                                 "updated_at": rt.get("created_at"),
                             })
+                    elif proc.returncode != 0 and raise_on_error:
+                        raise RuntimeError(f"npm_list_rc={proc.returncode}")
                 except Exception:
+                    if raise_on_error:
+                        raise
                     found = []
         return found
 
@@ -11704,16 +11969,39 @@ if __name__ == "__main__":
         cached = self._cache_get("_live_pkg_cache", cache_key)
         if cached:
             if (now_ts - cached[0]) >= 180.0:
-                self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_npm_probe(rt))
+                self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_npm_probe(rt, raise_on_error=True))
             return list(cached[1])
         use_cold_swr = bool(getattr(_LIVE_PKG_COLD_SWR, "enabled", False)) if cold_swr is None else bool(cold_swr)
         wid = str(rt.get("worker_id") or "")
         if use_cold_swr and self._is_local_master_worker(wid):
-            self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_npm_probe(rt))
+            self._schedule_live_pkg_refresh(cache_key, lambda: self._run_live_npm_probe(rt, raise_on_error=True))
             return []
-        found = self._run_live_npm_probe(rt)
-        self._cache_set("_live_pkg_cache", cache_key, (now_ts, found), self._LIVE_PKG_CACHE_MAX)
+        start_gen = self._get_live_pkg_gen(cache_key)
+        try:
+            found = self._run_live_npm_probe(rt, raise_on_error=True)
+        except Exception:
+            return []
+        self._set_live_pkg_if_gen(cache_key, start_gen, time.monotonic(), found)
         return list(found)
+
+    @staticmethod
+    def _pkg_revision_chrono_key(rv: dict) -> tuple[float, str, str]:
+        ts_val = rv.get("recorded_at")
+        epoch = 0.0
+        ts_str = ""
+        if isinstance(ts_val, datetime):
+            dt_u = ts_val.astimezone(timezone.utc) if ts_val.tzinfo is not None else ts_val.replace(tzinfo=timezone.utc)
+            epoch = dt_u.timestamp()
+            ts_str = dt_u.isoformat()
+        elif ts_val is not None:
+            ts_str = str(ts_val)
+            try:
+                dt_p = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                dt_u = dt_p.astimezone(timezone.utc) if dt_p.tzinfo is not None else dt_p.replace(tzinfo=timezone.utc)
+                epoch = dt_u.timestamp()
+            except Exception:
+                epoch = 0.0
+        return (epoch, ts_str, str(rv.get("revision_id") or ""))
 
     def list_runtime_packages(self, profile_id: str) -> dict:
         if not isinstance(profile_id, str) or not SCHEDULE_ID.fullmatch(profile_id):
@@ -11731,6 +12019,7 @@ if __name__ == "__main__":
                 WHERE profile_id=%s
                 ORDER BY package_name, recorded_at DESC, revision_id DESC""", (profile_id,))
             rev_rows = [dict(r) for r in cur.fetchall()]
+        rev_rows.sort(key=self._pkg_revision_chrono_key)
         def _pep503_key(name: str) -> str:
             return re.sub(r"[-_.]+", "-", str(name or "").strip().lower())
 
@@ -11945,7 +12234,7 @@ if __name__ == "__main__":
                         actor_id, idempotency_key_sha256, request_sha256
                     ) VALUES (%s,%s,%s,%s,'INSTALL',%s,%s,%s,%s)""",
                     (uuid4(), profile_id, pn, db_ver, sync_run_id, actor, sub_key, req_hash))
-        self._cache_pop("_live_pkg_cache", "pip:" + profile_id)
+        self._invalidate_live_pkg_cache("pip:" + profile_id)
         res = self.list_runtime_packages(profile_id)
         res["sync_run_id"] = str(sync_run_id) if sync_run_id else None
         res["execution_mode"] = exec_res["execution_mode"]
@@ -11988,7 +12277,7 @@ if __name__ == "__main__":
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,'removed','UNINSTALL',NULL,%s,%s,%s)""",
                 (uuid4(), profile_id, clean_pkg, actor, key_hash, req_hash))
-        self._cache_pop("_live_pkg_cache", "pip:" + profile_id)
+        self._invalidate_live_pkg_cache("pip:" + profile_id)
         return {
             "profile_id": profile_id, "package_name": clean_pkg, "deleted": True,
             "execution_mode": exec_res["execution_mode"], "exit_code": exec_res["exit_code"],
@@ -12271,7 +12560,7 @@ if __name__ == "__main__":
                         actor_id, idempotency_key_sha256, request_sha256
                     ) VALUES (%s,%s,%s,%s,'INSTALL',%s,%s,%s,%s)""",
                     (uuid4(), profile_id, pn, pv, sync_run_id, actor, sub_key, req_hash))
-        self._cache_pop("_live_pkg_cache", "npm:" + profile_id)
+        self._invalidate_live_pkg_cache("npm:" + profile_id)
         res = self.list_runtime_npm_packages(profile_id)
         res["sync_run_id"] = str(sync_run_id) if sync_run_id else None
         res["execution_mode"] = exec_res["execution_mode"]
@@ -12314,7 +12603,7 @@ if __name__ == "__main__":
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,'removed','UNINSTALL',NULL,%s,%s,%s)""",
                 (uuid4(), profile_id, clean_pkg, actor, key_hash, req_hash))
-        self._cache_pop("_live_pkg_cache", "npm:" + profile_id)
+        self._invalidate_live_pkg_cache("npm:" + profile_id)
         return {
             "profile_id": profile_id, "package_name": clean_pkg, "deleted": True,
             "execution_mode": exec_res["execution_mode"], "exit_code": exec_res["exit_code"],
@@ -12507,13 +12796,16 @@ if __name__ == "__main__":
             env_kind = "python+node" if (has_py and has_node) else ("node" if has_node else "python")
             pip_pkgs = []
             if has_py:
+                def _pep503_key_d(name: str) -> str:
+                    return re.sub(r"[-_.]+", "-", str(name or "").strip().lower())
+
                 pkg_map: dict[str, dict] = {
                     "pip": {"name": "pip", "version": "24.2", "source": "builtin"},
                     "setuptools": {"name": "setuptools", "version": "75.1.0", "source": "builtin"},
                     "wheel": {"name": "wheel", "version": "0.44.0", "source": "builtin"},
                 }
                 for lp in live_pip_by_pid.get(pid, []):
-                    pkg_map[lp["name"].lower()] = lp
+                    pkg_map[_pep503_key_d(lp["name"])] = lp
                 for pr in pip_prov_by_pid.get(pid, []):
                     for raw_line in str(pr.get("lock_spec") or "").splitlines():
                         line = raw_line.strip()
@@ -12521,13 +12813,14 @@ if __name__ == "__main__":
                             pn, pv = line.split("==", 1)
                             pn, pv = pn.strip(), pv.strip()
                             if pn and pv:
-                                pkg_map[pn.lower()] = {"name": pn, "version": pv, "source": "venv_sync"}
-                for rv in pip_rev_by_pid.get(pid, []):
-                    k_low = rv["package_name"].lower()
+                                pkg_map[_pep503_key_d(pn)] = {"name": pn, "version": pv, "source": "venv_sync"}
+                pip_revs_sorted = sorted(pip_rev_by_pid.get(pid, []), key=self._pkg_revision_chrono_key)
+                for rv in pip_revs_sorted:
+                    k_norm = _pep503_key_d(rv["package_name"])
                     if rv["action"] == "UNINSTALL":
-                        pkg_map.pop(k_low, None)
+                        pkg_map.pop(k_norm, None)
                     else:
-                        pkg_map[k_low] = {"name": rv["package_name"], "version": rv["version_spec"], "source": "pip"}
+                        pkg_map[k_norm] = {"name": rv["package_name"], "version": rv["version_spec"], "source": "pip"}
                 pip_pkgs = sorted(
                     (p for p in pkg_map.values() if p["source"] != "builtin"),
                     key=lambda x: x["name"].lower(),
@@ -12545,7 +12838,8 @@ if __name__ == "__main__":
                             pn, pv = line[:at_pos].strip(), line[at_pos + 1:].strip()
                             if pn and pv:
                                 n_map[pn.lower()] = {"name": pn, "version": pv, "source": "npm_ci"}
-                for rv in npm_rev_by_pid.get(pid, []):
+                npm_revs_sorted = sorted(npm_rev_by_pid.get(pid, []), key=self._pkg_revision_chrono_key)
+                for rv in npm_revs_sorted:
                     k_low = rv["package_name"].lower()
                     if rv["action"] == "UNINSTALL":
                         n_map.pop(k_low, None)
@@ -13574,7 +13868,7 @@ if __name__ == "__main__":
         linux_start_sh = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
-            "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+            "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd -P)\"\n"
             "cd \"$DIR\"\n"
             "# An extracted/bind-mounted bundle belongs to the effective runner, not the account which downloaded it.\n"
             "for item in . etc etc/worker.json tls tls/worker-key.pem state projects runs envs data data/staging; do\n"
@@ -13590,7 +13884,7 @@ if __name__ == "__main__":
             "if [ -z \"$PY_BIN\" ]; then echo '[ERROR] 未检测到 python3，请先安装 Python 3.9+' >&2; exit 1; fi\n"
             "\"$PY_BIN\" - \"$DIR\" <<'PY'\n"
             "import json, os, shutil, sys\n"
-            "base = os.path.abspath(sys.argv[1])\n"
+            "base = os.path.realpath(sys.argv[1])\n"
             "cfg_p = os.path.join(base, 'etc', 'worker.json')\n"
             "if os.path.isfile(cfg_p):\n"
             "    c = json.load(open(cfg_p, 'r', encoding='utf-8'))\n"
@@ -13702,7 +13996,7 @@ if __name__ == "__main__":
         linux_stop_sh = (
             "#!/usr/bin/env bash\n"
             "set -eu\n"
-            "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
+            "DIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd -P)\"\n"
             "# A pidfile may outlive its process. Signal only this installation's exact argv.\n"
             "owns_pid() {\n"
             "  local pid=\"$1\" kind=\"$2\" arg=\"\"\n"
@@ -14296,7 +14590,7 @@ if __name__ == "__main__":
     # ------------------------------------------------------------------
     def execute_env_shell_command(
         self, actor: str, profile_id: str, command_text: str, *,
-        workdir: str = "", timeout_sec: int = 120, key: str,
+        workdir: str = "", timeout_sec: int = 120, is_admin: bool = False, key: str,
     ) -> dict:
         import shlex
         import subprocess
@@ -14383,6 +14677,41 @@ if __name__ == "__main__":
         executed_realtime = False
         execution_mode = "ledger_fallback"
         if self._is_local_master_worker(wid) and head_cmd in {"pip", "npm", "python", "python3", "node", "pwd", "whoami"}:
+            if clean_workdir:
+                if _is_sensitive_local_workdir(clean_workdir):
+                    raise ManagementError("MANAGEMENT_REQUEST_INVALID")
+                try:
+                    resolved_wd = Path(clean_workdir).resolve()
+                except OSError:
+                    raise ManagementError("MANAGEMENT_REQUEST_INVALID") from None
+                if _is_sensitive_local_workdir(str(resolved_wd)):
+                    raise ManagementError("MANAGEMENT_REQUEST_INVALID")
+                if not is_admin:
+                    safe_roots: list[Path] = []
+                    for cand_r in (
+                        tempfile.gettempdir(), "/tmp", "/var/tmp",
+                        "/opt/crawler-envs", "/data/envs", "/data/projects",
+                        "/data/local-worker/envs", "/data/local-worker/projects",
+                    ):
+                        try:
+                            safe_roots.append(Path(cand_r).resolve())
+                        except OSError:
+                            pass
+                    if getattr(self, "projects", None) is not None and getattr(self.projects, "root", None):
+                        try:
+                            safe_roots.append(Path(self.projects.root).resolve())
+                        except OSError:
+                            pass
+                    for exe_p in (rt.get("python_path"), rt.get("node_path")):
+                        if exe_p:
+                            try:
+                                cand_parent = Path(str(exe_p)).resolve().parent.parent
+                                if len(cand_parent.parts) >= 2 and not _is_sensitive_local_workdir(str(cand_parent)) and str(cand_parent).replace("\\", "/").lower() not in {"/", "/usr", "/usr/local", "c:/"}:
+                                    safe_roots.append(cand_parent)
+                            except OSError:
+                                pass
+                    if not any(resolved_wd == sr or sr in resolved_wd.parents for sr in safe_roots):
+                        raise ManagementError("MANAGEMENT_FORBIDDEN", 403, "受限用户仅可在受控工作目录内执行环境命令")
             if head_cmd == "pip":
                 real_py = rt.get("python_path") or "/usr/bin/python3"
                 argv = [real_py, "-m", "pip", *tokens[1:]] if Path(real_py).is_file() else []
@@ -14395,7 +14724,12 @@ if __name__ == "__main__":
                 argv = [real_bin, *tokens[1:]]
             else:
                 argv = tokens
-            sub_env = {**os.environ, **mirror_env, **g_env}
+            safe_g_env = {
+                k: v for k, v in g_env.items()
+                if str(k).upper() not in _FORBIDDEN_SUBPROCESS_OVERRIDE_ENV_NAMES
+                and (is_admin or k not in secret_env_keys)
+            }
+            sub_env = {**_sanitized_local_subprocess_env(), **mirror_env, **safe_g_env}
             sub_env.setdefault("PYTHONUTF8", "1")
             sub_env.setdefault("PYTHONIOENCODING", "utf-8")
             extra_dirs = [str(Path(p).parent) for p in (rt.get("python_path") or "", rt.get("node_path") or "") if p]
@@ -14408,9 +14742,10 @@ if __name__ == "__main__":
                 execution_mode = "local_realtime"
             elif argv:
                 try:
+                    eff_cwd = clean_workdir or (None if is_admin else tempfile.gettempdir())
                     proc = subprocess.run(
                         argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=eff_timeout,
-                        cwd=clean_workdir or None, env=sub_env,
+                        cwd=eff_cwd, env=sub_env,
                     )
                     exit_code = int(proc.returncode)
                     out_txt = ((proc.stdout or "") + (proc.stderr or "")).strip()
@@ -14459,7 +14794,7 @@ if __name__ == "__main__":
             ):
                 raise ManagementError("MANAGEMENT_WORKER_OFFLINE", 409, f"目标节点 {wid} 当前离线或未响应，无法执行远端环境命令")
         if executed_realtime and head_cmd in {"pip", "npm"}:
-            self._cache_pop("_live_pkg_cache", ("npm:" if head_cmd == "npm" else "pip:") + profile_id)
+            self._invalidate_live_pkg_cache(("npm:" if head_cmd == "npm" else "pip:") + profile_id)
         if not executed_realtime:
             if head_cmd == "pip":
                 output_lines.append("Package                  Version     Source")
@@ -14872,10 +15207,15 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory(prefix="tp-git-") as tmpd:
                 clone_url = clean_repo
                 if resolved_git_secret and clone_url.startswith(("https://", "http://")):
-                    from urllib.parse import quote
-                    scheme, rest_url = clone_url.split("://", 1)
-                    eff_user = (auth_username or "").strip() or "oauth2"
-                    clone_url = f"{scheme}://{quote(eff_user, safe='')}:{quote(resolved_git_secret, safe='')}@{rest_url}"
+                    from urllib.parse import quote, urlsplit, urlunsplit
+                    parts = urlsplit(clone_url)
+                    host = parts.hostname or ""
+                    if ":" in host and not host.startswith("["):
+                        host = f"[{host}]"
+                    hostport = f"{host}:{parts.port}" if parts.port is not None else host
+                    eff_user = (auth_username or "").strip() or (parts.username or "").strip() or "oauth2"
+                    netloc = f"{quote(eff_user, safe='')}:{quote(resolved_git_secret, safe='')}@{hostport}"
+                    clone_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
                 def _sanitize_git_err(msg: str) -> str:
                     clean_m = str(msg or "")
                     if resolved_git_secret:
@@ -14937,7 +15277,7 @@ if __name__ == "__main__":
                     note=f"Git 仓库同步 ({clean_branch})", key=f"{key[:96]}-gpub",
                 )
             except ManagementError as merr:
-                if "EXISTS" in merr.code or getattr(merr, "status", 400) == 409:
+                if merr.code == "MANAGEMENT_PROJECT_VERSION_EXISTS":
                     existing_vers = self.list_project_versions(clean_pid).get("versions", [])
                     pub = existing_vers[0] if existing_vers else {}
                 else:
@@ -14982,14 +15322,20 @@ if __name__ == "__main__":
         }
 
     def pull_git_project_now(self, actor: str, project_id: str, *, auth_secret: str = "", key: str) -> dict:
+        try:
+            proj_ent = self._latest_entity_map("project").get(project_id)
+        except Exception:
+            proj_ent = None
+        if proj_ent and proj_ent.get("action") == "DELETE":
+            raise ManagementError("MANAGEMENT_PROJECT_NOT_FOUND", 404)
         with self.transaction() as cur:
-            cur.execute("""SELECT source_kind, repo_url, branch, workdir, description, tags_json,
+            cur.execute("""SELECT action, source_kind, repo_url, branch, workdir, description, tags_json,
                     auto_pull_enabled, pull_interval_minutes, auth_username, auth_secret
                 FROM crawler.platform_git_project_configs
-                WHERE project_id=%s AND action='UPSERT'
+                WHERE project_id=%s
                 ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (project_id,))
             cfg = cur.fetchone()
-        if not cfg or cfg["source_kind"] != "git":
+        if not cfg or cfg.get("action") == "DELETE" or cfg["source_kind"] != "git":
             raise ManagementError("MANAGEMENT_GIT_PROJECT_NOT_CONFIGURED", 404)
         stored_sec = str(cfg.get("auth_secret") or "").strip()
         eff_secret = (auth_secret or "").strip() or (stored_sec if stored_sec.startswith(("env://", "secret://")) else "")
@@ -15022,10 +15368,15 @@ if __name__ == "__main__":
                 ORDER BY worker_id, version_spec, recorded_at DESC, install_id DESC""")
             installed_rows = [dict(r) for r in cur.fetchall() if r["status"] != "REMOVED"]
             try:
-                cur.execute("""SELECT DISTINCT ON (profile_id) profile_id, action
-                    FROM crawler.platform_env_admin_revisions
-                    ORDER BY profile_id, recorded_at DESC, revision_id DESC""")
-                deleted_rt_ids = {r["profile_id"] for r in cur.fetchall() if r["action"] == "DELETE"}
+                def _fetch_pyver_del_rts():
+                    cur.execute("""SELECT DISTINCT ON (profile_id) profile_id, action
+                        FROM crawler.platform_env_admin_revisions
+                        ORDER BY profile_id, recorded_at DESC, revision_id DESC""")
+                    return cur.fetchall()
+                deleted_rt_ids = {
+                    r["profile_id"] for r in _run_with_savepoint(cur, "sp_pyver_del_rt", _fetch_pyver_del_rts)
+                    if r["action"] == "DELETE"
+                }
             except Exception:
                 deleted_rt_ids = set()
         seen = set()
@@ -15051,11 +15402,13 @@ if __name__ == "__main__":
                 ir["worker_id"], ir["executable_path"], None, t_cnt,
                 enabled=(str(ir.get("status") or "READY").upper() != "DISABLED"),
             )
+            explicit_def = bool(pl and pl["action"] == "SET_DEFAULT")
             items.append({
                 "version": ir["version_spec"],
                 "worker_id": ir["worker_id"],
                 "executable_path": ir["executable_path"],
-                "is_default": True if (pl and pl["action"] == "SET_DEFAULT") else bool(ir["is_default"]),
+                "is_default": True if explicit_def else bool(ir["is_default"]),
+                "_explicit_default": explicit_def,
                 "status": ir["status"],
                 "template_count": t_cnt,
                 "profile_id": cand_pid,
@@ -15091,11 +15444,12 @@ if __name__ == "__main__":
             if k in seen:
                 continue
             seen.add(k)
-            is_def = True if (pl and pl["action"] == "SET_DEFAULT") else (rt["worker_id"] not in default_by_node)
+            explicit_def = bool(pl and pl["action"] == "SET_DEFAULT")
+            is_def = True if explicit_def else (rt["worker_id"] not in default_by_node)
             if is_def:
                 for prev_it in items:
                     if prev_it["worker_id"] == rt["worker_id"] and prev_it is not items:
-                        if pl and pl["action"] == "SET_DEFAULT":
+                        if explicit_def:
                             prev_it["is_default"] = False
                 default_by_node.add(rt["worker_id"])
             t_cnt = int(rt_task_counts.get(rt["profile_id"], 0))
@@ -15108,12 +15462,18 @@ if __name__ == "__main__":
                 "worker_id": rt["worker_id"],
                 "executable_path": rt["python_path"],
                 "is_default": is_def,
+                "_explicit_default": explicit_def,
                 "status": "READY" if rt.get("enabled") else "DISABLED",
                 "template_count": t_cnt,
                 "profile_id": rt["profile_id"],
                 "protected": is_prot,
                 "protect_reason": prot_reason,
             })
+        explicit_default_nodes = {it["worker_id"] for it in items if it.get("_explicit_default")}
+        for it in items:
+            if it["worker_id"] in explicit_default_nodes and not it.get("_explicit_default"):
+                it["is_default"] = False
+            it.pop("_explicit_default", None)
         seen_default_nodes: set[str] = set()
         for it in reversed(items):
             if it.get("is_default"):
@@ -15365,13 +15725,20 @@ if __name__ == "__main__":
             cur.execute("""SELECT target_task, max(purged_before) AS cutoff FROM crawler.platform_log_cleanups
                 WHERE target_task<>'' OR retention_days=0 GROUP BY target_task""")
             cutoffs = {r["target_task"]: r["cutoff"] for r in cur.fetchall()}
-            terminal_states = {"SUCCEEDED", "FAILED", "TIMED_OUT", "LOST", "CANCELLED"}
+            now_log_utc = datetime.now(timezone.utc)
             run_ids = [str(r["run_id"]) for r in runs if r.get("run_id")]
             uncached_ids: list[str] = []
-            terminal_set = {str(r["run_id"]) for r in runs if r.get("run_id") and r.get("state") in terminal_states}
+            sealable_set = {
+                str(r["run_id"])
+                for r in runs
+                if r.get("run_id") and _is_run_telemetry_sealable(
+                    {"state": r.get("state"), "finished_at": r.get("finished_at"), "attempt_id": r.get("attempt_id") or "1"},
+                    now_utc=now_log_utc,
+                )
+            }
             for rid in run_ids:
                 cached_b = self._cache_get("_run_log_bytes_cache", rid)
-                if cached_b is not None and rid in terminal_set:
+                if cached_b is not None and rid in sealable_set:
                     run_bytes_map[rid] = int(cached_b)
                 else:
                     uncached_ids.append(rid)
@@ -15383,7 +15750,7 @@ if __name__ == "__main__":
                 for rid in uncached_ids:
                     total_b = fetched_map.get(rid, 0)
                     run_bytes_map[rid] = total_b
-                    if rid in terminal_set:
+                    if rid in sealable_set:
                         self._cache_set("_run_log_bytes_cache", rid, total_b, max_rb)
         windows = [int(policy["retention_days"])] if policy["auto_clean_enabled"] else []
         if days is not None:  # Optional caller filter, separate from the saved policy.
@@ -15407,6 +15774,7 @@ if __name__ == "__main__":
             if t_name not in grouped:
                 grouped[t_name] = {
                     "task_name": t_name,
+                    "project_id": proj,
                     "file_name": f"task_{t_name}.log",
                     "latest_run_id": r["run_id"],
                     "worker_id": wid,
@@ -15606,21 +15974,33 @@ if __name__ == "__main__":
                 pass
             return self.get_ai_and_bot_settings()
         key_hash = digest(key.encode())
-        req_hash = digest(f"ai-cfg:{provider}:{model_name}:{action}".encode("utf-8"))
+        clean_url = (base_url or "https://api.deepseek.com").strip()[:512]
+        req_hash = digest(f"ai-cfg:{provider}:{model_name}:{clean_url}:{bool(thinking_mode)}:{action}".encode("utf-8"))
         with self.transaction() as cur:
-            clean_url = (base_url or "https://api.deepseek.com").strip()[:512]
-            eff_ak = ""
-            if action == "UPSERT":
-                cur.execute("""SELECT api_key_secret, base_url, action FROM crawler.platform_ai_configs
-                    WHERE provider=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (provider,))
-                eff_ak = self._resolve_saved_ai_key(cur.fetchone(), clean_url, api_key_secret)
-            cur.execute("""INSERT INTO crawler.platform_ai_configs(
-                    revision_id, provider, model_name, base_url, api_key_secret, thinking_mode, is_active,
-                    action, actor_id, idempotency_key_sha256, request_sha256
-                ) VALUES (%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)""",
-                (uuid4(), provider, (model_name or "deepseek-chat")[:128], clean_url,
-                 eff_ak, bool(thinking_mode), action, actor, key_hash, req_hash))
-            self._record_settings_audit_safe(cur, actor, f"ai.provider.{action.lower()}", provider)
+            if getattr(cur, "connection", None) is not None:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,510001))", (actor + ":" + key_hash,))
+            cur.execute("""SELECT request_sha256 FROM crawler.platform_ai_configs
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            existing_idem = cur.fetchone()
+            if existing_idem and "request_sha256" in existing_idem:
+                if existing_idem["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                replayed = True
+            else:
+                replayed = False
+            if not replayed:
+                eff_ak = ""
+                if action == "UPSERT":
+                    cur.execute("""SELECT api_key_secret, base_url, action FROM crawler.platform_ai_configs
+                        WHERE provider=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (provider,))
+                    eff_ak = self._resolve_saved_ai_key(cur.fetchone(), clean_url, api_key_secret)
+                cur.execute("""INSERT INTO crawler.platform_ai_configs(
+                        revision_id, provider, model_name, base_url, api_key_secret, thinking_mode, is_active,
+                        action, actor_id, idempotency_key_sha256, request_sha256
+                    ) VALUES (%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)""",
+                    (uuid4(), provider, (model_name or "deepseek-chat")[:128], clean_url,
+                     eff_ak, bool(thinking_mode), action, actor, key_hash, req_hash))
+                self._record_settings_audit_safe(cur, actor, f"ai.provider.{action.lower()}", provider)
         return self.get_ai_and_bot_settings()
 
     def save_bot_platform_config(
@@ -15631,37 +16011,49 @@ if __name__ == "__main__":
             raise ManagementError("MANAGEMENT_BOT_CONFIG_INVALID")
         db_provider = "openai" if model_provider == "custom" else model_provider
         key_hash = digest(key.encode())
-        req_hash = digest(f"bot-cfg:{platform}:{enabled}:{app_id}".encode("utf-8"))
+        req_hash = digest(f"bot-cfg:{platform}:{bool(enabled)}:{app_id}:{(webhook_url or '').strip()}:{model_provider}".encode("utf-8"))
         with self.transaction() as cur:
-            cur.execute("""SELECT app_secret, webhook_url FROM crawler.platform_bot_configs
-                WHERE platform=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (platform,))
-            prev = cur.fetchone()
-            in_wh = (webhook_url or "").strip()
-            prev_wh = str(prev["webhook_url"] or "").strip() if prev else ""
-            prev_masked = self._mask_webhook_url(prev_wh) if prev_wh else ""
-            if in_wh == "__CLEAR__":
-                eff_wh = ""
-            elif not in_wh or (prev_masked and in_wh == prev_masked):
-                eff_wh = prev_wh[:512]
-            elif "****" in in_wh:
-                raise ManagementError("MANAGEMENT_BOT_WEBHOOK_INVALID", 400, "检测到脱敏占位符 ****，请粘贴完整的 Webhook URL")
+            if getattr(cur, "connection", None) is not None:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,510002))", (actor + ":" + key_hash,))
+            cur.execute("""SELECT request_sha256 FROM crawler.platform_bot_configs
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            existing_idem = cur.fetchone()
+            if existing_idem and "request_sha256" in existing_idem:
+                if existing_idem["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                replayed = True
             else:
-                eff_wh = in_wh[:512]
-            webhook_changed = bool(eff_wh and prev_wh and eff_wh != prev_wh)
-            in_sec = (app_secret or "").strip()
-            if in_sec == "__CLEAR__":
-                eff_secret = ""
-            elif not in_sec or in_sec == "••••••••":
-                eff_secret = "" if webhook_changed else (str(prev["app_secret"] or "") if prev else "")[:512]
-            else:
-                eff_secret = in_sec[:512]
-            cur.execute("""INSERT INTO crawler.platform_bot_configs(
-                    revision_id, platform, enabled, app_id, app_secret, webhook_url, model_provider,
-                    actor_id, idempotency_key_sha256, request_sha256
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (uuid4(), platform, bool(enabled), (app_id or "")[:256], eff_secret,
-                 eff_wh, db_provider, actor, key_hash, req_hash))
-            self._record_settings_audit_safe(cur, actor, "bot.config.updated", platform)
+                replayed = False
+            if not replayed:
+                cur.execute("""SELECT app_secret, webhook_url FROM crawler.platform_bot_configs
+                    WHERE platform=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (platform,))
+                prev = cur.fetchone()
+                in_wh = (webhook_url or "").strip()
+                prev_wh = str(prev["webhook_url"] or "").strip() if prev else ""
+                prev_masked = self._mask_webhook_url(prev_wh) if prev_wh else ""
+                if in_wh == "__CLEAR__":
+                    eff_wh = ""
+                elif not in_wh or (prev_masked and in_wh == prev_masked):
+                    eff_wh = prev_wh[:512]
+                elif "****" in in_wh:
+                    raise ManagementError("MANAGEMENT_BOT_WEBHOOK_INVALID", 400, "检测到脱敏占位符 ****，请粘贴完整的 Webhook URL")
+                else:
+                    eff_wh = in_wh[:512]
+                webhook_changed = bool(eff_wh and prev_wh and eff_wh != prev_wh)
+                in_sec = (app_secret or "").strip()
+                if in_sec == "__CLEAR__":
+                    eff_secret = ""
+                elif not in_sec or in_sec == "••••••••":
+                    eff_secret = "" if webhook_changed else (str(prev["app_secret"] or "") if prev else "")[:512]
+                else:
+                    eff_secret = in_sec[:512]
+                cur.execute("""INSERT INTO crawler.platform_bot_configs(
+                        revision_id, platform, enabled, app_id, app_secret, webhook_url, model_provider,
+                        actor_id, idempotency_key_sha256, request_sha256
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (uuid4(), platform, bool(enabled), (app_id or "")[:256], eff_secret,
+                     eff_wh, db_provider, actor, key_hash, req_hash))
+                self._record_settings_audit_safe(cur, actor, "bot.config.updated", platform)
         return self.get_ai_and_bot_settings()
 
     def _get_ai_provider_secret_cfg(self, provider: str) -> dict | None:
@@ -15677,11 +16069,12 @@ if __name__ == "__main__":
                         "model_name": str(pl["model_name"]),
                         "base_url": str(pl["base_url"]),
                         "api_key_secret": str(pl["api_key_secret"]),
+                        "thinking_mode": bool(pl.get("thinking_mode")),
                         "action": "UPSERT",
                     }
             return None
         with self.transaction() as cur:
-            cur.execute("""SELECT model_name, base_url, api_key_secret, action FROM crawler.platform_ai_configs
+            cur.execute("""SELECT model_name, base_url, api_key_secret, thinking_mode, action FROM crawler.platform_ai_configs
                 WHERE provider=%s ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""", (provider,))
             row = cur.fetchone()
             return dict(row) if row else None
@@ -15881,22 +16274,36 @@ if __name__ == "__main__":
         smtp_user: str, smtp_password: str, from_email: str, to_emails: str, use_tls: bool = True, *, key: str, clear_password: bool = False,
     ) -> dict:
         key_hash = digest(key.encode())
-        req_hash = digest(f"smtp:{enabled}:{smtp_host}:{smtp_port}:{from_email}".encode("utf-8"))
+        req_hash = digest(
+            f"smtp:{bool(enabled)}:{(smtp_host or '').strip()}:{int(smtp_port)}:{(smtp_user or '').strip()}:{(from_email or '').strip()}:{(to_emails or '').strip()}:{bool(use_tls)}:{bool(clear_password)}".encode("utf-8")
+        )
         with self.transaction() as cur:
-            cur.execute("""SELECT smtp_host, smtp_port, smtp_user, smtp_password, use_tls FROM crawler.platform_smtp_configs
-                ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""")
-            prev = cur.fetchone()
-            destination = {"smtp_host": (smtp_host or "").strip()[:256], "smtp_port": max(1, min(65535, int(smtp_port))),
-                           "smtp_user": (smtp_user or "").strip()[:256], "use_tls": bool(use_tls)}
-            eff_pwd = "" if clear_password else self.resolve_smtp_password(prev, destination, smtp_password)
-            cur.execute("""INSERT INTO crawler.platform_smtp_configs(
-                    revision_id, enabled, smtp_host, smtp_port, smtp_user, smtp_password,
-                    from_email, to_emails, use_tls, actor_id, idempotency_key_sha256, request_sha256
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (uuid4(), bool(enabled), destination["smtp_host"], destination["smtp_port"],
-                 destination["smtp_user"], eff_pwd, (from_email or "").strip()[:256],
-                 (to_emails or "").strip()[:1024], bool(use_tls), actor, key_hash, req_hash))
-            self._record_settings_audit_safe(cur, actor, "smtp.config.updated", destination["smtp_host"] or "smtp")
+            if getattr(cur, "connection", None) is not None:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,510003))", (actor + ":" + key_hash,))
+            cur.execute("""SELECT request_sha256 FROM crawler.platform_smtp_configs
+                WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
+            existing_idem = cur.fetchone()
+            if existing_idem and "request_sha256" in existing_idem:
+                if existing_idem["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                replayed = True
+            else:
+                replayed = False
+            if not replayed:
+                cur.execute("""SELECT smtp_host, smtp_port, smtp_user, smtp_password, use_tls FROM crawler.platform_smtp_configs
+                    ORDER BY recorded_at DESC, revision_id DESC LIMIT 1""")
+                prev = cur.fetchone()
+                destination = {"smtp_host": (smtp_host or "").strip()[:256], "smtp_port": max(1, min(65535, int(smtp_port))),
+                               "smtp_user": (smtp_user or "").strip()[:256], "use_tls": bool(use_tls)}
+                eff_pwd = "" if clear_password else self.resolve_smtp_password(prev, destination, smtp_password)
+                cur.execute("""INSERT INTO crawler.platform_smtp_configs(
+                        revision_id, enabled, smtp_host, smtp_port, smtp_user, smtp_password,
+                        from_email, to_emails, use_tls, actor_id, idempotency_key_sha256, request_sha256
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (uuid4(), bool(enabled), destination["smtp_host"], destination["smtp_port"],
+                     destination["smtp_user"], eff_pwd, (from_email or "").strip()[:256],
+                     (to_emails or "").strip()[:1024], bool(use_tls), actor, key_hash, req_hash))
+                self._record_settings_audit_safe(cur, actor, "smtp.config.updated", destination["smtp_host"] or "smtp")
         return self.get_smtp_email_config()
 
     # ------------------------------------------------------------------
@@ -15906,32 +16313,50 @@ if __name__ == "__main__":
         cache_enabled = bool(getattr(self, "_entity_map_cache_enabled", False))
         now_m = time.monotonic()
         out: dict[str, dict] | None = None
+        stale_cached: dict[str, dict] | None = None
         if cache_enabled:
             cached = self._cache_get("_entity_map_cache", entity_type)
-            if cached is not None and (now_m - cached[0]) < 10.0:
-                out = dict(cached[1])
+            if cached is not None:
+                stale_cached = dict(cached[1])
+                if (now_m - cached[0]) < 10.0:
+                    out = dict(cached[1])
         if out is None:
+            db_ok = False
+            rows = []
             try:
                 with self.transaction() as cur:
-                    cur.execute("""SELECT DISTINCT ON (entity_id)
-                            entity_id, action, payload_json, actor_id, recorded_at
-                        FROM crawler.platform_entity_revisions
-                        WHERE entity_type=%s
-                        ORDER BY entity_id, recorded_at DESC, revision_id DESC""", (entity_type,))
+                    if entity_type == "notification_config":
+                        cur.execute("""SELECT DISTINCT ON (entity_id)
+                                entity_id, action, payload_json, actor_id, recorded_at
+                            FROM crawler.platform_entity_revisions
+                            WHERE entity_type=%s
+                              AND entity_id NOT LIKE 'runtpl:%%'
+                              AND entity_id NOT LIKE 'tpl_args:%%'
+                            ORDER BY entity_id, recorded_at DESC, revision_id DESC""", (entity_type,))
+                    else:
+                        cur.execute("""SELECT DISTINCT ON (entity_id)
+                                entity_id, action, payload_json, actor_id, recorded_at
+                            FROM crawler.platform_entity_revisions
+                            WHERE entity_type=%s
+                            ORDER BY entity_id, recorded_at DESC, revision_id DESC""", (entity_type,))
                     rows = cur.fetchall()
+                    db_ok = True
             except Exception:
-                rows = []
-            out = {}
-            for r in rows or []:
-                if isinstance(r, dict) and "entity_id" in r:
-                    out[str(r["entity_id"])] = {
-                        "entity_id": str(r["entity_id"]),
-                        "action": str(r["action"]),
-                        "payload": dict(r["payload_json"] or {}),
-                        "updated_at": r.get("recorded_at"),
-                    }
-            if cache_enabled:
-                self._cache_set("_entity_map_cache", entity_type, (now_m, dict(out)), self._ENTITY_MAP_CACHE_MAX)
+                db_ok = False
+            if db_ok:
+                out = {}
+                for r in rows or []:
+                    if isinstance(r, dict) and "entity_id" in r:
+                        out[str(r["entity_id"])] = {
+                            "entity_id": str(r["entity_id"]),
+                            "action": str(r["action"]),
+                            "payload": dict(r["payload_json"] or {}),
+                            "updated_at": r.get("recorded_at"),
+                        }
+                if cache_enabled:
+                    self._cache_set("_entity_map_cache", entity_type, (now_m, dict(out)), self._ENTITY_MAP_CACHE_MAX)
+            else:
+                out = dict(stale_cached) if stale_cached is not None else {}
         if entity_type == "node":
             with self._get_cache_lock():
                 hb_mem = dict(getattr(self, "_portable_heartbeats", None) or {})
@@ -15996,21 +16421,20 @@ if __name__ == "__main__":
                 clean_payload = {**clean_payload, **extra_del}
                 req_hash = digest(json.dumps({"t": entity_type, "id": clean_id, "a": action, "p": clean_payload}, sort_keys=True).encode("utf-8"))
         with self.transaction() as cur:
-            cur.execute("""SELECT request_sha256 FROM crawler.platform_entity_revisions
+            if getattr(cur, "connection", None) is not None:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,520001))", (actor + ":" + key_hash,))
+            cur.execute("""SELECT entity_type, entity_id, action, request_sha256 FROM crawler.platform_entity_revisions
                 WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
             prev = cur.fetchone()
             if prev:
-                return {"entity_type": entity_type, "entity_id": clean_id, "action": action, "replayed": True}
-
-        if entity_type == "node" and action == "DELETE":
-            evict_wid = clean_id.split(":", 1)[1] if clean_id.startswith("heartbeat:") else clean_id
-            with self._get_cache_lock():
-                hb_m = getattr(self, "_portable_heartbeats", None)
-                if isinstance(hb_m, dict):
-                    hb_m.pop(evict_wid, None)
-                hb_l = getattr(self, "_portable_hb_db_last", None)
-                if isinstance(hb_l, dict):
-                    hb_l.pop(evict_wid, None)
+                if prev.get("request_sha256") and prev["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return {
+                    "entity_type": prev.get("entity_type") or entity_type,
+                    "entity_id": prev.get("entity_id") or clean_id,
+                    "action": prev.get("action") or action,
+                    "replayed": True,
+                }
 
         if entity_type == "pyver" and action == "DELETE" and ":" in clean_id:
             wid_part, ver_part = clean_id.split(":", 1)
@@ -16040,17 +16464,27 @@ if __name__ == "__main__":
             )
 
         with self.transaction() as cur:
-            cur.execute("""SELECT request_sha256 FROM crawler.platform_entity_revisions
+            if getattr(cur, "connection", None) is not None:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,520001))", (actor + ":" + key_hash,))
+            cur.execute("""SELECT entity_type, entity_id, action, request_sha256 FROM crawler.platform_entity_revisions
                 WHERE actor_id=%s AND idempotency_key_sha256=%s""", (actor, key_hash))
             prev = cur.fetchone()
             if prev:
-                return {"entity_type": entity_type, "entity_id": clean_id, "action": action, "replayed": True}
+                if prev.get("request_sha256") and prev["request_sha256"] != req_hash:
+                    raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                return {
+                    "entity_type": prev.get("entity_type") or entity_type,
+                    "entity_id": prev.get("entity_id") or clean_id,
+                    "action": prev.get("action") or action,
+                    "replayed": True,
+                }
             if action == "SET_DEFAULT" and entity_type == "pyver" and ":" in clean_id:
                 wid_prefix = clean_id.split(":", 1)[0] + ":"
+                escaped_prefix = wid_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 cur.execute("""SELECT DISTINCT ON (entity_id) entity_id, action, payload_json
                     FROM crawler.platform_entity_revisions
-                    WHERE entity_type='pyver' AND entity_id LIKE %s
-                    ORDER BY entity_id, recorded_at DESC, revision_id DESC""", (wid_prefix + "%",))
+                    WHERE entity_type='pyver' AND entity_id LIKE %s ESCAPE '\\'
+                    ORDER BY entity_id, recorded_at DESC, revision_id DESC""", (escaped_prefix + "%",))
                 idx = 0
                 for r in cur.fetchall():
                     if r["action"] == "SET_DEFAULT" and r["entity_id"] != clean_id:
@@ -16066,6 +16500,16 @@ if __name__ == "__main__":
                     actor_id, idempotency_key_sha256, request_sha256
                 ) VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s)""",
                 (uuid4(), entity_type, clean_id, action, json.dumps(clean_payload), actor, key_hash, req_hash))
+
+        if entity_type == "node" and action == "DELETE":
+            evict_wid = clean_id.split(":", 1)[1] if clean_id.startswith("heartbeat:") else clean_id
+            with self._get_cache_lock():
+                hb_m = getattr(self, "_portable_heartbeats", None)
+                if isinstance(hb_m, dict):
+                    hb_m.pop(evict_wid, None)
+                hb_l = getattr(self, "_portable_hb_db_last", None)
+                if isinstance(hb_l, dict):
+                    hb_l.pop(evict_wid, None)
 
         self._cache_pop("_entity_map_cache", entity_type)
 
@@ -16396,6 +16840,7 @@ if __name__ == "__main__":
         out = []
         matched_pairs: list[tuple[dict, dict | None, dict | None]] = []
         run_ids_for_tel: list = []
+        runs_for_tel: list[dict] = []
         for entry in raw_entries:
             by_kind = owned.get(entry["tid"], {})
             last_run, active_run = by_kind.get("last"), by_kind.get("active")
@@ -16404,11 +16849,15 @@ if __name__ == "__main__":
                 for target_r in (active_run, last_run):
                     if target_r and target_r.get("run_id") and _is_run_today_or_live(target_r) and target_r["run_id"] not in run_ids_for_tel:
                         run_ids_for_tel.append(target_r["run_id"])
+                        runs_for_tel.append(target_r)
         tel_by_run: dict[str, dict] = {}
         if include_runs and run_ids_for_tel:
             try:
+                tel_run_meta = self._build_telemetry_run_meta(runs_for_tel)
                 with self.transaction() as cur:
-                    tel_by_run = self._get_runs_telemetry_cached(cur, run_ids_for_tel, include_stderr=True)
+                    tel_by_run = self._call_runs_telemetry_cached(
+                        cur, run_ids_for_tel, include_stderr=True, run_meta=tel_run_meta, max_cold_seconds=0.8,
+                    )
             except Exception:
                 tel_by_run = {}
 
@@ -17057,7 +17506,7 @@ if __name__ == "__main__":
     # and full package deployments. It identifies the *running management build*, not
     # whichever whole-package VERSION file an older installer left on disk. Release
     # tests require this value to match the source archive's VERSION before shipment.
-    MANAGEMENT_BUILD_VERSION = "v1.0.29"
+    MANAGEMENT_BUILD_VERSION = "v1.0.30"
 
     @staticmethod
     def _installed_bundle_version() -> str | None:
@@ -17379,7 +17828,7 @@ if __name__ == "__main__":
         workdir: str = "/", runtime_profile_id: str = "", worker_id: str = "",
         files: list[dict] | None = None, deleted_paths: list[str] | None = None,
         env_overrides: dict[str, str] | None = None, timeout_sec: int = 25,
-        max_timeout_sec: int = 45,
+        max_timeout_sec: int = 45, is_admin: bool = False,
     ) -> dict:
         import base64
         import io
@@ -17481,16 +17930,27 @@ if __name__ == "__main__":
             if ek in secret_env_keys or any(s in ek.upper() for s in ("SECRET", "PASSWORD", "TOKEN", "KEY")):
                 return "••••••••"
             return ev
+        is_local = self._is_local_master_worker(rt_info["worker_id"])
+        safe_g_env = {
+            k: v for k, v in g_env.items()
+            if str(k).upper() not in _FORBIDDEN_SUBPROCESS_OVERRIDE_ENV_NAMES
+            and (not is_local or is_admin or k not in secret_env_keys)
+        }
+        safe_overrides = {
+            str(k): str(v)
+            for k, v in (env_overrides or {}).items()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(k))
+            and str(k).upper() not in _FORBIDDEN_SUBPROCESS_OVERRIDE_ENV_NAMES
+        }
         custom_env_vars = {
-            **g_env,
-            **{str(k): str(v) for k, v in (env_overrides or {}).items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(k))},
+            **safe_g_env,
+            **safe_overrides,
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUNBUFFERED": "1",
             "TASKPYRO_PROJECT_ID": clean_pid,
             "TASKPYRO_WORKER_ID": rt_info["worker_id"],
         }
-        is_local = self._is_local_master_worker(rt_info["worker_id"])
 
         # Execute directly on the real remote worker; NEVER silently fall back to executing remote code on the Master host.
         if not is_local:
@@ -17590,7 +18050,7 @@ if __name__ == "__main__":
                 }
             argv[0] = rt_info["node_bin"]
 
-        merged_env = {**os.environ, **custom_env_vars}
+        merged_env = {**_sanitized_local_subprocess_env(), **custom_env_vars}
         try:
             bin_dir = str(Path(argv[0]).parent)
             if bin_dir and bin_dir != ".":
@@ -17672,6 +18132,7 @@ if __name__ == "__main__":
         self, actor: str, profile_id: str, *,
         filename: str = "debug_main.py", code_text: str = "",
         args_text: str = "", env_overrides: dict[str, str] | None = None, timeout_sec: int = 25,
+        is_admin: bool = False,
     ) -> dict:
         clean_fn = re.sub(r"[^A-Za-z0-9._-]", "_", (filename or "debug_main.py").strip())[:64] or "debug_main.py"
         if not clean_fn.endswith((".py", ".js", ".mjs", ".cjs")):
@@ -17686,6 +18147,7 @@ if __name__ == "__main__":
             files=[{"path": clean_fn, "content_text": code_text or "print('Hello SpiderPro Env IDE')\n"}],
             env_overrides=env_overrides,
             timeout_sec=timeout_sec,
+            is_admin=is_admin,
         )
 
     def save_taskpyro_visual_workflow(
@@ -17697,7 +18159,36 @@ if __name__ == "__main__":
         from datetime import datetime, timezone
         wf_map = self._latest_entity_map("workflow")
         raw_id = (workflow_id or "").strip()
-        if not raw_id or raw_id.startswith("new:"):
+        is_auto_id = (not raw_id or raw_id.startswith("new:"))
+        if is_auto_id and isinstance(key, str) and IDENTIFIER.fullmatch(key):
+            try:
+                kh_pre = digest(key.encode())
+                with self.transaction() as cur:
+                    cur.execute("""SELECT entity_id, action, payload_json FROM crawler.platform_entity_revisions
+                        WHERE actor_id=%s AND idempotency_key_sha256=%s AND entity_type='workflow'
+                        LIMIT 1""", (actor, kh_pre))
+                    prev_wf_row = cur.fetchone()
+                if prev_wf_row and prev_wf_row.get("entity_id"):
+                    stored_pl = dict(prev_wf_row.get("payload_json") or {})
+                    stored_id = str(prev_wf_row["entity_id"])
+                    if (
+                        str(stored_pl.get("name") or "") != (name or stored_id).strip()[:128]
+                        or str(stored_pl.get("cron_expr") or "") != (cron_expr or "").strip()[:64]
+                        or bool(stored_pl.get("published", True)) != bool(published)
+                    ):
+                        raise ManagementError("MANAGEMENT_IDEMPOTENCY_CONFLICT", 409)
+                    return {
+                        "workflow_id": stored_id,
+                        "version_tag": str(stored_pl.get("version_tag") or "v1"),
+                        "node_count": len(stored_pl.get("canvas_nodes") or []),
+                        "edge_count": len(stored_pl.get("canvas_edges") or []),
+                        "replayed": True,
+                    }
+            except ManagementError:
+                raise
+            except Exception:
+                pass
+        if is_auto_id:
             slug = re.sub(r"[^A-Za-z0-9_-]", "-", (name or "wf").strip().lower()).strip("-")[:32] or "wf"
             clean_id = f"wf-{slug}-{uuid4().hex[:6]}"[:64]
             while clean_id in wf_map:
@@ -17797,8 +18288,12 @@ if __name__ == "__main__":
             "run_history": list(prev_p.get("run_history") or [])[:30],
             "created_at": prev_p.get("created_at") or now_iso,
         }
-        self.record_entity_lifecycle(actor, "workflow", clean_id, "PUBLISH" if published else "UNPUBLISH", payload, key=key)
-        return {"workflow_id": clean_id, "version_tag": ver_tag, "node_count": len(norm_nodes), "edge_count": len(norm_edges)}
+        rec = self.record_entity_lifecycle(actor, "workflow", clean_id, "PUBLISH" if published else "UNPUBLISH", payload, key=key)
+        eff_wf_id = str((rec or {}).get("entity_id") or clean_id)
+        out_wf = {"workflow_id": eff_wf_id, "version_tag": ver_tag, "node_count": len(norm_nodes), "edge_count": len(norm_edges)}
+        if (rec or {}).get("replayed"):
+            out_wf["replayed"] = True
+        return out_wf
 
     def run_taskpyro_workflow_with_inputs(
         self, actor: str, workflow_id: str, *,
@@ -18345,19 +18840,111 @@ if __name__ == "__main__":
             "detail": "; ".join(details),
         }
 
-    def _is_alert_sample_acknowledged(self, rule_id: str, sample_run_id) -> bool:
-        if not sample_run_id:
-            return False
+    def _is_alert_sample_acknowledged(self, rule_id: str, sample_run_id, sample_worker_id: str | None = None) -> bool:
         try:
             with self.transaction() as cur:
-                cur.execute("""SELECT 1
-                    FROM crawler.alert_events e
-                    JOIN crawler.alert_acknowledgements k ON k.alert_id = e.alert_id
-                    WHERE e.rule_id = %s AND e.sample_run_id = %s
-                    LIMIT 1""", (rule_id, sample_run_id))
-                return cur.fetchone() is not None
+                if sample_run_id:
+                    cur.execute("""SELECT 1
+                        FROM crawler.alert_events e
+                        JOIN crawler.alert_acknowledgements k ON k.alert_id = e.alert_id
+                        WHERE e.rule_id = %s AND e.sample_run_id = %s
+                        LIMIT 1""", (rule_id, sample_run_id))
+                    return cur.fetchone() is not None
+                clean_wid = str(sample_worker_id or "").strip()
+                if not clean_wid or clean_wid == "-":
+                    return False
+                cur.execute("""SELECT EXISTS(
+                        SELECT 1 FROM crawler.alert_acknowledgements k WHERE k.alert_id = latest.alert_id
+                    ) AS acked
+                    FROM (
+                        SELECT e.alert_id
+                        FROM crawler.alert_events e
+                        WHERE e.rule_id = %s AND e.sample_run_id IS NULL
+                          AND e.sample_worker_id = %s AND e.status = 'FIRING'
+                        ORDER BY e.evaluated_at DESC, e.alert_id DESC
+                        LIMIT 1
+                    ) latest""", (rule_id, clean_wid))
+                row = cur.fetchone()
+                return bool(row and row.get("acked"))
         except Exception:
             return False
+
+    def _patrol_run_due_visual_workflows(self, actor: str, key: str, *, now: datetime | None = None) -> list[dict]:
+        """Trigger published visual workflows whose cron_expr is due at the current slot."""
+        now_dt = now if now is not None else datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        cur_minute = now_dt.replace(second=0, microsecond=0)
+        wf_map = self._latest_entity_map("workflow")
+        if not wf_map:
+            return []
+        notif_map = self._latest_entity_map("notification_config")
+        slot_ent = notif_map.get("wf_cron:slots")
+        slots = dict(((slot_ent or {}).get("payload") or {}).get("slots") or {})
+        triggered: list[dict] = []
+        slots_changed = False
+        for wf_id, wm in wf_map.items():
+            if wf_id.startswith("run:") or wm.get("action") in {"DELETE", "UNPUBLISH"}:
+                continue
+            wp = wm.get("payload") or {}
+            if not (wp.get("is_visual_workflow") or wp.get("canvas_nodes")):
+                continue
+            if not bool(wp.get("published", True)):
+                continue
+            cron_expr = str(wp.get("cron_expr") or "").strip()
+            if not cron_expr:
+                continue
+            tz_name = str(wp.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+            try:
+                parse_cron(cron_expr)
+            except Exception:
+                continue
+            last_slot_str = str(slots.get(wf_id) or "").strip()
+            anchor = cur_minute - timedelta(seconds=1)
+            if last_slot_str:
+                try:
+                    last_dt = datetime.fromisoformat(last_slot_str.replace("Z", "+00:00"))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    # Cap catch-up window to 5 minutes so stale slots never burst-replay.
+                    min_anchor = cur_minute - timedelta(minutes=5)
+                    anchor = last_dt if last_dt > min_anchor else min_anchor
+                except Exception:
+                    anchor = cur_minute - timedelta(seconds=1)
+            try:
+                due_dt = next_cron_time(cron_expr, anchor, tz_name)
+            except Exception:
+                continue
+            if due_dt > now_dt:
+                continue
+            slot_key = due_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+            if slots.get(wf_id) == slot_key:
+                continue
+            sub_key = f"wfcron:{wf_id[:36]}:{slot_key}"[:128]
+            try:
+                run_res = self.run_taskpyro_workflow_with_inputs(
+                    actor, wf_id, node_inputs={}, trigger_source="CRON", key=sub_key,
+                )
+                slots[wf_id] = slot_key
+                slots_changed = True
+                triggered.append({
+                    "workflow_id": wf_id,
+                    "cron_expr": cron_expr,
+                    "slot": slot_key,
+                    "ok": bool((run_res or {}).get("ok", True)),
+                })
+            except Exception:
+                pass
+        if slots_changed:
+            try:
+                self.record_entity_lifecycle(
+                    actor, "notification_config", "wf_cron:slots", "UPSERT",
+                    {"slots": slots},
+                    key=f"{key[:88]}-wfcron"[:128],
+                )
+            except Exception:
+                pass
+        return triggered
 
     def _patrol_dispatch_rule_alerts(self, actor: str, key: str, evaluated_events: list[dict]) -> int:
         if not evaluated_events:
@@ -18392,11 +18979,21 @@ if __name__ == "__main__":
             summary = str(ev.get("summary") or f"{rule_name}: {cur_status}")
 
             if cur_status == "FIRING":
-                if sample_run and self._is_alert_sample_acknowledged(rule_id, sample_run):
-                    if prev_status != "ACK_SILENCED" or prev.get("sample_run_id") != sample_run:
+                acked = (
+                    self._is_alert_sample_acknowledged(rule_id, sample_run)
+                    if sample_run
+                    else self._is_alert_sample_acknowledged(rule_id, None, sample_worker_id=sample_worker)
+                )
+                if acked:
+                    if (
+                        prev_status != "ACK_SILENCED"
+                        or prev.get("sample_run_id") != sample_run
+                        or prev.get("sample_worker_id") != sample_worker
+                    ):
                         rule_states[rule_id] = {
                             "status": "ACK_SILENCED",
                             "sample_run_id": sample_run,
+                            "sample_worker_id": sample_worker,
                             "last_notified_at": prev.get("last_notified_at") or now_iso,
                             "last_observed": ev.get("observed_value"),
                         }
@@ -18593,9 +19190,15 @@ if __name__ == "__main__":
                         or (item["configured_at"] is not None and created_at < item["configured_at"])):
                     continue
                 if l_state == "FAILED":
-                    cond_ok, cond_note = self._workflow_step_condition_met(cur, latest["run_id"], latest["state"], "ON_PARTIAL_TECH_FAIL")
+                    cond_ok, cond_note = self._call_workflow_step_condition_met(
+                        cur, latest["run_id"], latest["state"], "ON_PARTIAL_TECH_FAIL",
+                        run_meta=self._build_telemetry_run_meta([latest]),
+                    )
                 else:
-                    tel_map = self._get_runs_telemetry_cached(cur, [latest["run_id"]], include_stderr=True)
+                    tel_map = self._call_runs_telemetry_cached(
+                        cur, [latest["run_id"]], include_stderr=True,
+                        run_meta=self._build_telemetry_run_meta([latest]),
+                    )
                     tel = tel_map.get(rid) or {}
                     prog_cur = int(tel.get("progress_current") or tel.get("requests_succeeded") or 0)
                     prog_tot = int(tel.get("progress_total") or 0)
@@ -18689,11 +19292,13 @@ if __name__ == "__main__":
             and str(r.get("state") or "") in terminal_states
         ]
         tel_by_run: dict[str, dict] = {}
-        cand_ids = [r["run_id"] for r in candidate_runs if str(r.get("project_version_id") or "").split("@")[0] != "sp-node-env-probe"]
+        cand_filtered = [r for r in candidate_runs if str(r.get("project_version_id") or "").split("@")[0] != "sp-node-env-probe"]
+        cand_ids = [r["run_id"] for r in cand_filtered]
         if cand_ids:
             try:
+                cand_meta = self._build_telemetry_run_meta(cand_filtered)
                 with self.transaction() as cur:
-                    tel_by_run = self._get_runs_telemetry_cached(cur, cand_ids, include_stderr=True)
+                    tel_by_run = self._call_runs_telemetry_cached(cur, cand_ids, include_stderr=True, run_meta=cand_meta)
             except Exception:
                 tel_by_run = {}
 
@@ -19542,22 +20147,30 @@ if __name__ == "__main__":
         revoked_certs = 0
         with self.transaction() as cur:
             try:
-                cur.execute(
-                    "SELECT crawler.decommission_worker_node(%s, %s, %s) AS revoked",
-                    (clean_wid, actor, uuid4()),
-                )
-                dec_row = cur.fetchone()
+                def _do_decommission():
+                    cur.execute(
+                        "SELECT crawler.decommission_worker_node(%s, %s, %s) AS revoked",
+                        (clean_wid, actor, uuid4()),
+                    )
+                    return cur.fetchone()
+                dec_row = _run_with_savepoint(cur, "sp_decommission_worker", _do_decommission)
                 revoked_certs = int((dec_row or {}).get("revoked") or 0)
             except Exception:
                 try:
-                    cur.execute(
-                        "SELECT crawler.set_worker_registry_status(%s, 'DISABLED', %s, %s)",
-                        (clean_wid, actor, uuid4()),
-                    )
+                    def _do_disable():
+                        cur.execute(
+                            "SELECT crawler.set_worker_registry_status(%s, 'DISABLED', %s, %s)",
+                            (clean_wid, actor, uuid4()),
+                        )
+                    _run_with_savepoint(cur, "sp_disable_worker", _do_disable)
                 except Exception:
                     pass
             try:
-                self.operations_audit(cur, actor, "worker.decommissioned", f"worker-del:{clean_wid}"[:128])
+                _run_with_savepoint(
+                    cur,
+                    "sp_decommission_audit",
+                    lambda: self.operations_audit(cur, actor, "worker.decommissioned", f"worker-del:{clean_wid}"[:128]),
+                )
             except Exception:
                 pass
         paused_schedules: list[str] = []

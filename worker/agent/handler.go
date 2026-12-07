@@ -388,6 +388,10 @@ func sanitizeLogDispatchID(m *v2.MasterTaskMessage) string {
 }
 
 func (h JSONProcessHandler) handleProcess(ctx context.Context, m *v2.MasterTaskMessage, started func() error, emit func(context.Context, v2.StreamKind, []byte) error) (RunResult, error) {
+	if m != nil && m.Envelope != nil {
+		releaseAttempt := registerActiveAttempt(m.Envelope.AttemptId)
+		defer releaseAttempt()
+	}
 	dispatchID := sanitizeLogDispatchID(m)
 	if h.Prepare != nil {
 		prepared, err := h.Prepare(ctx, m)

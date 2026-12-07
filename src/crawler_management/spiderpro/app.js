@@ -320,6 +320,7 @@ function showToast(message, kind = "ok") {
   }
 }
 function operator() { return role === "operator"; }
+function isAdminOperator() { return role === "admin" || (operator() && (tpRole === "admin" || !tpRole)); }
 function segment(value) { return encodeURIComponent(value); }
 function short(value, length = 14) {
   const text = String(value || "");
@@ -457,7 +458,7 @@ async function request(url, options = {}) {
       if (!response.ok) {
         const code = /^[A-Z0-9_]+$/.test(body.code || "") ? body.code : "请求失败";
         if (response.status === 401) {
-          role = ""; updatePermissions();
+          role = ""; tpRole = ""; updatePermissions();
           if (!publicEndpoint && cookieSessionActive) {
             cookieSessionActive = false;
             if ($("tp-fullscreen-login")) $("tp-fullscreen-login").hidden = false;
@@ -529,7 +530,11 @@ function button(label, action, write = false, className = "") {
     node.disabled = true;
     clearError();
     try { await action(); } catch (error) { fail(error); }
-    finally { delete node.dataset.busy; node.disabled = write && !operator(); }
+    finally {
+      delete node.dataset.busy;
+      const isAdminOnly = Boolean(node.dataset && node.dataset.admin === "true");
+      node.disabled = write && (isAdminOnly ? !isAdminOperator() : !operator());
+    }
   });
   return node;
 }
@@ -653,7 +658,7 @@ function table(id, rows, render) {
 function updatePermissions() {
   document.querySelectorAll("[data-write]").forEach((node) => {
     const adminOnly = Boolean(node.dataset && node.dataset.admin === "true");
-    const allowed = adminOnly ? (role === "admin" || tpRole === "admin") : operator();
+    const allowed = adminOnly ? isAdminOperator() : operator();
     const condDisabled = Boolean(node.dataset && node.dataset.condDisabled === "true");
     node.disabled = !allowed || !!node.dataset.busy || condDisabled;
   });
@@ -667,17 +672,25 @@ function updatePermissions() {
 function showPage(name, opts = {}) {
   if (IS_REAL_BROWSER && name !== "projects" && !(opts && opts.forceLeaveIde)) {
     const ideWs = $("tp-pro-ide-workspace");
-    if (ideWs && !ideWs.hidden && typeof tpProIdeState === "object" && tpProIdeState && tpProIdeState.dirty && tpProIdeState.dirty.size > 0) {
-      spConfirm("在线 IDE 尚有 " + tpProIdeState.dirty.size + " 个未保存文件的修改，确定离开并丢弃未保存内容吗？", {
-        title: "离开在线 IDE？",
-        confirmText: "放弃修改并离开",
-      }).then((ok) => {
-        if (ok) {
-          tpProIdeState.dirty.clear();
-          showPage(name, { forceLeaveIde: true });
-        }
-      });
-      return;
+    if (ideWs && !ideWs.hidden && typeof tpProIdeState === "object" && tpProIdeState) {
+      const dirtyCount = tpProIdeState.dirtyPaths instanceof Set ? tpProIdeState.dirtyPaths.size : 0;
+      const deletedCount = tpProIdeState.deletedPaths instanceof Set ? tpProIdeState.deletedPaths.size : 0;
+      const pendingChanges = dirtyCount + deletedCount;
+      if (pendingChanges > 0) {
+        spConfirm("在线 IDE 尚有 " + pendingChanges + " 个未保存文件的修改，确定离开并丢弃未保存内容吗？", {
+          title: "离开在线 IDE？",
+          confirmText: "放弃修改并离开",
+        }).then((ok) => {
+          if (ok) {
+            if (tpProIdeState.dirtyPaths instanceof Set) tpProIdeState.dirtyPaths.clear();
+            if (tpProIdeState.deletedPaths instanceof Set) tpProIdeState.deletedPaths.clear();
+            tpProIdeState.dirty = false;
+            if ($("tp-pide-dirty-pill")) $("tp-pide-dirty-pill").hidden = true;
+            showPage(name, { ...opts, forceLeaveIde: true });
+          }
+        });
+        return;
+      }
     }
   }
   if (IS_REAL_BROWSER) {
@@ -4122,9 +4135,81 @@ function resetWorkspaceSessionState() {
   if (typeof tpProjectCardsCache !== "undefined") tpProjectCardsCache = [];
   if (typeof tpDistEnvsCache !== "undefined") tpDistEnvsCache = [];
   if (typeof tpManagedPyVersionsCache !== "undefined") tpManagedPyVersionsCache = null;
-  if (typeof tpAiSettingsCache !== "undefined") tpAiSettingsCache = null;
+  if (typeof tpAiSettingsCache !== "undefined") tpAiSettingsCache = { providers: [], bots: [] };
   if (typeof tpAlertHistoryCache !== "undefined") tpAlertHistoryCache = [];
   if (typeof tpTaskLogFilesCache !== "undefined") tpTaskLogFilesCache = [];
+  if (typeof tpPipPackagesCache !== "undefined") tpPipPackagesCache = [];
+  if (typeof tpPipCurrentProfile !== "undefined") tpPipCurrentProfile = "";
+  if (typeof tpNodeScansCache !== "undefined") tpNodeScansCache = {};
+  if (typeof tpMirrorsCache !== "undefined") tpMirrorsCache = { pypi: [], npm: [] };
+  if (typeof tpEnvShellRunSeq !== "undefined") tpEnvShellRunSeq += 1;
+  if (typeof tpEnvInstallLogsSeq !== "undefined") tpEnvInstallLogsSeq += 1;
+  if (typeof tpWfWebhookSeq !== "undefined") tpWfWebhookSeq += 1;
+  if (typeof tpEnvShellAbortCtrl !== "undefined" && tpEnvShellAbortCtrl) {
+    try { tpEnvShellAbortCtrl.abort(); } catch (_) {}
+    tpEnvShellAbortCtrl = null;
+  }
+  if (typeof tpEnvShellCurrent !== "undefined") tpEnvShellCurrent = null;
+  if (typeof tpSelectedTaskIds !== "undefined" && tpSelectedTaskIds && typeof tpSelectedTaskIds.clear === "function") {
+    tpSelectedTaskIds.clear();
+  }
+  if (typeof tpPageTabState !== "undefined" && tpPageTabState && typeof tpPageTabState.clear === "function") {
+    tpPageTabState.clear();
+  }
+  if (typeof tpProIdeState === "object" && tpProIdeState) {
+    tpProIdeState.mode = "project";
+    tpProIdeState.projectId = "";
+    tpProIdeState.workdir = "/";
+    tpProIdeState.versionSha = "";
+    tpProIdeState.envProfileId = "";
+    tpProIdeState.workerId = "";
+    if (tpProIdeState.files instanceof Map) tpProIdeState.files.clear();
+    if (tpProIdeState.readOnlyFiles instanceof Map) tpProIdeState.readOnlyFiles.clear();
+    if (tpProIdeState.basePaths instanceof Set) tpProIdeState.basePaths.clear();
+    if (tpProIdeState.dirtyPaths instanceof Set) tpProIdeState.dirtyPaths.clear();
+    if (tpProIdeState.deletedPaths instanceof Set) tpProIdeState.deletedPaths.clear();
+    tpProIdeState.activePath = "main.py";
+    tpProIdeState.dirty = false;
+    tpProIdeState.undoStack = [];
+    tpProIdeState.redoStack = [];
+  }
+  if ($("tp-pro-ide-workspace")) $("tp-pro-ide-workspace").hidden = true;
+  if ($("tp-projects-cards-panel")) $("tp-projects-cards-panel").hidden = false;
+  if ($("tp-pide-dirty-pill")) $("tp-pide-dirty-pill").hidden = true;
+  if ($("tp-pide-code-textarea")) $("tp-pide-code-textarea").value = "";
+  if ($("tp-pide-console-out")) $("tp-pide-console-out").textContent = "";
+  if (typeof document !== "undefined" && typeof document.querySelector === "function") {
+    const projPageEl = document.querySelector('.page[data-view="projects"]');
+    if (projPageEl && projPageEl.classList) projPageEl.classList.remove("sp-projects-ide-active");
+  }
+  if ($("app-shell") && $("app-shell").classList) $("app-shell").classList.remove("sp-ide-focus-mode");
+  if (typeof tpWfcState === "object" && tpWfcState) {
+    tpWfcState.workflowId = "";
+    tpWfcState.cronExpr = "";
+    tpWfcState.published = true;
+    tpWfcState.nodes = [];
+    tpWfcState.edges = [];
+    tpWfcState.selectedNodeId = "";
+    tpWfcState.draggingId = "";
+    tpWfcState.connectingFromId = "";
+    tpWfcState.zoom = 1.0;
+    tpWfcState.locked = false;
+  }
+  if (typeof setTpWfcFocusMode === "function") setTpWfcFocusMode(false);
+  else if ($("app-shell") && $("app-shell").classList) $("app-shell").classList.remove("sp-wfc-focus-mode");
+  if ($("tp-pro-wf-canvas-workspace")) $("tp-pro-wf-canvas-workspace").hidden = true;
+  if ($("tp-wf-run-topo-panel")) $("tp-wf-run-topo-panel").hidden = true;
+  if ($("tp-workflows-clean-list")) $("tp-workflows-clean-list").hidden = false;
+  if ($("sp-ai-drawer")) $("sp-ai-drawer").hidden = true;
+  if ($("tp-ai-messages-list")) $("tp-ai-messages-list").textContent = "";
+  if ($("sp-pyver-drawer")) $("sp-pyver-drawer").hidden = true;
+  if ($("sp-profile-drawer")) $("sp-profile-drawer").hidden = true;
+  if ($("tp-env-shell-modal")) $("tp-env-shell-modal").hidden = true;
+  if ($("tp-es-shell-out")) $("tp-es-shell-out").textContent = "";
+  if ($("tp-pip-modal")) $("tp-pip-modal").hidden = true;
+  if ($("tp-wf-webhook-modal")) $("tp-wf-webhook-modal").hidden = true;
+  currentActorId = "";
+  currentAllowedPaths = [];
 }
 
 async function ensurePageLoaded(pageName, opts = {}) {
@@ -4587,10 +4672,11 @@ async function loadMetrics(opts = {}) {
   if (wrk && !/^[A-Za-z0-9._-]{1,128}$/.test(wrk)) throw new Error("请输入合法 worker_id 筛选");
   const groupFilter = {project:proj, worker:wrk};
   const signature = JSON.stringify(groupFilter);
-  if (opts && opts.respectTtl && !opts.force && cache.metrics && metricsLastFilterSig === signature && (Date.now() - metricsLastLoadedAt) < 8000) {
+  if (opts && opts.respectTtl && !opts.force && cache.metrics && cache.metrics.telemetry_hydrating !== true && metricsLastFilterSig === signature && (Date.now() - metricsLastLoadedAt) < 8000) {
     if (IS_REAL_BROWSER && !cache.masterHostLive && role && typeof loadWorkers === "function") {
       loadWorkers().catch(() => null);
     }
+    scheduleMetricsLivePoll(Number((cache.metrics.summary && cache.metrics.summary.active_runs) ?? 0));
     return cache.metrics;
   }
   const seq = ++metricLoadSeq;
@@ -4644,18 +4730,21 @@ async function loadMetrics(opts = {}) {
   $("metric-bytes-note").textContent = "平均耗时 " + formatMetricDurationMs(sum.avg_duration_ms ?? 0) + " · 结构化 Run " + (tel.structured_runs ?? 0);
   $("metric-backlog").textContent = String(sum.leased_backlog_runs ?? 0);
   $("metric-backlog-note").textContent = (activeCnt > 0 ? "⚡ 当前活动 Run " : "当前活动 Run ") + activeCnt;
-  if ($("metrics-status")) {
-    if (body.telemetry_hydrating === true) {
-      const doneCnt = Number(body.telemetry_hydrated_count ?? 0);
-      const totCnt = Number(body.telemetry_total_count ?? sum.total_runs ?? 0);
+  if (body.telemetry_hydrating === true) {
+    const doneCnt = Number(body.telemetry_hydrated_count ?? 0);
+    const totCnt = Number(body.telemetry_total_count ?? sum.total_runs ?? 0);
+    if ($("metrics-status")) {
       setMetricsStatus("⚡ 正在后台补全历史遥测 (" + doneCnt + "/" + totCnt + ")…", "is-hydrating");
-      if (isMetricsOrDashboardViewActive()) {
-        metricsHydrateTimer = setTimeout(() => {
-          metricsHydrateTimer = null;
-          if (isMetricsOrDashboardViewActive()) loadMetrics({ silent: true, force: true, swallowError: true }).catch(() => null);
-        }, 1500);
-      }
-    } else if (activeCnt > 0) {
+    }
+    stopMetricsLivePoll();
+    if (isMetricsOrDashboardViewActive()) {
+      metricsHydrateTimer = setTimeout(() => {
+        metricsHydrateTimer = null;
+        if (isMetricsOrDashboardViewActive()) loadMetrics({ silent: true, force: true, swallowError: true }).catch(() => null);
+      }, 1500);
+    }
+  } else if ($("metrics-status")) {
+    if (activeCnt > 0) {
       const nowD = new Date(Date.now() + (serverOffsetSeconds || 0) * 1000);
       const hhmmss = pad2(nowD.getUTCHours()) + ":" + pad2(nowD.getUTCMinutes()) + ":" + pad2(nowD.getUTCSeconds());
       setMetricsStatus("已聚合 " + (sum.total_runs ?? 0) + " 条 Run 指标 · ⚡ 运行中自动刷新 (2.5s · " + hhmmss + ")", "sp-metrics-live-badge");
@@ -4705,7 +4794,9 @@ async function loadMetrics(opts = {}) {
   if (!IS_REAL_BROWSER || currentPage === "runs") renderRunsTableOnly();
   scheduleDashboardUpdate();
   if (!IS_REAL_BROWSER || currentPage === "runs") renderRunsTenWindowsAndSpiderDrilldown();
-  scheduleMetricsLivePoll(activeCnt);
+  if (body.telemetry_hydrating !== true) {
+    scheduleMetricsLivePoll(activeCnt);
+  }
   return body;
 }
 
@@ -5725,19 +5816,14 @@ function exportRunLogsNow() {
     $("detail-status").textContent = "已生成导出日志摘要 · Run " + runShort + " · 共 " + totalBytes
       + " 字符 (STDOUT/STDERR/EVENT)" + (downloaded ? " · 已触发 .log 文件下载" : "");
   };
-  if (IS_REAL_BROWSER && runId && typeof fetch === "function") {
+  if (IS_REAL_BROWSER && runId) {
     $("detail-status").textContent = "正在从主控下载 Run " + runShort + " 完整日志…";
-    const reqHeaders = bearer
-      ? { Authorization: "Bearer " + bearer }
-      : (tpSessionToken ? { "X-SpiderPro-Session": tpSessionToken } : {});
-    fetch("/api/v1/runs/" + segment(runId) + "/logs/download", {
-      method: "GET",
-      cache: "no-store",
-      credentials: "same-origin",
-      headers: reqHeaders,
-    }).then(async (resp) => {
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      const text = await resp.text();
+    request("/api/v1/runs/" + segment(runId) + "/logs/download").then((body) => {
+      if (!body || typeof body.log_text !== "string") {
+        exportBufferedFallback();
+        return;
+      }
+      const text = body.log_text;
       const downloaded = triggerBlobDownload(text, "run-" + String(runId).slice(0, 12) + "-full.log");
       $("detail-status").textContent = "已导出完整日志 · Run " + runShort + " · 共 " + text.length + " 字符" + (downloaded ? " · 已触发 .log 文件下载" : "");
     }).catch(() => {
@@ -5762,9 +5848,11 @@ async function publishEditedVersionNow() {
   const payload = { edits: [{ path: filePath, content_text: contentText }], note, auto_deploy: autoDeploy };
   if (baseSha) payload.base_archive_sha256 = baseSha;
   const published = await post("/api/v1/projects/" + segment(projectId) + "/versions/from-edits", payload);
-  const deployedCnt = Array.isArray(published.deployments)
-    ? published.deployments.length
-    : Number(published.deployed_count || 0);
+  const deployedCnt = typeof published.deployed_workers === "number"
+    ? published.deployed_workers
+    : (Array.isArray(published.deployments)
+      ? published.deployments.length
+      : Number(published.deployed_count || 0));
   const deploySuffix = autoDeploy && deployedCnt > 0 ? (" · 已自动分发至 " + deployedCnt + " 台在线节点") : "";
   $("edit-version-status").textContent = "已发布新不可变版本 " + published.project_version_id + " (" + published.file_count + " 文件)" + deploySuffix;
   showToast("已发布版本 " + short(published.archive_sha256 || published.project_version_id, 12) + deploySuffix);
@@ -6752,6 +6840,7 @@ function canAccessCommandPath(reqPath) {
   if (role === "admin" || tpRole === "admin") return true;
   if (!Array.isArray(currentAllowedPaths) || !currentAllowedPaths.length || currentAllowedPaths.includes("*")) return true;
   if (reqPath === "/metrics") return currentAllowedPaths.includes("/metrics") || currentAllowedPaths.includes("/");
+  if (reqPath === "/workflows") return currentAllowedPaths.includes("/workflows") || currentAllowedPaths.includes("/tasks");
   if (reqPath === "/python-versions") return currentAllowedPaths.includes("/python-versions") || currentAllowedPaths.includes("/environments");
   if (reqPath === "/alerts/bots") return currentAllowedPaths.includes("/alerts");
   if (reqPath === "/settings/env-var" || reqPath === "/settings/maintenance") return currentAllowedPaths.includes("/settings");
@@ -6792,6 +6881,7 @@ function runGlobalCommandSearch(rawQuery) {
       ["总览 · 集群概览", "/ dashboard overview 总览 仪表盘", "/", () => { tpActiveDashTab = "overview"; showPage("dashboard"); switchTpDashTab("overview"); }],
       ["总览 · 采集指标与性能", "/metrics perf 采集指标 性能 趋势", "/metrics", () => { tpActiveDashTab = "perf"; showPage("dashboard"); switchTpDashTab("perf"); }],
       ["任务管理", "/tasks runs 任务 调度 日志", "/tasks", () => showPage("runs")],
+      ["流程编排", "/workflows schedules dag 流程 编排 工作流", "/workflows", () => showPage("schedules")],
       ["项目管理", "/projects 项目 代码 版本", "/projects", () => showPage("projects")],
       ["分布式节点", "/distribution workers 节点 worker", "/distribution", () => showPage("workers")],
       ["环境管理", "/environments 环境 python node pip npm shell", "/environments", () => showPage("environments")],
@@ -7100,12 +7190,15 @@ let tpDayModalState = { dateKey: "", filter: "ALL", page: 1 };
 let tpHoveredHour = null;
 let tpUiLang = "zh";
 
-function switchTpDashTab(tabName) {
+function switchTpDashTab(tabName, opts = {}) {
   let resolved = tabName || "overview";
   if (IS_REAL_BROWSER && (resolved === "tasks" || resolved === "nodes" || resolved === "charts")) {
     resolved = resolved === "charts" ? "perf" : "overview";
   }
   tpActiveDashTab = resolved;
+  if (IS_REAL_BROWSER && currentPage === "dashboard" && !(opts && opts.skipHash) && typeof syncUrlHashForPage === "function") {
+    syncUrlHashForPage("dashboard");
+  }
   if (IS_REAL_BROWSER) scheduleDashOpsPoll(true);
   const tabIds = {
     overview: ["tp-tab-overview", "tp-pane-overview"],
@@ -8808,7 +8901,7 @@ function applyAllowedPathsGuard(allowedPaths, roleKind) {
       ? $("sp-gov-subnav").querySelectorAll(".sp-subnav-pill")
       : [];
     govPills.forEach((pillBtn) => {
-      const tgt = pillBtn.dataset && pillBtn.dataset.spGov;
+      const tgt = pillBtn.dataset && (pillBtn.dataset.spGov || pillBtn.dataset.spTarget || pillBtn.dataset.spSettings);
       if (tgt === "alerts") pillBtn.hidden = !isPathAllowed("/alerts");
       else if (tgt === "envvar" || tgt === "maintenance") pillBtn.hidden = !isPathAllowed("/settings");
       else if (tgt === "access") pillBtn.hidden = !(isPathAllowed("/users") || isPathAllowed("/audit"));
@@ -9188,14 +9281,10 @@ async function restoreDefaultAdminNow() {
     $("tp-login-status").textContent = "当前非托管桥接会话，请在右上角 ⚙ 输入管理员令牌";
     return;
   }
+  resetWorkspaceSessionState();
   const me = await request("/api/v1/me");
-  role = me.role;
-  tpRole = me.tp_role || "admin";
-  $("identity").textContent = formatDisplayActor(me) + " (" + tpRole + ")";
-  syncIdentityBadges(formatDisplayActor(me), tpRole);
-  applyAllowedPathsGuard(me.allowed_paths, tpRole);
-  updatePermissions();
   if ($("tp-login-modal")) $("tp-login-modal").hidden = true;
+  await hydrateSessionAndLoadWorkspace(me);
   showToast("已恢复默认系统管理员会话");
   await loadTaskPyroUsers().catch(() => null);
 }
@@ -9661,7 +9750,7 @@ function normalizeDateTimeLocalValue(raw) {
 
 function ensureSelectOptionExists(sel, val, labelText) {
   if (!sel || !val) return;
-  const exists = Array.from(sel.options || []).some((o) => o && o.value === val);
+  const exists = Array.from(sel.options || sel.children || []).some((o) => o && o.value === val);
   if (!exists) {
     const o = document.createElement("option");
     o.value = val;
@@ -9718,7 +9807,7 @@ function _populateTpCreateTaskDropdowns(isEdit, editTask) {
       wSel.appendChild(o);
     }
     if (isEdit && editTask) {
-      const wVal = (editTask.nodeStrategy && editTask.nodeStrategy !== "SPECIFIC")
+      const wVal = (editTask.nodeStrategy && editTask.nodeStrategy !== "SPECIFIC" && editTask.nodeStrategy !== "PINNED")
         ? editTask.nodeStrategy
         : (editTask.workerId || masterWid);
       ensureSelectOptionExists(wSel, wVal, wVal + " (已保存)");
@@ -9922,7 +10011,10 @@ if ($("tp-ct-submit")) {
       const backfillCommand = (Boolean(tpEditingTaskId) && !rawBackfill && prevBackfill) ? "__CLEAR__" : rawBackfill;
       const description = ($("tp-ct-desc") ? $("tp-ct-desc").value : "").trim();
       const schedKind = ($("tp-ct-sched-kind").value || "INTERVAL").trim();
-      const intervalVal = Number($("tp-ct-interval-val") ? $("tp-ct-interval-val").value : 30) || 30;
+      const intervalValRaw = Number($("tp-ct-interval-val") ? $("tp-ct-interval-val").value : 30);
+      const intervalVal = Number.isFinite(intervalValRaw) && intervalValRaw > 0
+        ? Math.max(1, Math.min(525600, Math.round(intervalValRaw)))
+        : 30;
       const intervalUnit = $("tp-ct-interval-unit") ? $("tp-ct-interval-unit").value : "分";
       const schedExpr = ($("tp-ct-sched-expr").value || "0 * * * *").trim();
       const firstStart = ($("tp-ct-first-start") ? $("tp-ct-first-start").value : "").trim();
@@ -9930,8 +10022,9 @@ if ($("tp-ct-submit")) {
       const timeoutSec = Number.isFinite(timeoutSecRaw) ? Math.max(10, Math.min(86400, Math.round(timeoutSecRaw))) : 900;
       const taskTags = ($("tp-ct-tags") ? $("tp-ct-tags").value : "").split(",").map((s) => s.trim()).filter(Boolean);
       const isStrat = ["AUTO", "ROUND_ROBIN", "LEAST_LOADED", "MASTER", "LINUX_POOL", "WINDOWS_POOL"].includes(workerId);
+      const maxConcRaw = Number($("tp-ct-concurrency-val") ? $("tp-ct-concurrency-val").value : 2);
       const maxConc = ($("tp-ct-concurrency-chk") && $("tp-ct-concurrency-chk").checked)
-        ? (Number($("tp-ct-concurrency-val") ? $("tp-ct-concurrency-val").value : 2) || 2)
+        ? (Number.isFinite(maxConcRaw) && maxConcRaw > 0 ? Math.max(1, Math.min(5, Math.round(maxConcRaw))) : 2)
         : 1;
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,55}$/.test(taskName)) throw new Error("请输入合法的任务名称（字母或数字开头）");
       if (!projId || !workerId || !runtimeId) throw new Error("请选择工作节点、项目与运行环境");
@@ -10324,6 +10417,11 @@ function renderTpEnvVarsTable() {
       showToast("已删除环境变量 " + ev.name);
       await loadTpEnvVars();
     }, true, "danger-button");
+    const canAdminEnvVars = isAdminOperator();
+    if (editEvBtn.dataset) editEvBtn.dataset.admin = "true";
+    if (delEvBtn.dataset) delEvBtn.dataset.admin = "true";
+    editEvBtn.disabled = !canAdminEnvVars;
+    delEvBtn.disabled = !canAdminEnvVars;
     opWrap.appendChild(editEvBtn);
     opWrap.appendChild(delEvBtn);
     const cells = [
@@ -10411,7 +10509,9 @@ const TP_PAGE_TO_HASH = {
 const TP_HASH_TO_PAGE = Object.fromEntries(Object.entries(TP_PAGE_TO_HASH).map(([k, v]) => [v, k]));
 
 function syncUrlHashForPage(pageName) {
-  const h = TP_PAGE_TO_HASH[pageName];
+  const h = (IS_REAL_BROWSER && pageName === "dashboard" && tpActiveDashTab === "perf")
+    ? "/metrics"
+    : TP_PAGE_TO_HASH[pageName];
   if (!h || typeof window === "undefined" || !window.history || typeof window.history.replaceState !== "function") return;
   try {
     window.history.replaceState(null, "", "#" + h);
@@ -10473,6 +10573,12 @@ function restorePageFromUrlHash() {
   if ((raw === "/settings/update" || raw === "/settings/maintenance") && $("sp-nav-sub-maint")) { $("sp-nav-sub-maint").click(); return; }
   const target = TP_HASH_TO_PAGE[raw];
   if (target) {
+    if (IS_REAL_BROWSER && target === "dashboard" && raw === "/") {
+      tpActiveDashTab = "overview";
+      showPage("dashboard");
+      if (typeof switchTpDashTab === "function") switchTpDashTab("overview");
+      return;
+    }
     showPage(target);
   }
 }
@@ -10677,7 +10783,7 @@ function applyTpLanguageLabels() {
   };
   if ($("sp-gov-subnav") && typeof $("sp-gov-subnav").querySelectorAll === "function") {
     $("sp-gov-subnav").querySelectorAll(".sp-subnav-pill").forEach((pillBtn) => {
-      const key = pillBtn.dataset && pillBtn.dataset.spGov;
+      const key = pillBtn.dataset && (pillBtn.dataset.spGov || pillBtn.dataset.spTarget || pillBtn.dataset.spSettings);
       if (key && govSubI18n[key]) pillBtn.textContent = isEn ? govSubI18n[key][1] : govSubI18n[key][0];
     });
   }
@@ -11058,24 +11164,33 @@ if ($("tp-pip-install-btn")) {
       if (btn.dataset) btn.dataset.busy = "true";
       btn.disabled = true;
     }
+    const reqProfile = tpPipCurrentProfile;
+    const reqEco = tpPkgEcosystem;
+    const reqSeq = ++tpPkgLoadSeq;
     try {
       clearError();
-      if ($("tp-pip-status")) $("tp-pip-status").textContent = "正在登记并同步 " + tpPkgEcosystem + " 依赖包…";
-      const ep = tpPkgEcosystem === "npm" ? "/npm-packages" : "/packages";
-      const res = await post("/api/v1/environments/runtimes/" + segment(tpPipCurrentProfile) + ep, { package_spec: spec });
-      if ($("tp-pip-spec-input")) $("tp-pip-spec-input").value = "";
-      tpPipPackagesCache = res.packages || [];
-      renderTpPipTable();
+      if ($("tp-pip-status")) $("tp-pip-status").textContent = "正在登记并同步 " + reqEco + " 依赖包…";
+      const ep = reqEco === "npm" ? "/npm-packages" : "/packages";
+      const res = await post("/api/v1/environments/runtimes/" + segment(reqProfile) + ep, { package_spec: spec });
       const syncNote = res.execution_mode === "local_realtime"
         ? " · 已在主控节点真实安装"
         : (res.execution_mode === "agent_realtime"
           ? " · 已在远端节点真实安装"
           : (res.sync_run_id ? (" · 已触发节点同步 Run " + short(res.sync_run_id, 10)) : " · 已写入环境账本"));
-      if ($("tp-pip-status")) $("tp-pip-status").textContent = "✅ 已安装依赖包 " + spec + syncNote;
+      if (reqSeq === tpPkgLoadSeq && reqProfile === tpPipCurrentProfile && reqEco === tpPkgEcosystem) {
+        if ($("tp-pip-spec-input")) $("tp-pip-spec-input").value = "";
+        tpPipPackagesCache = res.packages || [];
+        renderTpPipTable();
+        if ($("tp-pip-status")) $("tp-pip-status").textContent = "✅ 已安装依赖包 " + spec + syncNote;
+      }
       showToast("已安装依赖包 " + spec + syncNote);
       loadTpDistributedEnvs().catch(() => null);
     } catch (err) {
-      fail(err, $("tp-pip-status"));
+      if (reqSeq === tpPkgLoadSeq && reqProfile === tpPipCurrentProfile && reqEco === tpPkgEcosystem) {
+        fail(err, $("tp-pip-status"));
+      } else {
+        fail(err);
+      }
     } finally {
       if (btn) {
         if (btn.dataset) delete btn.dataset.busy;
@@ -12207,7 +12322,10 @@ function renderTpDistributionNodes() {
           }
         }, true, "secondary-button tp-dist-act-btn"));
       }
-      acts.appendChild(button("🗑 删除", () => deleteTpWorkerNodeNow(w.worker_id), true, "secondary-button tp-dist-act-btn tp-dist-del-btn"));
+      const delNodeBtn = button("🗑 删除", () => deleteTpWorkerNodeNow(w.worker_id), true, "secondary-button tp-dist-act-btn tp-dist-del-btn");
+      if (delNodeBtn.dataset) delNodeBtn.dataset.admin = "true";
+      delNodeBtn.disabled = !isAdminOperator();
+      acts.appendChild(delNodeBtn);
     }
     foot.appendChild(statLeft);
     foot.appendChild(acts);
@@ -13319,6 +13437,8 @@ let tpEnvShellCurrent = null;
 let tpEnvShellHistory = [];
 let tpEnvShellHistIdx = -1;
 let tpEnvShellAbortCtrl = null;
+let tpEnvShellRunSeq = 0;
+let tpEnvInstallLogsSeq = 0;
 
 function switchTpEnvShellTab(tabName) {
   for (const [tid, pid, key] of [
@@ -13335,6 +13455,8 @@ function switchTpEnvShellTab(tabName) {
 }
 
 async function openTpEnvShellModal(envObj, initialTab = "shell") {
+  tpEnvShellRunSeq += 1;
+  tpEnvInstallLogsSeq += 1;
   if (tpEnvShellAbortCtrl) {
     try { tpEnvShellAbortCtrl.abort(); } catch (_) {}
     tpEnvShellAbortCtrl = null;
@@ -13384,33 +13506,40 @@ async function runTpEnvShellCommandNow(overrideCmd) {
   const rawTimeout = Number($("tp-es-timeout-input") ? $("tp-es-timeout-input").value : 120);
   const timeoutSec = Math.max(5, Math.min(600, Number.isFinite(rawTimeout) ? Math.round(rawTimeout) : 120));
   const outBox = $("tp-es-shell-out");
+  const profileId = tpEnvShellCurrent.profile_id;
   if (tpEnvShellAbortCtrl) {
     try { tpEnvShellAbortCtrl.abort(); } catch (_) {}
   }
+  const runSeq = ++tpEnvShellRunSeq;
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
   tpEnvShellAbortCtrl = ctrl;
   if ($("tp-es-stop-btn")) $("tp-es-stop-btn").disabled = false;
   if ($("tp-es-run-btn")) $("tp-es-run-btn").disabled = true;
   try {
     const res = await post(
-      "/api/v1/environments/runtimes/" + segment(tpEnvShellCurrent.profile_id) + "/shell",
+      "/api/v1/environments/runtimes/" + segment(profileId) + "/shell",
       { command: cmd, workdir: workdirVal, timeout_sec: timeoutSec },
       ctrl ? { signal: ctrl.signal, timeoutMs: timeoutSec * 1000 + 10000 } : { timeoutMs: timeoutSec * 1000 + 10000 },
     );
+    if (tpEnvShellAbortCtrl !== ctrl || runSeq !== tpEnvShellRunSeq) return;
     if (outBox) {
       const prevTxt = outBox.textContent || "";
       outBox.textContent = prevTxt
-        + "(" + tpEnvShellCurrent.profile_id + ") $ " + res.command + "\n"
+        + "(" + profileId + ") $ " + res.command + "\n"
         + (res.output || "(无输出)") + "\n"
         + "命令结束，退出码: " + res.exit_code + "\n[exit " + res.exit_code + "]\n\n";
       outBox.scrollTop = outBox.scrollHeight;
     }
   } catch (err) {
-    if (outBox) outBox.textContent += "[ERROR] " + (err.message || String(err)) + "\n";
+    if (tpEnvShellAbortCtrl === ctrl && runSeq === tpEnvShellRunSeq) {
+      if (outBox) outBox.textContent += "[ERROR] " + (err.message || String(err)) + "\n";
+    }
   } finally {
-    if (tpEnvShellAbortCtrl === ctrl) tpEnvShellAbortCtrl = null;
-    if ($("tp-es-stop-btn")) $("tp-es-stop-btn").disabled = true;
-    if ($("tp-es-run-btn")) $("tp-es-run-btn").disabled = !operator();
+    if (tpEnvShellAbortCtrl === ctrl && runSeq === tpEnvShellRunSeq) {
+      tpEnvShellAbortCtrl = null;
+      if ($("tp-es-stop-btn")) $("tp-es-stop-btn").disabled = true;
+      if ($("tp-es-run-btn")) $("tp-es-run-btn").disabled = !operator();
+    }
   }
 }
 if ($("tp-es-clear-btn")) {
@@ -13446,12 +13575,16 @@ if ($("tp-es-cmd-input")) {
 async function loadTpEnvInstallLogsNow(profileId) {
   const box = $("tp-es-logs-out");
   if (!box) return;
+  const seq = ++tpEnvInstallLogsSeq;
   box.textContent = "正在读取环境构建与依赖变更日志…";
   const res = await request("/api/v1/environments/runtimes/" + segment(profileId) + "/install-logs").catch((e) => ({ log_text: e.message }));
+  if (seq !== tpEnvInstallLogsSeq || (tpEnvShellCurrent && tpEnvShellCurrent.profile_id !== profileId)) return;
   box.textContent = res.log_text || "暂无构建日志";
 }
 
 function closeTpEnvShellModal() {
+  tpEnvShellRunSeq += 1;
+  tpEnvInstallLogsSeq += 1;
   if (tpEnvShellAbortCtrl) {
     try { tpEnvShellAbortCtrl.abort(); } catch (_) {}
     tpEnvShellAbortCtrl = null;
@@ -13834,7 +13967,10 @@ if ($("tp-cp-submit")) {
           description: desc,
           tags,
           auto_pull_enabled: Boolean($("tp-cp-autopull") && $("tp-cp-autopull").checked),
-          pull_interval_minutes: Number($("tp-cp-interval") ? $("tp-cp-interval").value : 60) || 60,
+          pull_interval_minutes: (() => {
+            const raw = Number($("tp-cp-interval") ? $("tp-cp-interval").value : 60);
+            return Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.min(43200, Math.round(raw))) : 60;
+          })(),
           auth_username: ($("tp-cp-git-user") ? $("tp-cp-git-user").value : "").trim(),
           auth_secret: $("tp-cp-git-token") ? $("tp-cp-git-token").value : "",
           auto_deploy: Boolean($("tp-cp-autodeploy") && $("tp-cp-autodeploy").checked),
@@ -13939,14 +14075,18 @@ if ($("tp-apv-submit")) {
 /* --- 7: Workflow External HTTP Webhook Modal --- */
 let tpCurrentWebhookWfId = "";
 let tpCurrentRawHookToken = "";
+let tpWfWebhookSeq = 0;
 
 async function openTpWfWebhookModal(wf) {
-  tpCurrentWebhookWfId = wf.workflow_id;
+  const reqSeq = ++tpWfWebhookSeq;
+  const wfId = wf.workflow_id;
+  tpCurrentWebhookWfId = wfId;
   tpCurrentRawHookToken = "";
   if ($("tp-wh-title")) $("tp-wh-title").textContent = "🌐 外部触发 (HTTP Webhook) · " + wf.name;
   if ($("tp-wh-status")) $("tp-wh-status").textContent = "";
   if ($("tp-wh-test-btn")) $("tp-wh-test-btn").hidden = true;
-  const info = await request("/api/v1/workflows/" + segment(wf.workflow_id) + "/webhook").catch(() => ({ enabled: false }));
+  const info = await request("/api/v1/workflows/" + segment(wfId) + "/webhook").catch(() => ({ enabled: false }));
+  if (reqSeq !== tpWfWebhookSeq || tpCurrentWebhookWfId !== wfId) return;
   if ($("tp-wh-state-badge")) $("tp-wh-state-badge").textContent = info.enabled ? ("🟢 已开启 · 令牌 " + (info.token_preview || "")) : "⚪ 状态：未开启";
   if ($("tp-wh-meta-text")) $("tp-wh-meta-text").textContent = info.last_triggered_at ? ("最近外部触发: " + formatMasterTime(info.last_triggered_at)) : "生成令牌后即可通过 HTTP POST 触发流程";
   const curOrigin = (typeof window !== "undefined" && window.location && window.location.origin) ? window.location.origin : "";
@@ -13955,7 +14095,7 @@ async function openTpWfWebhookModal(wf) {
   if ($("tp-wf-webhook-modal")) $("tp-wf-webhook-modal").hidden = false;
 }
 
-if ($("tp-wh-close")) $("tp-wh-close").addEventListener("click", () => { if ($("tp-wf-webhook-modal")) $("tp-wf-webhook-modal").hidden = true; });
+if ($("tp-wh-close")) $("tp-wh-close").addEventListener("click", () => { tpWfWebhookSeq += 1; if ($("tp-wf-webhook-modal")) $("tp-wf-webhook-modal").hidden = true; });
 if ($("tp-wh-rotate-btn")) {
   $("tp-wh-rotate-btn").addEventListener("click", async () => {
     if (!tpCurrentWebhookWfId) return;
@@ -14227,7 +14367,7 @@ if ($("tp-log-clean-all-btn")) {
       fail(err);
     } finally {
       delete btn.dataset.busy;
-      btn.disabled = false;
+      btn.disabled = !operator();
     }
   });
 }
@@ -14288,12 +14428,21 @@ function renderTpNetdiskExplorer() {
     }
   }
   const prefixWithSlash = tpNetdiskPrefix ? (tpNetdiskPrefix + "/") : "";
+  const isTopLevelPrefix = Boolean(tpNetdiskPrefix && !tpNetdiskPrefix.includes("/"));
   const folders = new Map();
   const directFiles = [];
   for (const f of activeFiles) {
     const rel = String(f.relative_path || "").replace(/^\/+/, "");
-    if (prefixWithSlash && !rel.startsWith(prefixWithSlash)) continue;
-    const rest = prefixWithSlash ? rel.slice(prefixWithSlash.length) : rel;
+    let rest = rel;
+    if (prefixWithSlash) {
+      if (rel.startsWith(prefixWithSlash)) {
+        rest = rel.slice(prefixWithSlash.length);
+      } else if (isTopLevelPrefix && !rel.includes("/") && f.project_id === tpNetdiskPrefix) {
+        rest = rel;
+      } else {
+        continue;
+      }
+    }
     if (!rest) continue;
     if (rest.includes("/")) {
       const dirName = rest.split("/")[0];
@@ -14402,6 +14551,14 @@ if ($("tp-netdisk-dir-input")) {
 
 /* --- 10: AI Assistant (/chat) + AI Model Keys (/chat/settings) + IM Bots (/chat/bot) + SMTP Email --- */
 let tpAiSettingsCache = { providers: [], bots: [] };
+function ensureTpAiSettingsCache() {
+  if (!tpAiSettingsCache || typeof tpAiSettingsCache !== "object") {
+    tpAiSettingsCache = { providers: [], bots: [] };
+  }
+  if (!Array.isArray(tpAiSettingsCache.providers)) tpAiSettingsCache.providers = [];
+  if (!Array.isArray(tpAiSettingsCache.bots)) tpAiSettingsCache.bots = [];
+  return tpAiSettingsCache;
+}
 let tpActiveBotTab = "feishu";
 let tpBotWebhookBaseline = { platform: "", displayed: "", configured: false };
 let tpBotWebhookEdited = false;
@@ -14409,8 +14566,9 @@ let tpAiSendBusy = false;
 let tpAiCfgDirty = false;
 
 function _selectedTpAiProviderInfo() {
+  const aiCache = ensureTpAiSettingsCache();
   const prov = $("tp-ai-provider-select") ? $("tp-ai-provider-select").value : "deepseek";
-  const found = (tpAiSettingsCache.providers || []).find((p) => p.provider === prov);
+  const found = (aiCache.providers || []).find((p) => p.provider === prov);
   return found || { provider: prov, model_name: prov, configured: false };
 }
 
@@ -14436,9 +14594,10 @@ async function loadTpAiCenter() {
     request("/api/v1/ai/messages?session_id=default").catch(() => ({ messages: [] })),
     request("/api/v1/settings/email").catch(() => null),
   ]);
-  tpAiSettingsCache = cfg || { providers: [], bots: [] };
+  tpAiSettingsCache = (cfg && typeof cfg === "object") ? cfg : { providers: [], bots: [] };
+  const aiCache = ensureTpAiSettingsCache();
   if (smtpCfg && typeof smtpCfg === "object") {
-    tpAiSettingsCache.smtp = smtpCfg;
+    aiCache.smtp = smtpCfg;
   }
   renderTpAiModelStatus();
   renderTpAiMessages(msgRes.messages || []);
@@ -14560,9 +14719,10 @@ function renderTpAiProviderCards() {
     deepseek: "深度求索 DeepSeek",
     custom: "自定义模型 (OpenAI 兼容)",
   };
+  const aiCache = ensureTpAiSettingsCache();
   const activeProv = $("tp-aicfg-provider") ? $("tp-aicfg-provider").value : "deepseek";
-  const list = (tpAiSettingsCache.providers && tpAiSettingsCache.providers.length)
-    ? tpAiSettingsCache.providers
+  const list = (aiCache.providers && aiCache.providers.length)
+    ? aiCache.providers
     : [
       { provider: "deepseek", model_name: "deepseek-chat", base_url: "https://api.deepseek.com", configured: false },
       { provider: "custom", model_name: "", base_url: "", configured: false },
@@ -14611,9 +14771,10 @@ function syncTpAiProviderForm(opts) {
     renderTpAiProviderCards();
     return;
   }
+  const aiCache = ensureTpAiSettingsCache();
   const pv = $("tp-aicfg-provider") ? $("tp-aicfg-provider").value : "deepseek";
   if ($("tp-aicfg-key")) $("tp-aicfg-key").value = "";
-  const saved = (tpAiSettingsCache.providers || []).find((p) => p.provider === pv);
+  const saved = (aiCache.providers || []).find((p) => p.provider === pv);
   const defaults = {
     deepseek: ["deepseek-chat", "https://api.deepseek.com"],
     custom: ["", ""],
@@ -14676,7 +14837,7 @@ if ($("tp-aicfg-fetch-models-btn")) {
     } catch (err) {
       fail(err, $("tp-aicfg-status"));
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) btn.disabled = !isAdminOperator();
     }
   });
 }
@@ -14689,7 +14850,8 @@ if ($("tp-aicfg-save-btn")) {
   $("tp-aicfg-save-btn").addEventListener("click", async () => {
     const rawKey = $("tp-aicfg-key") ? $("tp-aicfg-key").value.trim() : "";
     const provider = $("tp-aicfg-provider").value;
-    const configured = (tpAiSettingsCache.providers || []).find((p) => p.provider === provider)?.configured;
+    const aiCache = ensureTpAiSettingsCache();
+    const configured = (aiCache.providers || []).find((p) => p.provider === provider)?.configured;
     if (!rawKey && !configured) {
       fail(new Error("尚未配置该服务商，请输入 API Key"), $("tp-aicfg-status"));
       return;
@@ -14702,7 +14864,7 @@ if ($("tp-aicfg-save-btn")) {
         api_key: rawKey,
         action: "UPSERT",
       });
-      Object.assign(tpAiSettingsCache, saved);
+      Object.assign(ensureTpAiSettingsCache(), saved);
       syncTpAiProviderForm();
       renderTpAiModelStatus();
       if ($("tp-aicfg-status")) $("tp-aicfg-status").textContent = "✅ 已保存并脱敏存储 API Key";
@@ -14723,7 +14885,7 @@ if ($("tp-aicfg-del-btn")) {
         api_key: "",
         action: "DELETE",
       });
-      Object.assign(tpAiSettingsCache, saved);
+      Object.assign(ensureTpAiSettingsCache(), saved);
       syncTpAiProviderForm();
       renderTpAiModelStatus();
       if ($("tp-aicfg-status")) $("tp-aicfg-status").textContent = "🗑 已删除该平台 API Key";
@@ -14747,6 +14909,7 @@ for (const [inputId, toggleId] of [["tp-smtp-pass", "tp-smtp-pass-clear"], ["tp-
 }
 
 function syncTpBotFormByTab() {
+  const aiCache = ensureTpAiSettingsCache();
   const botMeta = {
     feishu: ["tp-bot-tab-feishu", "sp-bot-badge-feishu", "飞书机器人配置"],
     dingtalk: ["tp-bot-tab-dingtalk", "sp-bot-badge-dingtalk", "钉钉加签机器人配置"],
@@ -14754,14 +14917,14 @@ function syncTpBotFormByTab() {
   };
   for (const [pf, [tabId, badgeId]] of Object.entries(botMeta)) {
     if ($(tabId)) $(tabId).classList.toggle("active", tpActiveBotTab === pf);
-    const rec = (tpAiSettingsCache.bots || []).find((b) => b.platform === pf) || {};
+    const rec = (aiCache.bots || []).find((b) => b.platform === pf) || {};
     const hasCfg = Boolean(rec.webhook_configured || rec.webhook_url || rec.app_id || rec.app_secret_masked);
     if ($(badgeId)) {
       $(badgeId).textContent = rec.enabled ? "● 已启用" : (hasCfg ? "○ 已配置 · 未启用" : "○ 未启用");
       $(badgeId).className = rec.enabled ? "sp-bot-on" : "sp-bot-off";
     }
   }
-  const smtpCfg = tpAiSettingsCache.smtp || {};
+  const smtpCfg = aiCache.smtp || {};
   const smtpConfigured = Boolean(smtpCfg.configured || (smtpCfg.smtp_host && smtpCfg.to_emails));
   if ($("tp-bot-tab-smtp")) $("tp-bot-tab-smtp").classList.toggle("active", tpActiveBotTab === "smtp");
   if ($("sp-bot-badge-smtp")) {
@@ -14785,7 +14948,7 @@ function syncTpBotFormByTab() {
   if ($("sp-bot-active-title") && botMeta[tpActiveBotTab]) {
     $("sp-bot-active-title").textContent = botMeta[tpActiveBotTab][2];
   }
-  const cur = (tpAiSettingsCache.bots || []).find((b) => b.platform === tpActiveBotTab) || {};
+  const cur = (aiCache.bots || []).find((b) => b.platform === tpActiveBotTab) || {};
   if ($("tp-bot-enabled")) $("tp-bot-enabled").checked = Boolean(cur.enabled);
   if ($("tp-bot-appid")) $("tp-bot-appid").value = cur.app_id || "";
   syncTpClearSecretToggle("tp-bot-secret", "tp-bot-secret-clear", Boolean(cur.app_secret_masked));
@@ -14806,7 +14969,10 @@ if ($("tp-smtp-save-btn")) {
       const saved = await post("/api/v1/settings/email", {
         enabled: Boolean($("tp-smtp-enabled") && $("tp-smtp-enabled").checked),
         smtp_host: ($("tp-smtp-host") ? $("tp-smtp-host").value : "").trim(),
-        smtp_port: Number($("tp-smtp-port") ? $("tp-smtp-port").value : 465) || 465,
+        smtp_port: (() => {
+          const raw = Number($("tp-smtp-port") ? $("tp-smtp-port").value : 465);
+          return Number.isFinite(raw) && raw >= 1 ? Math.max(1, Math.min(65535, Math.round(raw))) : 465;
+        })(),
         smtp_user: ($("tp-smtp-user") ? $("tp-smtp-user").value : "").trim(),
         smtp_password: $("tp-smtp-pass") ? $("tp-smtp-pass").value : "",
         clear_password: Boolean($("tp-smtp-pass-clear")?.checked),
@@ -14814,7 +14980,7 @@ if ($("tp-smtp-save-btn")) {
         to_emails: ($("tp-smtp-to") ? $("tp-smtp-to").value : "").trim(),
         use_tls: Boolean($("tp-smtp-tls") && $("tp-smtp-tls").checked),
       });
-      tpAiSettingsCache.smtp = saved;
+      ensureTpAiSettingsCache().smtp = saved;
       syncTpBotFormByTab();
       if ($("tp-smtp-status")) $("tp-smtp-status").textContent = "✅ 已保存 SMTP 邮件告警配置";
       showToast("已保存 SMTP 邮件告警配置");
@@ -14832,7 +14998,10 @@ if ($("tp-smtp-test-btn")) {
     try {
       const res = await post("/api/v1/settings/email/test", {
         smtp_host: ($("tp-smtp-host") ? $("tp-smtp-host").value : "").trim(),
-        smtp_port: Number($("tp-smtp-port") ? $("tp-smtp-port").value : 465) || 465,
+        smtp_port: (() => {
+          const raw = Number($("tp-smtp-port") ? $("tp-smtp-port").value : 465);
+          return Number.isFinite(raw) && raw >= 1 ? Math.max(1, Math.min(65535, Math.round(raw))) : 465;
+        })(),
         smtp_user: ($("tp-smtp-user") ? $("tp-smtp-user").value : "").trim(),
         smtp_password: $("tp-smtp-pass") ? $("tp-smtp-pass").value : "",
         clear_password: Boolean($("tp-smtp-pass-clear")?.checked),
@@ -14849,7 +15018,7 @@ if ($("tp-smtp-test-btn")) {
     } catch (err) {
       fail(err, $("tp-smtp-status"));
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) btn.disabled = !operator();
     }
   });
 }
@@ -14878,12 +15047,13 @@ if ($("tp-bot-save-btn")) {
         webhook_url: tpWebhookUpdateFor(platform),
         model_provider: $("tp-bot-model") ? $("tp-bot-model").value : "deepseek",
       });
-      Object.assign(tpAiSettingsCache, saved);
+      Object.assign(ensureTpAiSettingsCache(), saved);
       if (tpActiveBotTab === platform) {
         syncTpBotFormByTab();
         if ($("tp-bot-status")) $("tp-bot-status").textContent = "✅ 已保存 " + platform + " 群机器人配置";
       }
       showToast("已保存群聊机器人配置");
+      if (typeof loadTpCleanAlertsCenter === "function") loadTpCleanAlertsCenter().catch(() => null);
     } catch (err) {
       fail(err, $("tp-bot-status"));
     }
@@ -15223,6 +15393,7 @@ function switchSpAlertsSubTab(which, botChannel, opts) {
   if ($("tp-ai-bots-panel")) $("tp-ai-bots-panel").hidden = false;
   if (role && !(opts && opts.skipLoad)) {
     if (isBots) {
+      ensureTpAiSettingsCache();
       if (typeof loadTpAiCenter === "function") loadTpAiCenter().catch(() => null);
       if (botChannel && $("tp-bot-tab-" + botChannel)) $("tp-bot-tab-" + botChannel).click();
     } else if (typeof loadTpCleanAlertsCenter === "function") {
@@ -15642,7 +15813,7 @@ function applyTaskPyroCleanMinimalistMode() {
   for (const el of hideElements) {
     if (el) el.hidden = true;
   }
-  switchTpDashTab("overview");
+  switchTpDashTab("overview", { skipHash: true });
   showTpAiSubPane("chat");
   showTpSettingsSubPane("envvar", { skipLoad: true });
   switchSpAlertsSubTab("rules", null, { skipLoad: true });
@@ -16850,14 +17021,19 @@ if ($("tp-pvm-default")) {
   $("tp-pvm-default").addEventListener("click", async () => {
     if ($("tp-pyver-row-menu")) $("tp-pyver-row-menu").hidden = true;
     if (!tpPyVerPopoverTarget) return;
-    await post("/api/v1/spiderpro/entities", {
-      entity_type: "pyver",
-      entity_id: tpPyVerPopoverTarget.worker_id + ":" + tpPyVerPopoverTarget.version,
-      action: "SET_DEFAULT",
-      payload: {},
-    });
-    showToast("已将 Python " + tpPyVerPopoverTarget.version + " 设为默认版本");
-    await reloadTpManagedPyVersions();
+    try {
+      clearError();
+      await post("/api/v1/spiderpro/entities", {
+        entity_type: "pyver",
+        entity_id: tpPyVerPopoverTarget.worker_id + ":" + tpPyVerPopoverTarget.version,
+        action: "SET_DEFAULT",
+        payload: {},
+      });
+      showToast("已将 Python " + tpPyVerPopoverTarget.version + " 设为默认版本");
+      await reloadTpManagedPyVersions();
+    } catch (err) {
+      fail(err);
+    }
   });
 }
 if ($("tp-pvm-delete")) {
@@ -16930,7 +17106,12 @@ for (const cid of ["tp-wfs-close", "tp-wfs-cancel"]) {
 }
 if ($("tp-wfs-save")) {
   $("tp-wfs-save").addEventListener("click", async () => {
-    if (!tpCurrentSchedWf) return;
+    const btn = $("tp-wfs-save");
+    if (!tpCurrentSchedWf || (btn && btn.dataset && btn.dataset.busy)) return;
+    if (btn) {
+      if (btn.dataset) btn.dataset.busy = "true";
+      btn.disabled = true;
+    }
     try {
       const cron = ($("tp-wfs-cron") ? $("tp-wfs-cron").value : "").trim();
       await post("/api/v1/spiderpro/entities", {
@@ -16941,7 +17122,7 @@ if ($("tp-wfs-save")) {
           name: tpCurrentSchedWf.name,
           description: tpCurrentSchedWf.description || "",
           cron_expr: cron,
-          version_tag: "v2",
+          version_tag: tpCurrentSchedWf.version_tag || "v1",
         },
       });
       if ($("tp-wf-sched-modal")) $("tp-wf-sched-modal").hidden = true;
@@ -16949,6 +17130,11 @@ if ($("tp-wfs-save")) {
       await loadWorkflows();
     } catch (err) {
       fail(err, $("tp-wfs-status"));
+    } finally {
+      if (btn) {
+        if (btn.dataset) delete btn.dataset.busy;
+        btn.disabled = !operator();
+      }
     }
   });
 }
@@ -17862,14 +18048,19 @@ if ($("tp-pide-clear-out-btn")) {
 if ($("tp-pide-to-task-btn")) {
   $("tp-pide-to-task-btn").addEventListener("click", async () => {
     if (!commitActiveIdeBufferAndRename()) return;
-    if (IS_REAL_BROWSER && tpProIdeState.dirty && tpProIdeState.mode === "project" && tpProIdeState.projectId) {
+    const hasUnsaved = Boolean(
+      tpProIdeState.dirty
+      || (tpProIdeState.dirtyPaths instanceof Set && tpProIdeState.dirtyPaths.size > 0)
+      || (tpProIdeState.deletedPaths instanceof Set && tpProIdeState.deletedPaths.size > 0)
+    );
+    if (IS_REAL_BROWSER && hasUnsaved && tpProIdeState.mode === "project" && tpProIdeState.projectId) {
       if (!(await spConfirm("当前修改尚未点击「保存并发布版本」，新建任务将运行旧版本代码。是否仍直接创建任务？", { title: "存在未发布的代码修改", confirmText: "继续创建任务" }))) return;
     }
     const pid = tpProIdeState.projectId;
     const cmd = ($("tp-pide-cmd") ? $("tp-pide-cmd").value : "python main.py").trim();
     const wid = ($("tp-pide-worker") ? $("tp-pide-worker").value : "") || getDefaultWorkerId();
     const eid = $("tp-pide-env") ? $("tp-pide-env").value : "";
-    showPage("runs");
+    showPage("runs", { forceLeaveIde: true });
     openTpCreateTaskModal(null);
     if (pid && $("tp-ct-project")) $("tp-ct-project").value = pid;
     if ($("tp-ct-worker")) { $("tp-ct-worker").value = wid; syncTpCreateTaskRuntimes(); }
@@ -17977,6 +18168,8 @@ if ($("tp-tasks-batch-delete")) {
  * ======================================================================== */
 let tpWfcState = {
   workflowId: "",
+  cronExpr: "",
+  published: true,
   nodes: [],
   edges: [],
   selectedNodeId: "",
@@ -18143,6 +18336,8 @@ function openTpProWorkflowCanvas(wf = null) {
   applyTpWfcZoom();
   if (wf) {
     tpWfcState.workflowId = wf.workflow_id;
+    tpWfcState.cronExpr = wf.cron_expr || "";
+    tpWfcState.published = wf.published !== false;
     if ($("tp-wfc-id")) $("tp-wfc-id").value = wf.workflow_id;
     if ($("tp-wfc-name")) $("tp-wfc-name").value = wf.name || wf.workflow_id;
     if ($("tp-wfc-head-title")) $("tp-wfc-head-title").textContent = wf.name || wf.workflow_id;
@@ -18169,6 +18364,8 @@ function openTpProWorkflowCanvas(wf = null) {
     }
   } else {
     tpWfcState.workflowId = "";
+    tpWfcState.cronExpr = "";
+    tpWfcState.published = true;
     if ($("tp-wfc-id")) $("tp-wfc-id").value = "";
     if ($("tp-wfc-name")) $("tp-wfc-name").value = "";
     if ($("tp-wfc-head-title")) $("tp-wfc-head-title").textContent = "未命名流程";
@@ -18469,7 +18666,11 @@ function renderTpWfcInspector() {
       o.textContent = formatWorkerDisplayLabel(w.worker_id);
       wSel.appendChild(o);
     }
-    wSel.value = nd.worker_id || getDefaultWorkerId();
+    const targetWorker = nd.worker_id || getDefaultWorkerId();
+    if (targetWorker) {
+      ensureSelectOptionExists(wSel, targetWorker, targetWorker + " (已保存)");
+      wSel.value = targetWorker;
+    }
   }
   const pSel = $("tp-wfci-project");
   if (pSel) {
@@ -18478,6 +18679,9 @@ function renderTpWfcInspector() {
     for (const p of getMergedProjectsList()) {
       const o = document.createElement("option"); o.value = p.project_id; o.textContent = p.project_id; pSel.appendChild(o);
     }
+    if (nd.project_id) {
+      ensureSelectOptionExists(pSel, nd.project_id, nd.project_id + " (已保存)");
+    }
     pSel.value = nd.project_id || "";
   }
   const syncWfcInspectorEnvOpts = (workerId) => {
@@ -18485,6 +18689,20 @@ function renderTpWfcInspector() {
     if (!eSel) return;
     eSel.textContent = "";
     const allRts = getMergedRuntimesList().filter((r) => r && r.enabled !== false);
+    if (!allRts.length) {
+      if (nd.env_id) {
+        ensureSelectOptionExists(eSel, nd.env_id, nd.env_id + " (加载中…)");
+        eSel.value = nd.env_id;
+      } else {
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.disabled = true;
+        ph.selected = true;
+        ph.textContent = workerId ? ("正在加载节点 " + workerId + " 环境…") : "正在加载可用环境…";
+        eSel.appendChild(ph);
+      }
+      return;
+    }
     const matched = workerId ? allRts.filter((r) => r.worker_id === workerId) : allRts;
     if (!matched.length) {
       const ph = document.createElement("option");
@@ -18506,7 +18724,9 @@ function renderTpWfcInspector() {
       eSel.value = nd.env_id;
     }
   };
-  syncWfcInspectorEnvOpts(wSel ? wSel.value : (nd.worker_id || getDefaultWorkerId()));
+  if (ntype === "script") {
+    syncWfcInspectorEnvOpts(wSel ? wSel.value : (nd.worker_id || getDefaultWorkerId()));
+  }
   if ($("tp-wfci-launch")) $("tp-wfci-launch").value = nd.launch_mode || "FUNCTION_WRAP";
   if ($("tp-wfci-func-wrap")) $("tp-wfci-func-wrap").hidden = (nd.launch_mode === "DIRECT_CMD");
   if ($("tp-wfci-func")) $("tp-wfci-func").value = nd.entry_func || "main";
@@ -18817,7 +19037,8 @@ async function saveTpProWorkflowCanvasNow() {
     name: nameVal,
     description: ($("tp-wfc-desc") ? $("tp-wfc-desc").value : "").trim(),
     exec_mode: $("tp-wfc-mode") ? $("tp-wfc-mode").value : "SEQ",
-    published: true,
+    cron_expr: tpWfcState.cronExpr || "",
+    published: tpWfcState.published !== false,
     canvas_nodes: tpWfcState.nodes,
     canvas_edges: tpWfcState.edges,
   });
@@ -19223,7 +19444,7 @@ function renderTpCleanAlertsCenter(ov) {
   const smtpOv = ov.smtp || {};
   const smtpConfiguredOv = Boolean(smtpOv.configured || (smtpOv.smtp_host && smtpOv.to_emails));
   if (smtpOv && typeof smtpOv === "object") {
-    tpAiSettingsCache.smtp = smtpOv;
+    ensureTpAiSettingsCache().smtp = smtpOv;
   }
   const allChannels = [...(ov.channels || [])];
   if (!allChannels.some((c) => String(c.name || "").toUpperCase().includes("SMTP") || String(c.name || "").includes("邮件"))) {
@@ -19349,7 +19570,10 @@ if ($("tp-alt-save-policy-btn")) {
         notify_on_rule_firing: Boolean(!$("tp-alt-on-rule") || $("tp-alt-on-rule").checked),
         suppress_high_health_failures: Boolean(!$("tp-alt-suppress-high-health") || $("tp-alt-suppress-high-health").checked),
         failure_health_threshold_pct: Number($("tp-alt-health-thresh")?.value.trim() || "95"),
-        rule_cooldown_minutes: Number($("tp-alt-rule-cooldown") ? $("tp-alt-rule-cooldown").value : 30) || 30,
+        rule_cooldown_minutes: (() => {
+          const raw = Number($("tp-alt-rule-cooldown") ? $("tp-alt-rule-cooldown").value : 30);
+          return Number.isFinite(raw) && raw >= 1 ? Math.max(1, Math.min(1440, Math.round(raw))) : 30;
+        })(),
       });
       await post("/api/v1/workers/schedule-check", {
         enabled: Boolean($("tp-alt-nodechk-enable") && $("tp-alt-nodechk-enable").checked),

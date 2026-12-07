@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -75,5 +76,71 @@ func TestPruneAttemptWorkspacesPreservesCheckpointsActiveAndRecent(t *testing.T)
 		if _, err := os.Stat(mustBeGone); !os.IsNotExist(err) {
 			t.Fatalf("expected attempt dir to be pruned: %s (err=%v)", mustBeGone, err)
 		}
+	}
+}
+
+func TestPruneAttemptWorkspacesProtectsAllConcurrentActiveAttempts(t *testing.T) {
+	base := journalTemp(t)
+	runRoot := filepath.Join(base, "runs")
+	if err := os.Mkdir(runRoot, 0700); err != nil {
+		t.Fatalf("mkdir runRoot: %v", err)
+	}
+	secureManagedFixture(t, runRoot)
+
+	mkAttempt := func(id string, age time.Duration) string {
+		dir := filepath.Join(runRoot, "attempt-"+id)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatalf("mkdir %s: %v", id, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "main.py"), []byte("print('ok')\n"), 0600); err != nil {
+			t.Fatalf("write %s: %v", id, err)
+		}
+		mt := time.Now().Add(-age)
+		if err := os.Chtimes(dir, mt, mt); err != nil {
+			t.Fatalf("chtimes %s: %v", id, err)
+		}
+		return dir
+	}
+
+	// Two long-running attempts that are older than both graceAge (10m) and all
+	// 65 completed short tasks (one even older than maxAge=7d).
+	longActive1 := "11111111-1111-4111-8111-000000000001"
+	longActive2 := "11111111-1111-4111-8111-000000000002"
+	incomingID := "11111111-1111-4111-8111-000000000099"
+	longDir1 := mkAttempt(longActive1, 12*time.Hour)
+	longDir2 := mkAttempt(longActive2, 10*24*time.Hour)
+
+	for i := 1; i <= 65; i++ {
+		id := fmt.Sprintf("22222222-2222-4222-8222-%012x", i)
+		mkAttempt(id, time.Duration(20+i)*time.Minute)
+	}
+
+	release1 := registerActiveAttempt(longActive1)
+	defer release1()
+	release2 := registerActiveAttempt(longActive2)
+	defer release2()
+
+	removed, _ := PruneAttemptWorkspaces(runRoot, incomingID, defaultAttemptMaxAge, defaultAttemptMaxKeep, defaultAttemptGraceAge)
+	if removed != 5 {
+		t.Fatalf("expected 5 excess completed attempts pruned (65 - 60), got %d", removed)
+	}
+	for _, mustExist := range []string{longDir1, longDir2} {
+		if _, err := os.Stat(mustExist); err != nil {
+			t.Fatalf("active concurrent attempt workspace was deleted mid-run: %s (%v)", mustExist, err)
+		}
+	}
+
+	// Once longActive2 finishes and releases its pin, its expired workspace can be pruned
+	// while longActive1 remains protected.
+	release2()
+	removed2, _ := PruneAttemptWorkspaces(runRoot, incomingID, defaultAttemptMaxAge, defaultAttemptMaxKeep, defaultAttemptGraceAge)
+	if removed2 != 1 {
+		t.Fatalf("expected released expired attempt to be pruned, got %d", removed2)
+	}
+	if _, err := os.Stat(longDir2); !os.IsNotExist(err) {
+		t.Fatalf("released expired attempt still exists: %s (err=%v)", longDir2, err)
+	}
+	if _, err := os.Stat(longDir1); err != nil {
+		t.Fatalf("still-active attempt workspace was deleted: %s (%v)", longDir1, err)
 	}
 }

@@ -50,6 +50,7 @@ type Client interface {
 	XReadGroup(context.Context, string, string, string, int, time.Duration) ([]StreamEntry, error)
 	XAutoClaim(context.Context, string, string, string, time.Duration, string, int) (string, []StreamEntry, error)
 	XAck(context.Context, string, string, ...string) (int64, error)
+	XDel(context.Context, string, ...string) (int64, error)
 }
 
 // GoRedisClient adapts a caller-owned go-redis client. The caller owns
@@ -158,6 +159,22 @@ func (c *GoRedisClient) XAck(ctx context.Context, stream, group string, ids ...s
 	n, err := c.client.XAck(ctx, stream, group, ids...).Result()
 	if err != nil {
 		return 0, fail("REDIS_XACK_FAILED")
+	}
+	return n, nil
+}
+
+func (c *GoRedisClient) XDel(ctx context.Context, stream string, ids ...string) (int64, error) {
+	if stream == "" || len(ids) == 0 {
+		return 0, fail("REDIS_XDEL_ARGUMENT_INVALID")
+	}
+	for _, id := range ids {
+		if id == "" {
+			return 0, fail("REDIS_XDEL_ARGUMENT_INVALID")
+		}
+	}
+	n, err := c.client.XDel(ctx, stream, ids...).Result()
+	if err != nil {
+		return 0, fail("REDIS_XDEL_FAILED")
 	}
 	return n, nil
 }

@@ -17,9 +17,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -771,6 +773,12 @@ def _provision_builtin_local_worker(
         for sub in ("bin", "etc", "tls", "state", "projects", "runs", "envs", "data", "data/staging", "logs", "sdk"):
             _ensure_private_dir(wdir / sub)
 
+    # Always refresh bundled helper scripts on container startup/upgrade while
+    # preserving persistent credentials/configs (.env, tls/*, etc/worker.json).
+    refreshed = _refresh_local_worker_runtime_files(wdir, app_root=APP_ROOT, local_worker_id=local_worker_id)
+    if any(refreshed.values()):
+        _log(f"Refreshed built-in local worker scripts: {', '.join(k for k, v in refreshed.items() if v)}")
+
     if os.name == "posix" and key_path.is_file():
         os.chmod(key_path, 0o600)
     if pki["ca_crt"].is_file():
@@ -836,6 +844,225 @@ _LOCAL_WORKER_ENV_ALLOWLIST = (
     "PIP_INDEX_URL",
     "NPM_CONFIG_REGISTRY",
 )
+
+
+def _parse_dotenv_file(env_path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                values[k] = v
+    except OSError:
+        pass
+    return values
+
+
+def _extract_local_worker_cert_sha256(wdir: Path) -> str:
+    daemon_path = wdir / "worker_daemon.py"
+    if daemon_path.is_file():
+        try:
+            m = re.search(
+                r"^CERT_SHA256\s*=\s*['\"]([0-9a-fA-F]{64})['\"]",
+                daemon_path.read_text(encoding="utf-8", errors="replace"),
+                re.M,
+            )
+            if m:
+                return m.group(1).lower()
+        except OSError:
+            pass
+    cert_path = wdir / "tls" / "worker.pem"
+    if cert_path.is_file():
+        try:
+            der = ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="utf-8"))
+            return hashlib.sha256(der).hexdigest()
+        except Exception:
+            pass
+    return "0" * 64
+
+
+def _refresh_local_worker_runtime_files(
+    wdir: Path,
+    *,
+    app_root: Path | None = None,
+    local_worker_id: str = "master-local",
+) -> dict[str, bool]:
+    """Refresh sp_discover.py, sdk/spiderpro_telemetry.py, and worker_daemon.py in wdir.
+
+    Strictly preserves persistent secrets and configuration (.env, tls/*, etc/worker.json).
+    """
+    root = (app_root or APP_ROOT).resolve()
+    if not (root / "src").is_dir():
+        fallback_root = Path(__file__).resolve().parents[2]
+        if (fallback_root / "src").is_dir():
+            root = fallback_root
+    src_str = str(root / "src")
+    if (root / "src").is_dir() and src_str not in sys.path:
+        sys.path.insert(0, src_str)
+
+    updated = {
+        "sp_discover.py": False,
+        "sdk/spiderpro_telemetry.py": False,
+        "worker_daemon.py": False,
+    }
+
+    mgmt_service = None
+    try:
+        from crawler_management import service as mgmt_service  # type: ignore[no-redef]
+    except Exception:
+        mgmt_service = None
+
+    # 1. sp_discover.py
+    discover_text: str | None = None
+    if mgmt_service is not None and getattr(mgmt_service, "_NODE_ENV_DISCOVERY_SCRIPT", None):
+        discover_text = str(mgmt_service._NODE_ENV_DISCOVERY_SCRIPT)
+    else:
+        cand = root / "deploy" / "docker-worker" / "sp_discover.py"
+        if cand.is_file():
+            discover_text = cand.read_text(encoding="utf-8")
+    if discover_text is not None:
+        _write_private_file(wdir / "sp_discover.py", discover_text, mode=0o700)
+        updated["sp_discover.py"] = True
+
+    # 2. sdk/spiderpro_telemetry.py
+    sdk_src = root / "sdk" / "spiderpro_telemetry.py"
+    if sdk_src.is_file():
+        _write_private_file(
+            wdir / "sdk" / "spiderpro_telemetry.py",
+            sdk_src.read_text(encoding="utf-8"),
+            mode=0o644,
+        )
+        updated["sdk/spiderpro_telemetry.py"] = True
+
+    # 3. worker_daemon.py (rendered from current Master code while retaining existing .env & cert binding)
+    if mgmt_service is not None and hasattr(mgmt_service, "ManagementService"):
+        env_map = _parse_dotenv_file(wdir / ".env")
+        worker_id = env_map.get("WORKER_ID") or local_worker_id
+        onboarding_id = env_map.get("ONBOARDING_ID") or "00000000-0000-4000-8000-000000000001"
+        master_url = env_map.get("MASTER_URL") or f"https://127.0.0.1:{INTERNAL_UI_PORT}"
+        pypi_url = env_map.get("PIP_INDEX_URL") or "https://pypi.tuna.tsinghua.edu.cn/simple/"
+        npm_url = env_map.get("NPM_CONFIG_REGISTRY") or "https://registry.npmmirror.com"
+        cert_sha = _extract_local_worker_cert_sha256(wdir)
+        daemon_src = mgmt_service.ManagementService._render_portable_worker_daemon(
+            worker_id, onboarding_id, cert_sha, "", master_url, pypi_url, npm_url
+        )
+        _write_private_file(wdir / "worker_daemon.py", daemon_src, mode=0o700)
+        updated["worker_daemon.py"] = True
+
+    return updated
+
+
+class LocalWorkerSupervisor:
+    """Non-fatal supervisor for built-in local worker processes with exponential backoff."""
+
+    def __init__(
+        self,
+        *,
+        backoff_initial_sec: float = 2.0,
+        backoff_max_sec: float = 60.0,
+        healthy_reset_sec: float = 60.0,
+        popen_fn: Any = subprocess.Popen,
+        clock_fn: Any = time.monotonic,
+    ) -> None:
+        self._backoff_initial = max(0.05, float(backoff_initial_sec))
+        self._backoff_max = max(self._backoff_initial, float(backoff_max_sec))
+        self._healthy_reset = max(0.0, float(healthy_reset_sec))
+        self._popen = popen_fn
+        self._clock = clock_fn
+        self._entries: list[dict[str, Any]] = []
+
+    def add(self, name: str, cmd: list[str], *, cwd: str | None = None, env: dict[str, str] | None = None) -> None:
+        self._entries.append({
+            "name": name,
+            "cmd": list(cmd),
+            "cwd": cwd,
+            "env": dict(env) if env is not None else None,
+            "proc": None,
+            "started_at": 0.0,
+            "restart_at": 0.0,
+            "backoff": self._backoff_initial,
+            "restarts": 0,
+        })
+
+    def _spawn(self, entry: dict[str, Any], now: float) -> None:
+        kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL}
+        if entry["cwd"] is not None:
+            kwargs["cwd"] = entry["cwd"]
+        if entry["env"] is not None:
+            kwargs["env"] = entry["env"]
+        try:
+            entry["proc"] = self._popen(entry["cmd"], **kwargs)
+            entry["started_at"] = now
+            entry["restart_at"] = 0.0
+        except Exception as exc:
+            delay = entry["backoff"]
+            entry["proc"] = None
+            entry["restart_at"] = now + delay
+            entry["backoff"] = min(self._backoff_max, delay * 2.0)
+            _log(f"WARN: failed to start '{entry['name']}' ({exc}); retrying in {delay:.1f}s")
+
+    def start_all(self) -> None:
+        now = self._clock()
+        for entry in self._entries:
+            if entry["proc"] is None:
+                _log(f"Starting {entry['name']} (non-fatal supervised)...")
+                self._spawn(entry, now)
+
+    def poll_and_restart(self) -> list[str]:
+        now = self._clock()
+        restarted: list[str] = []
+        for entry in self._entries:
+            proc = entry["proc"]
+            if proc is not None:
+                rc = proc.poll()
+                if rc is None:
+                    continue
+                if (now - entry["started_at"]) >= self._healthy_reset:
+                    entry["backoff"] = self._backoff_initial
+                delay = entry["backoff"]
+                entry["proc"] = None
+                entry["restart_at"] = now + delay
+                entry["backoff"] = min(self._backoff_max, delay * 2.0)
+                _log(
+                    f"WARN: built-in local worker '{entry['name']}' exited with code {rc}; "
+                    f"restarting in {delay:.1f}s (Master services unaffected)"
+                )
+                continue
+            if entry["restart_at"] > 0.0 and now >= entry["restart_at"]:
+                entry["restarts"] += 1
+                _log(f"Restarting built-in local worker '{entry['name']}' (attempt #{entry['restarts']})...")
+                self._spawn(entry, now)
+                if entry["proc"] is not None:
+                    restarted.append(entry["name"])
+        return restarted
+
+    def stop_all(self, timeout_sec: float = 10.0) -> None:
+        running = [e for e in self._entries if e["proc"] is not None and e["proc"].poll() is None]
+        for entry in reversed(running):
+            try:
+                entry["proc"].terminate()
+            except OSError:
+                pass
+        deadline = time.monotonic() + max(0.2, float(timeout_sec))
+        for entry in reversed(running):
+            remaining = max(0.2, deadline - time.monotonic())
+            try:
+                entry["proc"].wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                try:
+                    entry["proc"].kill()
+                except OSError:
+                    pass
+        for entry in self._entries:
+            entry["proc"] = None
+            entry["restart_at"] = 0.0
 
 
 def _build_local_worker_env(
@@ -946,6 +1173,7 @@ def main() -> int:
             child_env.setdefault("SPIDERPRO_MASTER_HOST", first_host)
 
     procs: list[tuple[str, subprocess.Popen[Any]]] = []
+    local_worker_sup = LocalWorkerSupervisor()
     shutting_down = False
 
     def _shutdown(signum: int = 0, _frame: Any = None) -> None:
@@ -954,6 +1182,7 @@ def main() -> int:
             return
         shutting_down = True
         _log(f"Stopping SpiderPro Master services (signal={signum})...")
+        local_worker_sup.stop_all(timeout_sec=10.0)
         for name, proc in reversed(procs):
             if proc.poll() is None:
                 try:
@@ -1038,8 +1267,18 @@ def main() -> int:
                         lw_agent_bin, lw_cfg_path, lw_daemon_path = lw_spec
                         lw_env = _build_local_worker_env(child_env, lw_daemon_path.parent, APP_ROOT)
                         _log(f"Starting built-in local worker-agent ({local_worker_id})...")
-                        procs.append(("local-worker-agent", subprocess.Popen([str(lw_agent_bin), "--config", str(lw_cfg_path)], env=lw_env, stdin=subprocess.DEVNULL)))
-                        procs.append(("local-worker-daemon", subprocess.Popen([sys.executable, "-u", str(lw_daemon_path)], cwd=str(lw_daemon_path.parent), env=lw_env, stdin=subprocess.DEVNULL)))
+                        local_worker_sup.add(
+                            "local-worker-agent",
+                            [str(lw_agent_bin), "--config", str(lw_cfg_path)],
+                            env=lw_env,
+                        )
+                        local_worker_sup.add(
+                            "local-worker-daemon",
+                            [sys.executable, "-u", str(lw_daemon_path)],
+                            cwd=str(lw_daemon_path.parent),
+                            env=lw_env,
+                        )
+                        local_worker_sup.start_all()
             except Exception as lw_exc:
                 _log(f"WARN: built-in local worker skipped: {lw_exc}")
 
@@ -1051,6 +1290,7 @@ def main() -> int:
                     _log(f"ERROR: child process '{name}' exited unexpectedly with code {rc}")
                     _shutdown()
                     return rc if rc != 0 else 1
+            local_worker_sup.poll_and_restart()
             time.sleep(0.5)
         return 0
     except Exception as exc:

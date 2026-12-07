@@ -35,3 +35,7 @@ func peerCredentials(conn net.Conn) (PeerCredentials, error) {
 	}
 	return result, nil
 }
+
+func isConnRefused(err error) bool {
+	return errors.Is(err, unix.ECONNREFUSED)
+}

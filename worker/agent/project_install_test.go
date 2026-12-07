@@ -635,3 +635,172 @@ func TestInstallProjectRecoversStaleLocksDeadPIDAndOldMtime(t *testing.T) {
 		}
 	})
 }
+
+func TestInstallProjectGlobalQuotaRolloverAcrossManyProjects(t *testing.T) {
+	// 1) Direct 20 projects x 5 versions = 100 entries check: per-project keep=5
+	// removes 0 entries, so global eviction must shrink per-project retention and
+	// LRU-evict oldest surplus entries while keeping every project's latest version.
+	t.Run("compact_20_projects_x_5_versions_under_100_cap", func(t *testing.T) {
+		base := journalTemp(t)
+		root := filepath.Join(base, "projects")
+		versionsDir := filepath.Join(root, "versions")
+		if err := os.MkdirAll(versionsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		secureManagedFixture(t, root)
+		secureManagedFixture(t, versionsDir)
+
+		versions := map[string]string{}
+		baseTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		latestByProj := map[string]string{}
+		var oldestKey string
+		seq := 0
+		for p := 1; p <= 20; p++ {
+			proj := fmt.Sprintf("proj-%02d", p)
+			for v := 1; v <= 5; v++ {
+				seq++
+				dig := fmt.Sprintf("%064x", seq)
+				key := proj + "@" + dig
+				versions[key] = dig
+				dir := filepath.Join(versionsDir, dig)
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				ts := baseTime.Add(time.Duration(seq) * time.Minute)
+				if err := os.Chtimes(dir, ts, ts); err != nil {
+					t.Fatal(err)
+				}
+				if seq == 1 {
+					oldestKey = key
+				}
+				if v == 5 {
+					latestByProj[proj] = key
+				}
+			}
+		}
+		if len(versions) != 100 {
+			t.Fatalf("setup len=%d want 100", len(versions))
+		}
+		removed := compactVersionMapWithLimit(versions, root, "", defaultProjectKeepPerProject, 99)
+		if removed != 1 || len(versions) != 99 {
+			t.Fatalf("global rollover removed=%d len=%d want removed=1 len=99", removed, len(versions))
+		}
+		if _, exists := versions[oldestKey]; exists {
+			t.Fatalf("expected globally oldest surplus entry %s to be LRU-evicted", oldestKey)
+		}
+		for proj, latest := range latestByProj {
+			if _, exists := versions[latest]; !exists {
+				t.Fatalf("latest version for %s (%s) was wrongly evicted", proj, latest)
+			}
+		}
+		// Tighter cap (25) shrinks all 20 projects down to ~1-2 versions while preserving
+		// every project's latest active version.
+		compactVersionMapWithLimit(versions, root, "", defaultProjectKeepPerProject, 25)
+		if len(versions) != 25 {
+			t.Fatalf("shrunk len=%d want 25", len(versions))
+		}
+		for proj, latest := range latestByProj {
+			if _, exists := versions[latest]; !exists {
+				t.Fatalf("latest active version for %s lost after shrink", proj)
+			}
+		}
+	})
+
+	// 2) Full InstallProject end-to-end: 4 projects x 3 versions = 12 fills MaxVersions=12
+	// (every project <= defaultProjectKeepPerProject=5), then deploying project #5
+	// rolls over cleanly instead of deadlocking with WORKER_PROJECT_INSTALL_QUOTA.
+	t.Run("install_project_end_to_end_multi_project_rollover", func(t *testing.T) {
+		f := newProjectInstallFilesFixture(t)
+		archives := map[string][]byte{}
+		projects := map[string]string{}
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/archive"):
+				dig := filepath.Base(filepath.Dir(r.URL.Path))
+				raw, ok := archives[dig]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/zip")
+				w.Header().Set("Content-Length", fmt.Sprint(len(raw)))
+				_, _ = w.Write(raw)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/receipt"):
+				var req map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, "invalid", http.StatusBadRequest)
+					return
+				}
+				grant := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/internal/v1/deployments/"), "/receipt")
+				resp, _ := json.Marshal(map[string]any{
+					"grant_id": grant, "worker_id": installTestWorker, "project_id": projects[grant],
+					"archive_sha256": req["archive_sha256"], "manifest_sha256": req["manifest_sha256"],
+					"certificate_sha256": installTestCertificate, "status": "WORKER_REPORTED_ARCHIVE",
+					"replayed": false,
+				})
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", fmt.Sprint(len(resp)))
+				_, _ = w.Write(resp)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		const maxVer = 12
+		baseTime := time.Now().UTC().Add(-2 * time.Hour)
+		latestDigests := map[string]string{}
+		seq := 0
+		for p := 1; p <= 4; p++ {
+			proj := fmt.Sprintf("multi-p%d", p)
+			for v := 1; v <= 3; v++ {
+				seq++
+				raw, dig := makeDistinctArchive(t, fmt.Sprintf("print('%s-v%d')\n", proj, v))
+				grant := fmt.Sprintf("00000000-0000-4000-8000-%012x", 1000+seq)
+				archives[dig] = raw
+				projects[grant] = proj
+				opts := f.optionsWithClient(server.URL, server.Client())
+				opts.GrantID, opts.ProjectID, opts.Digest, opts.MaxVersions = grant, proj, dig, maxVer
+				if _, err := InstallProject(context.Background(), opts); err != nil {
+					t.Fatalf("install %s v%d failed: %v", proj, v, err)
+				}
+				ts := baseTime.Add(time.Duration(seq) * time.Minute)
+				_ = os.Chtimes(filepath.Join(f.projectRoot, "versions", dig), ts, ts)
+				latestDigests[proj] = dig
+			}
+		}
+
+		// Deploying a 5th distinct project must NOT deadlock with WORKER_PROJECT_INSTALL_QUOTA.
+		raw5, dig5 := makeDistinctArchive(t, "print('multi-p5-v1')\n")
+		grant5 := "00000000-0000-4000-8000-000000009999"
+		archives[dig5] = raw5
+		projects[grant5] = "multi-p5"
+		opts5 := f.optionsWithClient(server.URL, server.Client())
+		opts5.GrantID, opts5.ProjectID, opts5.Digest, opts5.MaxVersions = grant5, "multi-p5", dig5, maxVer
+		res, err := InstallProject(context.Background(), opts5)
+		if err != nil || res.Status != "INSTALLED_AND_REPORTED" {
+			t.Fatalf("5th project install deadlocked or failed: res=%+v err=%v", res, err)
+		}
+		latestDigests["multi-p5"] = dig5
+
+		entries, err := os.ReadDir(filepath.Join(f.projectRoot, "versions"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) > maxVer {
+			t.Fatalf("versions dir count=%d exceeds MaxVersions=%d", len(entries), maxVer)
+		}
+		versions, err := ReadProjectVersions(f.versionsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(versions) > maxVer {
+			t.Fatalf("versions.json len=%d exceeds MaxVersions=%d", len(versions), maxVer)
+		}
+		for proj, dig := range latestDigests {
+			if versions[proj+"@"+dig] != dig {
+				t.Fatalf("latest version for %s missing after rollover: %v", proj, versions)
+			}
+		}
+	})
+}

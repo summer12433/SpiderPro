@@ -130,10 +130,10 @@
         <button id="sp-subnav-workflows" type="button" class="sp-subnav-pill" data-sp-target="schedules">流程编排</button>
       </div>
       <div id="sp-gov-subnav" class="sp-subnav-capsule" hidden role="tablist" aria-label="系统配置与治理切换">
-        <button type="button" class="sp-subnav-pill" data-sp-target="alerts">告警与通知</button>
-        <button type="button" class="sp-subnav-pill" data-sp-settings="envvar">全局变量</button>
-        <button type="button" class="sp-subnav-pill" data-sp-target="access">权限与审计</button>
-        <button type="button" class="sp-subnav-pill" data-sp-settings="maintenance">系统维护</button>
+        <button type="button" class="sp-subnav-pill" data-sp-gov="alerts" data-sp-target="alerts">告警与通知</button>
+        <button type="button" class="sp-subnav-pill" data-sp-gov="envvar" data-sp-settings="envvar">全局变量</button>
+        <button type="button" class="sp-subnav-pill" data-sp-gov="access" data-sp-target="access">权限与审计</button>
+        <button type="button" class="sp-subnav-pill" data-sp-gov="maintenance" data-sp-settings="maintenance">系统维护</button>
       </div>
       <section class="page active" data-view="dashboard">
         <div class="page-heading tp-dash-header">
@@ -739,7 +739,7 @@
               <span id="tp-collab-status" class="inline-status"></span>
               <div class="tp-modal-pager">
                 <button type="button" id="tp-collab-cancel" class="secondary-button">取消</button>
-                <button type="button" id="tp-collab-save" data-write="true" class="primary-button tp-dark-btn">保存协同权限</button>
+                <button type="button" id="tp-collab-save" data-write="true" data-admin="true" class="primary-button tp-dark-btn">保存协同权限</button>
               </div>
             </div>
           </div>
@@ -1868,7 +1868,7 @@ axios@1.7.7</textarea></label>
           <div><p class="eyebrow">DISTRIBUTED NODES · 跨平台 Docker 与 Windows 免安装绿色双模集群</p><h2>分布式节点</h2><p class="subcopy">管理分布式工作节点并监控其状态；Linux 与装有 Docker 的 Windows 一条命令拉起容器，无 Docker 的 Windows 免安装绿色 .exe 一键上线。</p></div>
           <div class="row-actions">
             <button id="tp-open-node-check-btn" type="button" class="secondary-button">⏱ 调度检查管理</button>
-            <button id="tp-open-add-node-btn" type="button" data-write="true" class="primary-button tp-dark-btn" disabled>+ 添加节点</button>
+            <button id="tp-open-add-node-btn" type="button" data-write="true" data-admin="true" class="primary-button tp-dark-btn" disabled>+ 添加节点</button>
             <button id="maintain-all-journals-btn" data-write="true" class="secondary-button" disabled>🧹 一键维护全节点 64 条账本水线</button>
             <button id="collect-all-workers-telemetry" data-write="true" class="secondary-button" disabled>⚡ 一键采集全节点硬件遥测 (磁盘/内存/网速)</button>
             <button data-action="workers" class="secondary-button">刷新节点</button>
@@ -2717,7 +2717,7 @@ axios@1.7.7</textarea></label>
             <input id="tp-envvar-value" type="text" placeholder="变量值 VALUE" aria-label="环境变量值">
             <input id="tp-envvar-desc" type="text" placeholder="用途说明 (可选)" aria-label="环境变量用途说明">
             <label class="tp-chk-row sp-switch-row"><input id="tp-envvar-secret" type="checkbox" class="sp-ios-switch"><span>密钥掩码</span></label>
-            <button id="tp-envvar-create-btn" type="button" data-write="true" class="primary-button tp-dark-btn" disabled>+ 创建 / 更新变量</button>
+            <button id="tp-envvar-create-btn" type="button" data-write="true" data-admin="true" class="primary-button tp-dark-btn" disabled>+ 创建 / 更新变量</button>
           </div>
           <p id="tp-envvar-status" class="inline-status" role="status"></p>
           <div class="table-wrap">
@@ -2944,10 +2944,10 @@ axios@1.7.7</textarea></label>
                 <label>模型名称<input id="tp-aicfg-model" type="text" value="deepseek-chat" placeholder="如 deepseek-chat / qwen-plus"></label>
               </div>
               <div class="row-actions tp-row-wrap tp-aicfg-actions-row">
-                <button id="tp-aicfg-fetch-models-btn" type="button" data-write="true" class="secondary-button">获取模型</button>
+                <button id="tp-aicfg-fetch-models-btn" type="button" data-write="true" data-admin="true" class="secondary-button">获取模型</button>
                 <select id="tp-aicfg-model-select" class="tp-aicfg-model-select" aria-label="选择已获取模型" disabled><option value="">请先点击「获取模型」</option></select>
-                <button id="tp-aicfg-save-btn" type="button" data-write="true" class="primary-button tp-dark-btn">保存模型配置</button>
-                <button id="tp-aicfg-del-btn" type="button" data-write="true" class="danger-button">清除密钥</button>
+                <button id="tp-aicfg-save-btn" type="button" data-write="true" data-admin="true" class="primary-button tp-dark-btn">保存模型配置</button>
+                <button id="tp-aicfg-del-btn" type="button" data-write="true" data-admin="true" class="danger-button">清除密钥</button>
                 <span id="tp-aicfg-status" class="inline-status" role="status"></span>
               </div>
             </div>
@@ -3135,7 +3135,7 @@ axios@1.7.7</textarea></label>
           <label class="span-full">节点用途描述<input id="tp-an-desc" type="text" placeholder="例如 华东代理采集节点 / Windows 桌面过盾节点"></label>
         </div>
         <div class="row-actions">
-          <button id="tp-an-generate-btn" type="button" data-write="true" class="primary-button tp-dark-btn">🔑 生成专属 JOIN_TOKEN 与一键部署包</button>
+          <button id="tp-an-generate-btn" type="button" data-write="true" data-admin="true" class="primary-button tp-dark-btn">🔑 生成专属 JOIN_TOKEN 与一键部署包</button>
           <span id="tp-an-status" class="inline-status" role="status"></span>
         </div>
         <div id="tp-an-result-box" class="tp-onboard-result-box" hidden>

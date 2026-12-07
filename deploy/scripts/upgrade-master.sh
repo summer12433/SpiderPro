@@ -97,10 +97,15 @@ PY
     echo "[1/5] 使用本地发布包: ${LOCAL_ARCHIVE}"
   else
     local TAR_URL=""
+    local AUTH_ARGS=()
+    local GH_TOKEN="${SPIDERPRO_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
+    if [[ -n "$GH_TOKEN" ]]; then
+      AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
+    fi
     if [[ "$VERSION_TAG" == "latest" ]]; then
       # 1. 优先通过 github.com/releases/latest 重定向获取最新 Tag（不消耗 api.github.com 限额）
       local EFFECTIVE_URL
-      EFFECTIVE_URL="$(curl -fsSL --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
+      EFFECTIVE_URL="$(curl -fsSL --connect-timeout 10 --max-time 20 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)"
       local TAG_FROM_REDIRECT
       TAG_FROM_REDIRECT="$(printf '%s' "$EFFECTIVE_URL" | sed -n 's#.*/releases/tag/\([^/?#]*\).*#\1#p')"
       if [[ -n "$TAG_FROM_REDIRECT" ]]; then
@@ -109,13 +114,8 @@ PY
       fi
       # 2. 兜底回退至 api.github.com（支持可选 GITHUB_TOKEN / SPIDERPRO_GITHUB_TOKEN）
       if [[ -z "$TAR_URL" ]]; then
-        local AUTH_ARGS=()
-        local GH_TOKEN="${SPIDERPRO_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
-        if [[ -n "$GH_TOKEN" ]]; then
-          AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
-        fi
         local API_JSON
-        API_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'Accept: application/vnd.github+json' "${AUTH_ARGS[@]}" "https://api.github.com/repos/${REPO}/releases/latest" || true)"
+        API_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'Accept: application/vnd.github+json' ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "https://api.github.com/repos/${REPO}/releases/latest" || true)"
         TAR_URL="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("tarball_url",""))' <<<"$API_JSON" 2>/dev/null || true)"
         local TAG_FROM_API
         TAG_FROM_API="$("$PYTHON_BIN" -c 'import json,sys; d=json.loads(sys.stdin.read() or "{}"); print(d.get("tag_name",""))' <<<"$API_JSON" 2>/dev/null || true)"
@@ -125,7 +125,7 @@ PY
       fi
       if [[ -z "$TAR_URL" ]]; then
         local TAGS_JSON
-        TAGS_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${REPO}/tags?per_page=1" || true)"
+        TAGS_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'Accept: application/vnd.github+json' ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "https://api.github.com/repos/${REPO}/tags?per_page=1" || true)"
         TAR_URL="$("$PYTHON_BIN" -c 'import json,sys; a=json.loads(sys.stdin.read() or "[]"); print(a[0].get("tarball_url","") if isinstance(a,list) and a else "")' <<<"$TAGS_JSON" 2>/dev/null || true)"
         local TAG_FROM_TAGS
         TAG_FROM_TAGS="$("$PYTHON_BIN" -c 'import json,sys; a=json.loads(sys.stdin.read() or "[]"); print(a[0].get("name","") if isinstance(a,list) and a else "")' <<<"$TAGS_JSON" 2>/dev/null || true)"
@@ -141,7 +141,7 @@ PY
       TAR_URL="https://github.com/${REPO}/archive/refs/tags/${VERSION_TAG}.tar.gz"
     fi
     echo "[1/5] 正在从 GitHub 下载版本包 (${REPO} @ ${RESOLVED_TAG}): ${TAR_URL}"
-    curl -fL --retry 3 --connect-timeout 15 --max-time 180 -o "$WORK_DIR/release.tar.gz" "$TAR_URL"
+    curl -fL --retry 3 --connect-timeout 15 --max-time 180 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$WORK_DIR/release.tar.gz" "$TAR_URL"
   fi
 
   mkdir -p "$WORK_DIR/src"
@@ -174,7 +174,7 @@ root, tag = Path(sys.argv[1]), sys.argv[2]
 version = (root / "VERSION").read_text(encoding="utf-8").strip()
 if not re.fullmatch(r"[vV]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version):
     raise SystemExit("BUNDLE_VERSION_INVALID")
-if re.fullmatch(r"[vV]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag) and version != tag:
+if re.fullmatch(r"[vV]?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag) and version.lstrip("vV") != tag.lstrip("vV"):
     raise SystemExit("BUNDLE_VERSION_TAG_MISMATCH")
 module = (root / "src/crawler_management/service.py").read_text(encoding="utf-8")
 markers = re.findall(r'^    MANAGEMENT_BUILD_VERSION = "([^"\n]+)"\s*$', module, re.M)

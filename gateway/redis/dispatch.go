@@ -83,9 +83,12 @@ func NewPublisher(store ClaimStore, stream Client, streamName string, batchSize 
 	return &Publisher{Store: store, Stream: stream, StreamName: streamName, BatchSize: batchSize, Lease: lease}, nil
 }
 
-// Publish performs PG claim -> Redis XADD -> PG published mark. A failed XADD
-// releases only the matching claim. If the final mark fails, the Redis entry
-// remains intentionally at-least-once; a stable dispatch ID makes redelivery
+// Publish performs PG claim -> Redis XADD -> PG published mark. Per-item
+// payload/digest validation errors release only that item and continue
+// publishing remaining valid messages in the batch. On Redis/PG batch abort,
+// all remaining unprocessed claims (i+1..N-1) are released immediately instead
+// of waiting for relay_lease_seconds. If the final mark fails, item i stays
+// intentionally at-least-once in Redis; a stable dispatch ID makes redelivery
 // safe and no false published bit is written.
 func (p *Publisher) Publish(ctx context.Context) (PublishReport, error) {
 	messages, err := p.Store.Claim(ctx, p.BatchSize, p.Lease)
@@ -93,30 +96,41 @@ func (p *Publisher) Publish(ctx context.Context) (PublishReport, error) {
 		return PublishReport{}, err
 	}
 	report := PublishReport{Claimed: len(messages)}
-	for _, message := range messages {
+	releaseRemaining := func(from int) {
+		for j := from; j < len(messages); j++ {
+			if released, releaseErr := p.Store.ReleaseClaim(ctx, messages[j].DispatchID, messages[j].ClaimID); releaseErr == nil && released {
+				report.Released++
+			}
+		}
+	}
+	var firstItemErr error
+	for i, message := range messages {
 		values, err := streamValues(message)
 		if err != nil {
 			if released, releaseErr := p.Store.ReleaseClaim(ctx, message.DispatchID, message.ClaimID); releaseErr == nil && released {
 				report.Released++
 			}
-			return report, err
+			if firstItemErr == nil {
+				firstItemErr = err
+			}
+			continue
 		}
 		if _, err = p.Stream.XAdd(ctx, workerStream(p.StreamName, message.WorkerID), values); err != nil {
-			if released, releaseErr := p.Store.ReleaseClaim(ctx, message.DispatchID, message.ClaimID); releaseErr == nil && released {
-				report.Released++
-			}
+			releaseRemaining(i)
 			return report, err
 		}
 		marked, err := p.Store.MarkPublished(ctx, message.DispatchID, message.ClaimID)
 		if err != nil {
+			releaseRemaining(i + 1)
 			return report, err
 		}
 		if !marked {
+			releaseRemaining(i + 1)
 			return report, fail("REDIS_RELAY_MARK_NOT_APPLIED")
 		}
 		report.Published++
 	}
-	return report, nil
+	return report, firstItemErr
 }
 
 func streamValues(message RelayMessage) (map[string]string, error) {
@@ -206,9 +220,13 @@ func (s *Source) DiscardStale(ctx context.Context, workerID, streamEntryID strin
 	if !workerPattern.MatchString(workerID) || streamEntryID == "" {
 		return fail("REDIS_SOURCE_DISCARD_ARGUMENT_INVALID")
 	}
-	if _, err := s.Stream.XAck(ctx, workerStream(s.StreamName, workerID), s.Group, streamEntryID); err != nil {
+	streamKey := workerStream(s.StreamName, workerID)
+	if _, err := s.Stream.XAck(ctx, streamKey, s.Group, streamEntryID); err != nil {
 		return err
 	}
+	// Best-effort cleanup of the stale stream entry so dispatch streams do not
+	// retain historical payloads unboundedly; XDEL errors never undo XACK.
+	_, _ = s.Stream.XDel(ctx, streamKey, streamEntryID)
 	return nil
 }
 
@@ -306,9 +324,15 @@ func (s *Source) ackResolved(ctx context.Context, expectedWorker string, deliver
 	if !resolved {
 		return false, fail("REDIS_RESOLUTION_NOT_COMMITTED")
 	}
-	n, err := s.Stream.XAck(ctx, workerStream(s.StreamName, delivery.WorkerID), s.Group, delivery.StreamEntryID)
+	streamKey := workerStream(s.StreamName, delivery.WorkerID)
+	n, err := s.Stream.XAck(ctx, streamKey, s.Group, delivery.StreamEntryID)
 	if err != nil {
 		return false, err
+	}
+	if n > 0 {
+		// Best-effort cleanup after durable XACK so resolved payloads do not
+		// accumulate unboundedly in Redis RAM/AOF; XDEL never undoes XACK.
+		_, _ = s.Stream.XDel(ctx, streamKey, delivery.StreamEntryID)
 	}
 	return n == 1, nil
 }

@@ -16,8 +16,10 @@ const (
 	journalVersion       = 3
 	maxLiveRecords       = 2048
 	maxLiveStreamRecords = 131072
-	liveAckRetainWindow  = 16
-	journalResultReserve = 4 << 20
+	liveAckRetainWindow        = 16
+	journalResultReserve       = 4 << 20
+	journalLiveStartReserve    = 64 << 10
+	journalLiveTerminalReserve = 32 << 10
 )
 
 type streamWatermark struct {
@@ -174,18 +176,36 @@ func ackPrefixWithWatermarks(data []journalData, compacted map[string]streamWate
 }
 
 func journalFits(image journalImage, serializedBytes int) bool {
+	return journalFitsForMode(image, serializedBytes, false)
+}
+
+func journalFitsForMode(image journalImage, serializedBytes int, streaming bool) bool {
 	reserved := 0
 	for _, r := range image.Records {
-		if r.Phase == "ADMITTED" || r.Phase == "EXECUTING" {
-			// The allowance is a complete record budget, not an extra 4MiB
-			// charged again after Started is persisted. Otherwise a full image
-			// could pass pre-spawn and fail its first small Started mutation.
-			raw, err := json.Marshal(r)
-			if err != nil || len(raw) > journalResultReserve {
-				return false
-			}
-			reserved += journalResultReserve - len(raw)
+		if r.Phase != "ADMITTED" && r.Phase != "EXECUTING" {
+			continue
 		}
+		if r.Live || streaming {
+			// Live-streaming attempts persist output incrementally via appendLive
+			// and crop/compact via DurableAck; they never dump a 4 MiB RESULT
+			// payload in one write. Reserve only bounded headroom for Started and
+			// TerminalReport so up to maxAllowedConcurrent (16) streaming tasks
+			// and >4 MiB in-flight buffers during brief ACK lag fit cleanly.
+			if len(r.Started) == 0 {
+				reserved += journalLiveStartReserve
+			} else {
+				reserved += journalLiveTerminalReserve
+			}
+			continue
+		}
+		// The allowance is a complete record budget, not an extra 4MiB
+		// charged again after Started is persisted. Otherwise a full image
+		// could pass pre-spawn and fail its first small Started mutation.
+		raw, err := json.Marshal(r)
+		if err != nil || len(raw) > journalResultReserve {
+			return false
+		}
+		reserved += journalResultReserve - len(raw)
 	}
 	return serializedBytes <= journalLimit && reserved <= journalLimit-serializedBytes
 }

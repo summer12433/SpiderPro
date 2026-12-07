@@ -277,6 +277,7 @@ func run(args []string, stderr io.Writer) int {
 		return 2
 	}
 	defer journal.Close()
+	journal.SetStreaming(cfg.StreamingEnabled)
 	if pruned, pruneErr := journal.PruneStaleExecuting(context.Background(), 36*time.Hour); pruneErr == nil && pruned > 0 {
 		fmt.Fprintf(stderr, "WORKER_JOURNAL_STALE_PRUNED count=%d\n", pruned)
 	}

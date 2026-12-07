@@ -93,17 +93,17 @@ def management_connection_factory(dsn, *, max_idle: int = 16, idle_ttl_sec: floa
             _safe_close(raw)
             return
         now = time.monotonic()
-        evict = None
+        to_close: list[object] = []
         with pool_lock:
             while idle_conns and (now - idle_conns[0][0]) > idle_ttl_sec:
                 _, old = idle_conns.pop(0)
-                _safe_close(old)
+                to_close.append(old)
             if len(idle_conns) < max_idle:
                 idle_conns.append((now, raw))
             else:
-                evict = raw
-        if evict is not None:
-            _safe_close(evict)
+                to_close.append(raw)
+        for conn in to_close:
+            _safe_close(conn)
 
     class _PooledConnection:
         __slots__ = ("_raw", "_released")
@@ -138,19 +138,16 @@ def management_connection_factory(dsn, *, max_idle: int = 16, idle_ttl_sec: floa
     def connect():
         now = time.monotonic()
         raw = None
-        while True:
-            cand = None
-            with pool_lock:
-                while idle_conns:
-                    ts, item = idle_conns.pop()
-                    if (now - ts) <= idle_ttl_sec and _is_reusable(item):
-                        cand = item
-                        break
-                    _safe_close(item)
-            if cand is None:
-                break
-            raw = cand
-            break
+        to_close: list[object] = []
+        with pool_lock:
+            while idle_conns:
+                ts, item = idle_conns.pop()
+                if (now - ts) <= idle_ttl_sec and _is_reusable(item):
+                    raw = item
+                    break
+                to_close.append(item)
+        for conn in to_close:
+            _safe_close(conn)
         if raw is None:
             raw = _open_verified()
         if not (hasattr(raw, "__enter__") and hasattr(raw, "__exit__")):

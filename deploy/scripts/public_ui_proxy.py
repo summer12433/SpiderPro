@@ -20,6 +20,7 @@ import ssl
 import sys
 import threading
 import time
+from urllib.parse import unquote
 
 UPSTREAM_IP = os.environ.get('SPIDERPRO_UPSTREAM_IP', '127.0.0.1')
 UPSTREAM_PORT = int(os.environ.get('SPIDERPRO_UPSTREAM_PORT', '18445'))
@@ -242,20 +243,39 @@ def _ensure_secure_cookie(set_cookie_val: str) -> str:
     return set_cookie_val + '; Secure'
 
 
-def _build_https_redirect_response(raw_head: bytes, fallback_host: str) -> bytes:
+_HOST_HEADER_RE = re.compile(r'[A-Za-z0-9._:\[\]-]{1,128}')
+
+
+def _build_https_redirect_response(
+    raw_head: bytes,
+    fallback_host: str,
+    allowed_host_headers=None,
+    *,
+    allow_any_host: bool = False,
+) -> bytes:
     text = raw_head.decode('latin-1', 'replace')
     lines = text.split('\r\n')
     req_line = lines[0] if lines else ''
     parts = req_line.split(' ')
     raw_path = parts[1] if len(parts) >= 2 and parts[1].startswith('/') else '/spiderpro'
-    if '#' in raw_path or '\\' in raw_path or '..' in raw_path or '\r' in raw_path or '\n' in raw_path:
+    if (
+        raw_path.startswith('//')
+        or '#' in raw_path
+        or '\\' in raw_path
+        or '..' in raw_path
+        or '\r' in raw_path
+        or '\n' in raw_path
+    ):
         raw_path = '/spiderpro'
     host_val = fallback_host
     for ln in lines[1:]:
         if ln.lower().startswith('host:'):
             cand = ln.split(':', 1)[1].strip()
-            if cand and re.fullmatch(r'[A-Za-z0-9._:\[\]-]{1,128}', cand):
-                host_val = cand
+            if cand and _HOST_HEADER_RE.fullmatch(cand):
+                if allow_any_host or (allowed_host_headers is not None and cand in allowed_host_headers):
+                    host_val = cand
+                elif allowed_host_headers is None and cand == fallback_host:
+                    host_val = cand
             break
     loc = f'https://{host_val}{raw_path}'
     return (
@@ -303,7 +323,12 @@ class TLSAutoUpgradeHTTPServer(ThreadingHTTPServer):
                     if first != b'\x16':
                         # Plain HTTP hit an HTTPS port: issue a clean 308 upgrade redirect without accepting credentials
                         raw_head = request.recv(4096)
-                        resp = _build_https_redirect_response(raw_head, self.fallback_host)
+                        resp = _build_https_redirect_response(
+                            raw_head,
+                            self.fallback_host,
+                            allowed_host_headers=getattr(self, 'allowed_host_headers', None),
+                            allow_any_host=bool(getattr(self, 'allow_any_host', False)),
+                        )
                         request.sendall(resp)
                         self.shutdown_request(request)
                         return
@@ -361,6 +386,10 @@ class Handler(BaseHTTPRequestHandler):
         if '#' in self.path or '\\' in self.path or '..' in self.path or len(self.path) > 2048:
             return self.send_error_code(400)
         read = self.path.split('?', 1)[0]
+        if '%' in read:
+            decoded_read = unquote(read)
+            if '..' in decoded_read or '\\' in decoded_read or '\x00' in decoded_read or '#' in decoded_read:
+                return self.send_error_code(400)
         require_auth = bool(getattr(self.server, 'require_auth', False))
         is_tls = getattr(self.server, 'tls_context', None) is not None
         if require_auth and read == '/api/v1/users/bridge-resume':
@@ -379,7 +408,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
                 return
-            if read not in ('/spiderpro', '/spiderpro/app.js', '/spiderpro/app.css', '/spiderpro/redesign.css', '/healthz') and not re.fullmatch(r'/api/v1/[A-Za-z0-9_./@-]+', read):
+            if read not in ('/spiderpro', '/spiderpro/app.js', '/spiderpro/app.css', '/spiderpro/redesign.css', '/healthz') and not re.fullmatch(r'/api/v1/(?:[A-Za-z0-9_./@-]|%[0-9A-Fa-f]{2})+', read):
                 return self.send_error_code(404)
         elif self.command == 'POST':
             if not any(pattern.fullmatch(read) for pattern in POST_PATHS): return self.send_error_code(405)
@@ -506,9 +535,6 @@ def _build_server_tls_context(cert_path: Path, key_path: Path) -> ssl.SSLContext
     ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     ctx.set_alpn_protocols(['http/1.1'])
     return ctx
-
-
-_HOST_HEADER_RE = re.compile(r'[A-Za-z0-9._:\[\]-]{1,128}')
 
 
 def _build_allowed_host_headers(

@@ -129,6 +129,7 @@ func NewWithJournal(cfg Config, transport Transport, handler TaskHandler, journa
 	if journal.closed || journal.poisoned || journal.image.Worker != cfg.WorkerID {
 		return nil, errors.New("WORKER_JOURNAL_WORKER_MISMATCH")
 	}
+	journal.streaming = cfg.StreamingEnabled
 	a.journal = journal
 	return a, nil
 }
@@ -139,6 +140,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	if a.cfg.StreamingEnabled && a.journal == nil {
 		return errors.New("WORKER_LIVE_JOURNAL_REQUIRED")
+	}
+	if a.journal != nil {
+		a.journal.SetStreaming(a.cfg.StreamingEnabled)
 	}
 	if a.cfg.ControlsEnabled && a.controls == nil {
 		return errors.New("WORKER_CONTROL_STORE_REQUIRED")
@@ -220,6 +224,9 @@ func (a *Agent) sessionWithHandshake(ctx context.Context, s Session, onHandshake
 	}
 	if a.cfg.StreamingEnabled && a.journal == nil {
 		return errors.New("WORKER_LIVE_JOURNAL_REQUIRED")
+	}
+	if a.journal != nil {
+		a.journal.SetStreaming(a.cfg.StreamingEnabled)
 	}
 	if a.cfg.StreamingEnabled {
 		if h, ok := a.handler.(StreamingTaskHandler); !ok || nilLike(h) {
@@ -565,6 +572,8 @@ func (a *Agent) sessionWithHandshake(ctx context.Context, s Session, onHandshake
 					old.controller = newExecutionGuard(controlled, causeCancel, old.offer.Envelope, controlClient, a.cfg.DialTimeout)
 				}
 				go func(item *attempt) {
+					releaseAttempt := registerActiveAttempt(item.offer.Envelope.AttemptId)
+					defer releaseAttempt()
 					if item.controller != nil {
 						if e := a.initializeControl(runCtx, item, controlQueue); e != nil {
 							item.controller.reap()
