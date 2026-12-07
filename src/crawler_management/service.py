@@ -1815,7 +1815,8 @@ def _sample_prometheus_workers_live(
         spawn_bg = False
         cold_miss = False
         with _PROM_LIVE_LOCK:
-            if now_m - float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0) < 60.0:
+            fail_ts = float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0)
+            if fail_ts > 0.0 and (now_m - fail_ts) < 60.0:
                 return {}
             cached_ts = float(_PROM_LIVE_CACHE.get("ts") or 0.0)
             age = now_m - cached_ts if cached_ts > 0.0 else 1e9
@@ -1849,7 +1850,8 @@ def _sample_prometheus_workers_live(
         if not force_fresh:
             now_m2 = time.monotonic()
             with _PROM_LIVE_LOCK:
-                if now_m2 - float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0) < 60.0:
+                fail_ts2 = float(_PROM_LIVE_CACHE.get("fail_ts") or 0.0)
+                if fail_ts2 > 0.0 and (now_m2 - fail_ts2) < 60.0:
                     return {}
                 cached_ts2 = float(_PROM_LIVE_CACHE.get("ts") or 0.0)
                 if cached_ts2 > 0.0 and (now_m2 - cached_ts2) < 10.0:

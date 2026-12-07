@@ -226,26 +226,28 @@ class ServicePerformanceTests(unittest.TestCase):
 
         saved_cache = dict(mgmt_service._PROM_LIVE_CACHE)
         try:
+            # Verify fresh-boot monotonic clock (< 60s uptime) does NOT falsely trigger 60s fail backoff
             mgmt_service._PROM_LIVE_CACHE.update(
                 {
-                    "ts": time.monotonic() - 25.0,
+                    "ts": 5.0,
                     "fail_ts": 0.0,
                     "data": {"w1": {"cpu_percent": 12.5, "source": "prometheus"}},
                     "refreshing": False,
                 }
             )
             with mock.patch.dict("os.environ", {"SPIDERPRO_PROMETHEUS_URL": "http://127.0.0.1:9090"}):
-                with mock.patch.object(mgmt_service, "_fetch_prometheus_workers_live_locked", side_effect=slow_fetch):
-                    t0 = time.monotonic()
-                    res1 = mgmt_service._sample_prometheus_workers_live([{"worker_id": "w1", "ips": set(), "hosts": set()}])
-                    res2 = mgmt_service._sample_prometheus_workers_live([{"worker_id": "w1", "ips": set(), "hosts": set()}])
-                    elapsed = time.monotonic() - t0
-                    self.assertLess(elapsed, 0.5, "stale-while-revalidate must return immediately")
-                    self.assertEqual(res1["w1"]["cpu_percent"], 12.5)
-                    self.assertEqual(res2["w1"]["cpu_percent"], 12.5)
-                    self.assertTrue(fetch_started.wait(timeout=1.0))
-                    self.assertEqual(len(fetch_calls), 1, "concurrent stale reads must spawn only 1 background refresh")
-                    blocker.set()
+                with mock.patch.object(mgmt_service.time, "monotonic", return_value=30.0):
+                    with mock.patch.object(mgmt_service, "_fetch_prometheus_workers_live_locked", side_effect=slow_fetch):
+                        t0 = time.monotonic()
+                        res1 = mgmt_service._sample_prometheus_workers_live([{"worker_id": "w1", "ips": set(), "hosts": set()}])
+                        res2 = mgmt_service._sample_prometheus_workers_live([{"worker_id": "w1", "ips": set(), "hosts": set()}])
+                        elapsed = time.monotonic() - t0
+                        self.assertLess(elapsed, 0.5, "stale-while-revalidate must return immediately")
+                        self.assertEqual(res1["w1"]["cpu_percent"], 12.5)
+                        self.assertEqual(res2["w1"]["cpu_percent"], 12.5)
+                        self.assertTrue(fetch_started.wait(timeout=1.0))
+                        self.assertEqual(len(fetch_calls), 1, "concurrent stale reads must spawn only 1 background refresh")
+                        blocker.set()
         finally:
             blocker.set()
             time.sleep(0.05)
